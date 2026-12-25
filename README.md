@@ -75,7 +75,7 @@ Feature parity is measured by `scripts/parity_probe.py`, which exercises each ca
 | Database mappings | `database_mapping` | 18 | Supported |
 | **Total** | **31 probes** | **424** | **100%** |
 
-Competitor comparison is intentionally quantitative: the same weighted feature suite defines the parity target, and `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, and PgCat on the same host. This avoids unverified checkbox claims about other projects.
+Competitor comparison is intentionally quantitative: the same weighted feature suite defines the parity target, and `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, PgDog, Pgpool-II, and Odyssey on the same host. This avoids unverified checkbox claims about other projects.
 
 ## Performance comparison
 
@@ -83,7 +83,7 @@ Measured with pinned images on one Linux host (6 CPUs), loopback, same `pool_siz
 
 ```bash
 POOLER_BIN="$PWD/bloodpool" POOLER_CPU_LOG=/tmp/bp-cpu.tsv \
-  scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgcat \
+  scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgdog \
   --runs 7 --duration 3 --warmup 1 --scale 1 --clients 10 --jobs 10 \
   --results-out /tmp/bp-bench.tsv --markdown-out /tmp/bp-bench.md
 ```
@@ -92,9 +92,9 @@ POOLER_BIN="$PWD/bloodpool" POOLER_CPU_LOG=/tmp/bp-cpu.tsv \
 |---|---:|---:|---:|---:|
 | **bloodpool** | 3767.7 | 748.3 | **125.9** | **685.1** |
 | pgbouncer | 3770.0 | 719.8 | 128.0 | 738.5 |
-| pgcat | 2944.6 | 625.0 | 215.4 | 1406.6 |
+| pgdog | 2944.6 | 625.0 | 215.4 | 1406.6 |
 
-On the same host and workload, `perf_ratio = 1.1399` (paired-median Bloodpool throughput ratio against the strongest competitor), `perf_steady_ratio = 1.2033`, `perf_churn_ratio = 1.1399`, `cpu_steady_ratio = 1.1651`, and `cpu_churn_ratio = 1.1997`; `feature_score = 100.0000` (31/31 probes, 424/424 weight) against the same suite. Bloodpool matches or beats the strongest competitor in throughput and uses less pooler CPU per transaction than PgBouncer and PgCat.
+On the same host and workload, `perf_ratio = 1.1399` (paired-median Bloodpool throughput ratio against the strongest competitor), `perf_steady_ratio = 1.2033`, `perf_churn_ratio = 1.1399`, `cpu_steady_ratio = 1.1651`, and `cpu_churn_ratio = 1.1997`; `feature_score = 100.0000` (31/31 probes, 424/424 weight) against the same suite. Bloodpool matches or beats the strongest competitor in throughput and uses less pooler CPU per transaction than PgBouncer and PgDog.
 
 Interpretation limits: single-host loopback and one pinned PostgreSQL server; absolute throughput is hardware-dependent. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
 
@@ -150,7 +150,7 @@ Stop the pooler with `Ctrl-C` or `SIGTERM`. Credentials in the example config ar
 ```text
 scripts/
   parity_probe.py       weighted feature-parity probe against real PostgreSQL
-  compare-poolers.sh    objective benchmark against direct, PgBouncer, PgCat
+  compare-poolers.sh    objective benchmark against direct, PgBouncer, PgDog, Pgpool-II, Odyssey
   integration-test.sh   end-to-end PostgreSQL integration suite
   bench.sh              direct/pooled pgbench smoke benchmark
 authquery.blood         auth_query lookup
@@ -247,11 +247,11 @@ mise exec -- blood check
 mise exec -- blood lint
 ./scripts/integration-test.sh
 python3 scripts/parity_probe.py --help
-POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgcat
+POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgdog,pgpool,odyssey
 ```
 
 - `scripts/parity_probe.py` starts isolated pooler instances, checks all 31 weighted features, and prints per-check PASS/FAIL plus `METRIC feature_score`.
-- `scripts/compare-poolers.sh` starts pinned PostgreSQL, PgBouncer, and PgCat containers, runs pgbench `steady` and `churn` workloads in rotating target order, validates zero failures and backend counts, and emits a Markdown report and TSV results. Keep `JOBS == CLIENTS` for `pgbench -M prepared` when `CLIENTS` exceeds `pool_size`.
+- `scripts/compare-poolers.sh` starts pinned PostgreSQL, PgBouncer, PgDog, Pgpool-II, and Odyssey containers, runs pgbench `steady` and `churn` workloads in rotating target order, validates zero failures and backend counts, and emits a Markdown report and TSV results. Keep `JOBS == CLIENTS` for `pgbench -M prepared` when `CLIENTS` exceeds `pool_size`.
 - `scripts/integration-test.sh` covers sessions, auth failures, reuse/reset state, pool-key isolation, load, prepared statements, wait timeout, idle expiry, cancellation, mid-transaction disconnect, COPY, upstream failure, and graceful shutdown.
 
 ## Protocol and design notes

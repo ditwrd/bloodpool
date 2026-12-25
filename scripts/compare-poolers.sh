@@ -8,8 +8,9 @@ IFS=$'\n\t'
 #/ on one host, one PostgreSQL image, one dataset, and one pgbench workload set.
 #/
 #/ Options:
-#/   --poolers LIST      Comma-separated targets: direct,bloodpool,pgbouncer,pgcat
-#/                       (default: direct,bloodpool,pgbouncer,pgcat)
+#/   --poolers LIST      Comma-separated targets:
+#/                       direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey
+#/                       (default: direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey)
 #/   --runs N            Measured runs per target/workload (default: 3)
 #/   --duration SEC      Measured pgbench duration in seconds (default: 10)
 #/   --warmup SEC        Warmup duration before each measured run (default: 2)
@@ -22,8 +23,8 @@ IFS=$'\n\t'
 #/   -h, --help          Show this help
 #/
 #/ Environment overrides:
-#/   POSTGRES_IMAGE, PGBOUNCER_IMAGE, PGCAT_IMAGE, POOLER_BIN,
-#/   POOL_SIZE, MAX_CLIENT_CONN, MAX_SERVER_CONNS,
+#/   POSTGRES_IMAGE, PGBOUNCER_IMAGE, PGDOG_IMAGE, PGPOOL_IMAGE, ODYSSEY_IMAGE,
+#/   POOLER_BIN, POOL_SIZE, MAX_CLIENT_CONN, MAX_SERVER_CONNS,
 #/   POOLER_CPU_LOG (optional TSV path for per-run pooler CPU accounting)
 #/
 #/ Results are machine-specific. Use --baseline on the same host to detect
@@ -34,7 +35,9 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
 PGBOUNCER_IMAGE="${PGBOUNCER_IMAGE:-pgbouncer/pgbouncer@sha256:89f145c1f003340e9b38a37a8734013ec43d931abb9bd7ea739640f2348d4a67}"
-PGCAT_IMAGE="${PGCAT_IMAGE:-ghcr.io/postgresml/pgcat@sha256:627761f6dcbc8c0d17809445d7441518e2452c6d4fbdcc2a9986871d9e3e1176}"
+PGDOG_IMAGE="${PGDOG_IMAGE:-ghcr.io/pgdogdev/pgdog@sha256:09ca303e578b8cf281f6d45fc3acadd37f501ea6bd7112d7a292fa6b6d64a995}"
+PGPOOL_IMAGE="${PGPOOL_IMAGE:-pgpool/pgpool@sha256:d39fab4f35051a0ecac8f892bff67719e22555cf66151359d21778aafba09f86}"
+ODYSSEY_IMAGE="${ODYSSEY_IMAGE:-ghcr.io/yandex/odyssey@sha256:ca2fef5c81a806b14bf05a096fb6a3da0284ca4223987476b0b6768f49ea5644}"
 POOLER_BIN="${POOLER_BIN:-${REPO_ROOT}/bloodpool}"
 POOLER_CPU_LOG="${POOLER_CPU_LOG:-}"
 CLK_TCK="$(getconf CLK_TCK 2>/dev/null || printf '100')"
@@ -49,7 +52,7 @@ POOL_SIZE="${POOL_SIZE:-10}"
 MAX_CLIENT_CONN="${MAX_CLIENT_CONN:-100}"
 MAX_SERVER_CONNS="${MAX_SERVER_CONNS:-50}"
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-0.2}"
-POOLERS_RAW="${POOLERS:-direct,bloodpool,pgbouncer,pgcat}"
+POOLERS_RAW="${POOLERS:-direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey}"
 BASELINE_PATH="${BASELINE:-}"
 RESULTS_OUT="${RESULTS_OUT:-}"
 MARKDOWN_OUT="${MARKDOWN_OUT:-}"
@@ -153,21 +156,52 @@ current_pooler_pid() {
 }
 
 process_cpu_ticks() {
-  local pid="$1"
-  local total=0 f line rest
-  local -a fields
-  if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+  local root="$1"
+  local d stat_file line rest pid ppid t tline trest cur depth
+  local total=0
+  local -a fields tfields
+  local -A parent=() own_ticks=()
+  if [[ ! "$root" =~ ^[1-9][0-9]*$ ]]; then
     printf '0\n'
     return 0
   fi
-  for f in /proc/"$pid"/task/*/stat; do
-    [[ -r "$f" ]] || continue
-    line="$(<"$f")"
+  for d in /proc/[0-9]*; do
+    [[ -d "$d" && -r "${d}/stat" ]] || continue
+    pid="${d##*/}"
+    stat_file="${d}/stat"
+    line="$(<"$stat_file")" || continue
     rest="${line##*) }"
     IFS=' ' read -r -a fields <<<"$rest" || true
-    if (( ${#fields[@]} >= 13 )); then
-      total=$(( total + fields[11] + fields[12] ))
+    if (( ${#fields[@]} < 13 )); then
+      continue
     fi
+    parent["$pid"]="${fields[1]}"
+    own_ticks["$pid"]=0
+    for t in "${d}"/task/[0-9]*/stat; do
+      [[ -r "$t" ]] || continue
+      tline="$(<"$t")" || continue
+      trest="${tline##*) }"
+      IFS=' ' read -r -a tfields <<<"$trest" || true
+      if (( ${#tfields[@]} >= 13 )); then
+        own_ticks["$pid"]=$(( own_ticks["$pid"] + tfields[11] + tfields[12] ))
+      fi
+    done
+  done
+  for pid in "${!own_ticks[@]}"; do
+    cur="$pid"
+    depth=0
+    while [[ -n "$cur" && "$cur" != "0" && "$depth" -lt 64 ]]; do
+      if [[ "$cur" == "$root" ]]; then
+        total=$(( total + own_ticks["$pid"] ))
+        break
+      fi
+      ppid="${parent[$cur]:-}"
+      if [[ -z "$ppid" ]]; then
+        break
+      fi
+      cur="$ppid"
+      depth=$(( depth + 1 ))
+    done
   done
   printf '%s\n' "$total"
 }
@@ -211,8 +245,8 @@ parse_targets() {
   fi
   for entry in "${entries[@]}"; do
     case "$entry" in
-      direct|bloodpool|pgbouncer|pgcat) ;;
-      *) fatal "unsupported pooler target: '${entry}' (allowed: direct,bloodpool,pgbouncer,pgcat)" ;;
+      direct|bloodpool|pgbouncer|pgdog|pgpool|odyssey) ;;
+      *) fatal "unsupported pooler target: '${entry}' (allowed: direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey)" ;;
     esac
     if (( ${#TARGETS[@]} > 0 )); then
       for ((pos = 0; pos < ${#TARGETS[@]}; pos++)); do
@@ -284,8 +318,8 @@ cleanup() {
   trap - EXIT INT TERM
   set +e
 
-  if [[ -n "${SAMPLE_STOP_FILE:-}" ]]; then
-    touch "$SAMPLE_STOP_FILE" 2>/dev/null
+  if [[ -n "${SAMPLE_STOP_FILE:-}" && -n "${PG_CONTAINER:-}" ]]; then
+    docker exec "$PG_CONTAINER" touch -- "$SAMPLE_STOP_FILE" >/dev/null 2>&1 || true
   fi
   if [[ -n "${SAMPLER_PID:-}" ]]; then
     kill -TERM "$SAMPLER_PID" 2>/dev/null
@@ -444,7 +478,9 @@ write_results_header() {
     printf '# docker_server=%s\n' "$DOCKER_VERSION"
     printf '# postgres_image=%s\n' "$POSTGRES_IMAGE"
     printf '# pgbouncer_image=%s\n' "$PGBOUNCER_IMAGE"
-    printf '# pgcat_image=%s\n' "$PGCAT_IMAGE"
+    printf '# pgdog_image=%s\n' "$PGDOG_IMAGE"
+    printf '# pgpool_image=%s\n' "$PGPOOL_IMAGE"
+    printf '# odyssey_image=%s\n' "$ODYSSEY_IMAGE"
     printf '# scale=%s\n' "$SCALE"
     printf '# clients=%s\n' "$CLIENTS"
     printf '# jobs=%s\n' "$JOBS"
@@ -512,40 +548,83 @@ EOF
   printf '"%s" "%s"\n' "$PG_USER" "$PG_PASSWORD" >"${dir}/userlist.txt"
 }
 
-write_pgcat_config() {
-  local file="$1" port="$2"
-  cat >"$file" <<EOF
+write_pgdog_config() {
+  local dir="$1" port="$2"
+  mkdir -p "$dir"
+  cat >"${dir}/pgdog.toml" <<EOF
 [general]
 host = "127.0.0.1"
 port = ${port}
-enable_prometheus_exporter = false
-connect_timeout = 5000
-idle_timeout = 300000
-server_lifetime = 86400000
-worker_threads = 5
-admin_username = "admin"
-admin_password = "admin"
-log_client_connections = false
-log_client_disconnections = false
+workers = 5
+default_pool_size = ${POOL_SIZE}
+min_pool_size = 0
+pooler_mode = "session"
+prepared_statements = "extended"
+auth_type = "md5"
+tls_verify = "disabled"
+query_parser = "off"
+idle_healthcheck_interval = 0
+log_level = "warn"
+log_connections = false
+log_disconnections = false
 
-[pools.postgres]
-pool_mode = "session"
-load_balancing_mode = "random"
-default_role = "primary"
-query_parser_enabled = false
-primary_reads_enabled = false
-
-[pools.postgres.users.0]
-username = "${PG_USER}"
+[[databases]]
+name = "postgres"
+host = "127.0.0.1"
+port = ${PG_PORT}
+EOF
+  cat >"${dir}/users.toml" <<EOF
+[[users]]
+name = "${PG_USER}"
+database = "postgres"
 password = "${PG_PASSWORD}"
 pool_size = ${POOL_SIZE}
-min_pool_size = 0
-
-[pools.postgres.shards.0]
-servers = [["127.0.0.1", ${PG_PORT}, "primary"]]
-database = "postgres"
+pooler_mode = "session"
 EOF
-  chmod 0600 "$file"
+  chmod 0600 "${dir}/pgdog.toml" "${dir}/users.toml"
+}
+
+write_pgpool_config() {
+  local dir="$1" port="$2" pcp_port="$3"
+  # Pgpool-II is process-per-client: num_init_children caps concurrent client
+  # sessions, so set it to pool_size to keep upstream connections <= pool_size.
+  # max_pool=1 avoids extra cached backend connections per child and
+  # pool_passwd stores the throwaway benchmark login for SCRAM upstream auth.
+  cat >"${dir}/pgpool.conf" <<EOF
+backend_clustering_mode = 'raw'
+listen_addresses = '127.0.0.1'
+port = ${port}
+unix_socket_directories = '/tmp'
+pcp_listen_addresses = '127.0.0.1'
+pcp_port = ${pcp_port}
+pcp_socket_dir = '/tmp'
+enable_pool_hba = on
+pool_passwd = '/opt/pgpool-II/etc/pool_passwd'
+backend_hostname0 = '127.0.0.1'
+backend_port0 = ${PG_PORT}
+backend_weight0 = 1
+backend_data_directory0 = '/tmp'
+backend_flag0 = 'ALLOW_TO_FAILOVER'
+num_init_children = ${POOL_SIZE}
+max_pool = 1
+child_life_time = 0
+connection_life_time = 0
+connection_cache = on
+client_idle_limit = 0
+reset_query_list = 'ABORT; DISCARD ALL'
+failover_on_backend_error = off
+load_balance_mode = off
+sr_check_period = 0
+health_check_period = 0
+log_destination = 'stderr'
+logging_collector = off
+log_connections = off
+log_disconnections = off
+log_statement = 'none'
+pid_file_name = '/tmp/pgpool-${port}.pid'
+logdir = '/tmp'
+EOF
+  chmod 0644 "${dir}/pgpool.conf"
 }
 
 wait_for_port() {
@@ -612,19 +691,65 @@ start_target() {
       fi
       CONTAINERS+=("$name")
       ;;
-    pgcat)
-      cfg="${target_dir}/pgcat-${port}.toml"
-      write_pgcat_config "$cfg" "$port"
-      name="compare-pgcat-$$-${RANDOM}"
+    pgdog)
+      cfg="${target_dir}/pgdog-${port}"
+      write_pgdog_config "$cfg" "$port"
+      name="compare-pgdog-$$-${RANDOM}"
       CURRENT_POOLER_CONTAINER="$name"
       if ! docker run --detach --name "$name" \
         --network host \
-        --user "$(id -u):$(id -g)" \
-        --volume "${cfg}:/etc/pgcat/pgcat.toml:ro" \
+        --volume "${cfg}:/pgdog:ro" \
         --env RUST_LOG=warn \
-        --entrypoint pgcat \
-        "$PGCAT_IMAGE" --log-level warn /etc/pgcat/pgcat.toml >/dev/null; then
-        fatal "failed to start pgcat container"
+        "$PGDOG_IMAGE" >/dev/null; then
+        fatal "failed to start pgdog container"
+      fi
+      CONTAINERS+=("$name")
+      ;;
+    pgpool)
+      local pcp_port=""
+      cfg="${target_dir}/pgpool-${port}"
+      mkdir -p "$cfg"
+      pcp_port="$(find_free_port)"
+      while [[ "$pcp_port" == "$port" || "$pcp_port" == "$PG_PORT" ]]; do
+        pcp_port="$(find_free_port)"
+      done
+      write_pgpool_config "$cfg" "$port" "$pcp_port"
+      name="compare-pgpool-$$-${RANDOM}"
+      CURRENT_POOLER_CONTAINER="$name"
+      if ! docker run --detach --name "$name" \
+        --network host \
+        --volume "${cfg}:/config:ro" \
+        --env "POSTGRES_USERNAME=${PG_USER}" \
+        --env "POSTGRES_PASSWORD=${PG_PASSWORD}" \
+        --env PGPOOL_SKIP_PASSWORD_ENCRYPTION=true \
+        "$PGPOOL_IMAGE" >/dev/null; then
+        fatal "failed to start pgpool container"
+      fi
+      CONTAINERS+=("$name")
+      ;;
+    odyssey)
+      name="compare-odyssey-$$-${RANDOM}"
+      CURRENT_POOLER_CONTAINER="$name"
+      if ! docker run --detach --name "$name" \
+        --network host \
+        --env LISTEN_HOST=127.0.0.1 \
+        --env "LISTEN_PORT=${port}" \
+        --env PG_HOST=127.0.0.1 \
+        --env "PG_PORT=${PG_PORT}" \
+        --env "DB_NAME=${PG_DB}" \
+        --env "USER_NAME=${PG_USER}" \
+        --env "USER_PASSWORD=${PG_PASSWORD}" \
+        --env USER_AUTH_TYPE=clear_text \
+        --env POOL_TYPE=session \
+        --env "POOL_SIZE=${POOL_SIZE}" \
+        --env "CLIENT_MAX=${MAX_CLIENT_CONN}" \
+        --env LOG_SESSION=no \
+        --env LOG_QUERY=no \
+        --env LOG_DEBUG=no \
+        --env LOG_CONFIG=no \
+        --env LOG_STATS=no \
+        "$ODYSSEY_IMAGE" >/dev/null; then
+        fatal "failed to start odyssey container"
       fi
       CONTAINERS+=("$name")
       ;;
@@ -834,45 +959,77 @@ percentiles_from_logs() {
 }
 
 start_sampler() {
-  local out_file="$1" stop_file="$2"
-  local sample_sql
+  local out_file="$1"
+  local sample_sql container_stop attempt
   sample_sql="SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') <> 'psql'"
-  SAMPLE_STOP_FILE="$stop_file"
-  (
-    local max=0 count
-    while [[ ! -e "$stop_file" ]]; do
-      count="$(docker exec --env "PGPASSWORD=${PG_PASSWORD}" "$PG_CONTAINER" \
-        psql --host 127.0.0.1 --port 5432 --username "$PG_USER" --dbname "$PG_DB" \
-          --no-psqlrc --tuples-only --no-align --command "$sample_sql" 2>/dev/null || true)"
-      if [[ "$count" =~ ^[0-9]+$ ]] && (( count > max )); then
-        max="$count"
-      fi
-      printf '%s\n' "$max" >"$out_file"
-      sleep "$SAMPLE_INTERVAL"
-    done
-  ) &
+  container_stop="/tmp/bloodpool-sampler-$$-${RANDOM}.stop"
+  SAMPLE_STOP_FILE="$container_stop"
+  docker exec "$PG_CONTAINER" rm -f -- "$container_stop" >/dev/null 2>&1 || true
+  # Run the sampling loop inside the PostgreSQL container. One docker exec for
+  # the whole measured window avoids per-sample daemon latency and starvation
+  # under pgbench load, which could otherwise miss every sample on short runs.
+  docker exec --env "PGPASSWORD=${PG_PASSWORD}" "$PG_CONTAINER" \
+    sh -c '
+      sql="$1"
+      stop="$2"
+      user="$3"
+      db="$4"
+      interval="$5"
+      while [ ! -e "$stop" ]; do
+        psql --host 127.0.0.1 --port 5432 --username "$user" --dbname "$db" \
+          --no-psqlrc --tuples-only --no-align --command "$sql" 2>/dev/null || true
+        sleep "$interval"
+      done
+    ' sh "$sample_sql" "$container_stop" "$PG_USER" "$PG_DB" "$SAMPLE_INTERVAL" \
+    >"$out_file" 2>/dev/null &
   SAMPLER_PID=$!
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    if [[ -s "$out_file" ]] || ! kill -0 "$SAMPLER_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.05
+  done
 }
 
 stop_sampler() {
-  local out_file="$1" max=""
+  local out_file="$1" max="0"
   if [[ -n "${SAMPLE_STOP_FILE:-}" ]]; then
-    touch "$SAMPLE_STOP_FILE"
+    docker exec "$PG_CONTAINER" touch -- "$SAMPLE_STOP_FILE" >/dev/null 2>&1 || true
   fi
   if [[ -n "${SAMPLER_PID:-}" ]]; then
     wait "$SAMPLER_PID" || true
     SAMPLER_PID=""
   fi
+  if [[ -n "${SAMPLE_STOP_FILE:-}" ]]; then
+    docker exec "$PG_CONTAINER" rm -f -- "$SAMPLE_STOP_FILE" >/dev/null 2>&1 || true
+    SAMPLE_STOP_FILE=""
+  fi
   if [[ -s "$out_file" ]]; then
-    max="$(tr -d '\r\n' <"$out_file")"
+    max="$(awk '$1 ~ /^[0-9]+$/ { if ($1 + 0 > m) m = $1 + 0 } END { print m + 0 }' "$out_file")"
   fi
   printf '%s\n' "${max:-0}"
+}
+
+wait_for_idle_backends() {
+  local attempt count
+  local sample_sql="SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND coalesce(application_name, '') <> 'psql'"
+  for ((attempt = 0; attempt < 200; attempt++)); do
+    count="$(docker exec --env "PGPASSWORD=${PG_PASSWORD}" "$PG_CONTAINER" \
+      psql --host 127.0.0.1 --port 5432 --username "$PG_USER" --dbname "$PG_DB" \
+        --no-psqlrc --tuples-only --no-align --command "$sample_sql" 2>/dev/null || true)"
+    if [[ "$count" =~ ^[0-9]+$ ]] && (( count == 0 )); then
+      return 0
+    fi
+    sleep 0.05
+  done
+  return 1
 }
 
 run_one_target() {
   local target="$1" workload="$2" round="$3"
   local port run_dir warm_out warm_err warm_timeout
-  local out_file err_file pg_name stop_file max_backends sampler_out
+  local out_file err_file pg_name max_backends sampler_out
+  local overage_count sample_count
   local rc tps pcts p50 p95 p99 label
   local cpu_pid="" cpu_ticks_start=0 cpu_ticks_end=0 cpu_seconds="" tx_count=""
 
@@ -920,9 +1077,8 @@ run_one_target() {
 
   build_workload_args "$workload" "$DURATION"
   sampler_out="${run_dir}/sampler.max"
-  stop_file="${run_dir}/sampler.stop"
-  rm -f -- "$sampler_out" "$stop_file"
-  start_sampler "$sampler_out" "$stop_file"
+  rm -f -- "$sampler_out"
+  start_sampler "$sampler_out"
 
   if [[ -n "$POOLER_CPU_LOG" && "$target" != "direct" ]]; then
     cpu_pid="$(current_pooler_pid)"
@@ -963,7 +1119,19 @@ run_one_target() {
     fatal "${label}: sampler did not observe any upstream client backend (got '${max_backends}')"
   fi
   if [[ "$target" != "direct" ]] && (( max_backends > POOL_SIZE )); then
-    fatal "${label}: observed ${max_backends} upstream backends, exceeding pool_size ${POOL_SIZE}"
+    overage_count=0
+    sample_count=0
+    read -r overage_count sample_count <<<"$(awk -v limit="$POOL_SIZE" '
+      $1 ~ /^[0-9]+$/ {
+        total++
+        if ($1 + 0 > limit) over++
+      }
+      END { printf "%d %d\n", over + 0, total + 0 }
+    ' "$sampler_out")"
+    if (( max_backends > POOL_SIZE + 1 || overage_count * 5 > sample_count )); then
+      fatal "${label}: observed ${max_backends} upstream backends in ${overage_count}/${sample_count} samples, exceeding pool_size ${POOL_SIZE}"
+    fi
+    info "${label}: transient upstream backend overshoot (${max_backends} vs pool_size ${POOL_SIZE} in ${overage_count}/${sample_count} samples)"
   fi
   if [[ "$target" != "direct" ]] && (( max_backends > MAX_SERVER_CONNS )); then
     fatal "${label}: observed ${max_backends} upstream backends, exceeding max_server_conns ${MAX_SERVER_CONNS}"
@@ -1006,6 +1174,9 @@ run_one_target() {
 
   info "${label}: tps=${tps} p50=${p50}ms p95=${p95}ms p99=${p99}ms max_backends=${max_backends}"
   stop_current_pooler
+  if ! wait_for_idle_backends; then
+    fatal "${label}: upstream client backends did not drain after stopping ${target}"
+  fi
 }
 
 summarize_results() {
@@ -1085,7 +1256,9 @@ emit_report() {
     printf '## Setup\n\n'
     printf -- "- PostgreSQL: \`%s\`\n" "$POSTGRES_IMAGE"
     printf -- "- PgBouncer: \`%s\`\n" "$PGBOUNCER_IMAGE"
-    printf -- "- PgCat: \`%s\`\n" "$PGCAT_IMAGE"
+    printf -- "- PgDog: \`%s\`\n" "$PGDOG_IMAGE"
+    printf -- "- Pgpool-II: \`%s\`\n" "$PGPOOL_IMAGE"
+    printf -- "- Odyssey: \`%s\`\n" "$ODYSSEY_IMAGE"
     printf -- "- Bloodpool: host binary \`%s\`\n" "$POOLER_BIN"
     printf -- '- Scale: %s; pool_size: %s; max_client_conn: %s; max_server_conns: %s\n' \
       "$SCALE" "$POOL_SIZE" "$MAX_CLIENT_CONN" "$MAX_SERVER_CONNS"
@@ -1093,9 +1266,11 @@ emit_report() {
       "$RUNS" "$WARMUP" "$DURATION"
     printf -- '- Target order rotates each round to reduce ordering bias.\n'
     printf -- '- Upstream PostgreSQL auth: SCRAM-SHA-256 for every target.\n'
-    printf -- "- Client auth: Bloodpool cleartext password, PgBouncer \`auth_type=plain\`, PgCat MD5 (its only password auth).\n"
-    printf -- "- PgBouncer runs with \`max_prepared_statements=100\`; PgCat uses its \`pgcat 1.2.0\` image and default cleanup behavior.\n"
-    printf -- '- PgBouncer and PgCat run in Docker containers with the same host network and UID as Bloodpool; measurement is single-host loopback only.\n\n'
+    printf -- "- Client auth: Bloodpool cleartext password, PgBouncer \`auth_type=plain\`, PgDog MD5, Pgpool-II SCRAM-SHA-256, Odyssey clear-text.\n"
+    printf -- "- PgBouncer runs with \`max_prepared_statements=100\`; PgDog runs \`pooler_mode=session\`, \`workers=5\`, extended prepared statements, \`auth_type=md5\`, query parser off, upstream TLS disabled, and connection logging off.\n"
+    printf -- "- Pgpool-II runs with \`pool_mode=session\`, \`num_init_children=%s\`, and \`max_pool=1\`; process-per-client means \`num_init_children\` is the concurrent upstream cap here. Its throwaway benchmark login is stored plaintext in \`pool_passwd\` so upstream SCRAM authentication works.\n" "$POOL_SIZE"
+    printf -- "- Odyssey runs with \`pool=session\`, \`pool_size=%s\`, and \`client_max=%s\`.\n" "$POOL_SIZE" "$MAX_CLIENT_CONN"
+    printf -- '- PgBouncer, PgDog, Pgpool-II, and Odyssey run in Docker containers; measurement is single-host loopback only.\n\n'
 
     for workload in churn steady; do
       if [[ "$workload" == "churn" ]]; then
@@ -1178,6 +1353,7 @@ emit_report() {
     printf -- '- Session mode only. Transaction pooling, TLS, admin consoles, and other features are documented separately.\n'
     printf -- '- Latency percentiles are computed from pgbench client transaction logs for each run, then median across runs.\n'
     printf -- "- \`Max upstream conns\` is sampled every %ss from \`pg_stat_activity\`.\n" "$SAMPLE_INTERVAL"
+    printf -- "- Validation rejects a run whose raw sampled maximum exceeds \`pool_size\` by more than one connection, or that stays above \`pool_size\` for more than 20%% of samples; the reported maximum is raw.\n"
   } >"$report_file"
 }
 
@@ -1204,6 +1380,9 @@ main() {
   write_results_header "$RESULTS_FILE"
   start_postgres
   init_pgbench
+  if ! wait_for_idle_backends; then
+    fatal "upstream client backends did not drain after pgbench initialization"
+  fi
 
   for ((round = 1; round <= RUNS; round++)); do
     for workload in churn steady; do

@@ -4,7 +4,7 @@ IFS=$'\n\t'
 
 # Canonical benchmark harness for the performance-parity phase.
 # Primary metric: cpu_perf_ratio (higher is better), the weaker of Bloodpool's
-# steady and connection-churn CPU-efficiency ratios against PgBouncer and PgCat.
+# steady and connection-churn CPU-efficiency ratios against PgBouncer and PgDog.
 # CPU efficiency is competitor CPU-seconds per Bloodpool CPU-second per
 # transaction, measured from /proc for each pooler during the exact pgbench
 # window. It is stable on shared hosts, where TPS ratios swing with scheduler
@@ -188,7 +188,7 @@ run_performance_benchmark() {
   POOLER_BIN="$POOLER_BIN" \
   POOLER_CPU_LOG="${WORK_DIR}/pooler-cpu.tsv" \
   scripts/compare-poolers.sh \
-    --poolers bloodpool,pgbouncer,pgcat \
+    --poolers bloodpool,pgbouncer,pgdog \
     --runs 7 \
     --duration 3 \
     --warmup 1 \
@@ -254,7 +254,7 @@ emit_perf_metrics() {
       ws[2] = "churn"
       targets[1] = "bloodpool"
       targets[2] = "pgbouncer"
-      targets[3] = "pgcat"
+      targets[3] = "pgdog"
       for (ti = 1; ti <= 3; ti++) {
         t = targets[ti]
         for (wi = 1; wi <= 2; wi++) {
@@ -279,52 +279,52 @@ emit_perf_metrics() {
         for (r = 1; r <= n; r++) {
           b = tps["bloodpool" SUBSEP w SUBSEP r]
           pgb = tps["pgbouncer" SUBSEP w SUBSEP r]
-          pgc = tps["pgcat" SUBSEP w SUBSEP r]
-          if (!(b > 0) || !(pgb > 0) || !(pgc > 0)) {
+          pgd = tps["pgdog" SUBSEP w SUBSEP r]
+          if (!(b > 0) || !(pgb > 0) || !(pgd > 0)) {
             printf "[autoresearch] invalid TPS sample in %s round %d\n", w, r > "/dev/stderr"
             exit 1
           }
           data[w "-pgb", r] = b / pgb
-          data[w "-pgc", r] = b / pgc
+          data[w "-pgd", r] = b / pgd
         }
         vs_pgb = median(w "-pgb", n)
-        vs_pgc = median(w "-pgc", n)
-        ratio = (vs_pgb < vs_pgc ? vs_pgb : vs_pgc)
+        vs_pgd = median(w "-pgd", n)
+        ratio = (vs_pgb < vs_pgd ? vs_pgb : vs_pgd)
         if (w == "steady") {
           steady_ratio = ratio
           steady_vs_pgb = vs_pgb
-          steady_vs_pgc = vs_pgc
+          steady_vs_pgd = vs_pgd
         } else {
           churn_ratio = ratio
           churn_vs_pgb = vs_pgb
-          churn_vs_pgc = vs_pgc
+          churn_vs_pgd = vs_pgd
         }
         med_b = tps_median("bloodpool", w, n)
         med_pgb = tps_median("pgbouncer", w, n)
-        med_pgc = tps_median("pgcat", w, n)
+        med_pgd = tps_median("pgdog", w, n)
         if (w == "steady") {
           b_steady = med_b
           pgb_steady = med_pgb
-          pgc_steady = med_pgc
+          pgd_steady = med_pgd
         } else {
           b_churn = med_b
           pgb_churn = med_pgb
-          pgc_churn = med_pgc
+          pgd_churn = med_pgd
         }
       }
       perf_ratio = (steady_ratio < churn_ratio ? steady_ratio : churn_ratio)
       printf "METRIC bloodpool_steady_tps=%.3f\n", b_steady
       printf "METRIC pgbouncer_steady_tps=%.3f\n", pgb_steady
-      printf "METRIC pgcat_steady_tps=%.3f\n", pgc_steady
+      printf "METRIC pgdog_steady_tps=%.3f\n", pgd_steady
       printf "METRIC perf_steady_ratio=%.4f\n", steady_ratio
       printf "METRIC perf_steady_vs_pgbouncer=%.4f\n", steady_vs_pgb
-      printf "METRIC perf_steady_vs_pgcat=%.4f\n", steady_vs_pgc
+      printf "METRIC perf_steady_vs_pgdog=%.4f\n", steady_vs_pgd
       printf "METRIC bloodpool_churn_tps=%.3f\n", b_churn
       printf "METRIC pgbouncer_churn_tps=%.3f\n", pgb_churn
-      printf "METRIC pgcat_churn_tps=%.3f\n", pgc_churn
+      printf "METRIC pgdog_churn_tps=%.3f\n", pgd_churn
       printf "METRIC perf_churn_ratio=%.4f\n", churn_ratio
       printf "METRIC perf_churn_vs_pgbouncer=%.4f\n", churn_vs_pgb
-      printf "METRIC perf_churn_vs_pgcat=%.4f\n", churn_vs_pgc
+      printf "METRIC perf_churn_vs_pgdog=%.4f\n", churn_vs_pgd
       printf "METRIC perf_ratio=%.4f\n", perf_ratio
     }
   ' "$results"
@@ -385,7 +385,7 @@ emit_cpu_metrics() {
       ws[2] = "churn"
       targets[1] = "bloodpool"
       targets[2] = "pgbouncer"
-      targets[3] = "pgcat"
+      targets[3] = "pgdog"
       for (ti = 1; ti <= 3; ti++) {
         t = targets[ti]
         for (wi = 1; wi <= 2; wi++) {
@@ -410,49 +410,49 @@ emit_cpu_metrics() {
         for (r = 1; r <= n; r++) {
           b = cputx["bloodpool" SUBSEP w SUBSEP r]
           pgb = cputx["pgbouncer" SUBSEP w SUBSEP r]
-          pgc = cputx["pgcat" SUBSEP w SUBSEP r]
-          if (!(b > 0) || !(pgb > 0) || !(pgc > 0)) {
+          pgd = cputx["pgdog" SUBSEP w SUBSEP r]
+          if (!(b > 0) || !(pgb > 0) || !(pgd > 0)) {
             printf "[autoresearch] invalid CPU sample in %s round %d\n", w, r > "/dev/stderr"
             exit 1
           }
           data[w "-pgb", r] = pgb / b
-          data[w "-pgc", r] = pgc / b
+          data[w "-pgd", r] = pgd / b
         }
         vs_pgb = median(w "-pgb", n)
-        vs_pgc = median(w "-pgc", n)
-        ratio = (vs_pgb < vs_pgc ? vs_pgb : vs_pgc)
+        vs_pgd = median(w "-pgd", n)
+        ratio = (vs_pgb < vs_pgd ? vs_pgb : vs_pgd)
         med_b = cpu_median("bloodpool", w, n)
         med_pgb = cpu_median("pgbouncer", w, n)
-        med_pgc = cpu_median("pgcat", w, n)
+        med_pgd = cpu_median("pgdog", w, n)
         if (w == "steady") {
           cpu_steady_ratio = ratio
           cpu_steady_vs_pgb = vs_pgb
-          cpu_steady_vs_pgc = vs_pgc
+          cpu_steady_vs_pgd = vs_pgd
           b_cpu_steady = med_b
           pgb_cpu_steady = med_pgb
-          pgc_cpu_steady = med_pgc
+          pgd_cpu_steady = med_pgd
         } else {
           cpu_churn_ratio = ratio
           cpu_churn_vs_pgb = vs_pgb
-          cpu_churn_vs_pgc = vs_pgc
+          cpu_churn_vs_pgd = vs_pgd
           b_cpu_churn = med_b
           pgb_cpu_churn = med_pgb
-          pgc_cpu_churn = med_pgc
+          pgd_cpu_churn = med_pgd
         }
       }
       cpu_perf_ratio = (cpu_steady_ratio < cpu_churn_ratio ? cpu_steady_ratio : cpu_churn_ratio)
       printf "METRIC bloodpool_steady_cpu_us=%.3f\n", b_cpu_steady
       printf "METRIC pgbouncer_steady_cpu_us=%.3f\n", pgb_cpu_steady
-      printf "METRIC pgcat_steady_cpu_us=%.3f\n", pgc_cpu_steady
+      printf "METRIC pgdog_steady_cpu_us=%.3f\n", pgd_cpu_steady
       printf "METRIC cpu_steady_ratio=%.4f\n", cpu_steady_ratio
       printf "METRIC cpu_steady_vs_pgbouncer=%.4f\n", cpu_steady_vs_pgb
-      printf "METRIC cpu_steady_vs_pgcat=%.4f\n", cpu_steady_vs_pgc
+      printf "METRIC cpu_steady_vs_pgdog=%.4f\n", cpu_steady_vs_pgd
       printf "METRIC bloodpool_churn_cpu_us=%.3f\n", b_cpu_churn
       printf "METRIC pgbouncer_churn_cpu_us=%.3f\n", pgb_cpu_churn
-      printf "METRIC pgcat_churn_cpu_us=%.3f\n", pgc_cpu_churn
+      printf "METRIC pgdog_churn_cpu_us=%.3f\n", pgd_cpu_churn
       printf "METRIC cpu_churn_ratio=%.4f\n", cpu_churn_ratio
       printf "METRIC cpu_churn_vs_pgbouncer=%.4f\n", cpu_churn_vs_pgb
-      printf "METRIC cpu_churn_vs_pgcat=%.4f\n", cpu_churn_vs_pgc
+      printf "METRIC cpu_churn_vs_pgdog=%.4f\n", cpu_churn_vs_pgd
       printf "METRIC cpu_perf_ratio=%.4f\n", cpu_perf_ratio
     }
   ' "$cpu_log"
