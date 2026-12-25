@@ -449,6 +449,65 @@ test "pool reuses matching idle backend with probe idle" {
     assert p.head_waiter() is .None
 }
 
+test "pool head pending backend detection" {
+    let p = new_pool(2, 2, 100, 1000)
+    let w1 = p.enqueue_waiter(1, k(1, 1), 10)
+    assert !p.head_has_pending_backend()
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { waiter: waiter, backend_id: backend_id, .. } => waiter == w1 && backend_id == 1, _ => false }
+    assert p.head_has_pending_backend()
+    assert p.mark_probing(1)
+    assert p.head_has_pending_backend()
+    let r1 = p.finish_probe(1, true, 20)
+    assert match r1 { .Ready { waiter: waiter, backend_id: backend_id } => waiter == w1 && backend_id == 1, _ => false }
+    assert !p.head_has_pending_backend()
+    let rel = p.begin_release(1, true, false, 30)
+    assert match rel { .ResetBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    let _ = p.enqueue_waiter(2, k(2, 2), 40)
+    assert !p.head_has_pending_backend()
+}
+
+test "pool reset does not steal waiter with pending probe" {
+    let p = new_pool(2, 2, 100, 1000)
+    let w1 = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { waiter: waiter, backend_id: backend_id, .. } => waiter == w1 && backend_id == 1, _ => false }
+    let r1 = p.finish_probe(1, true, 20)
+    assert match r1 { .Ready { waiter: waiter, backend_id: backend_id } => waiter == w1 && backend_id == 1, _ => false }
+
+    let w2 = p.enqueue_waiter(2, k(1, 1), 30)
+    let o2 = p.try_prepare_head(30)
+    assert match o2 { .ConnectNew { waiter: waiter, backend_id: backend_id, .. } => waiter == w2 && backend_id == 2, _ => false }
+    let r2 = p.finish_probe(2, true, 40)
+    assert match r2 { .Ready { waiter: waiter, backend_id: backend_id } => waiter == w2 && backend_id == 2, _ => false }
+
+    let rel1 = p.begin_release(1, true, false, 50)
+    assert match rel1 { .ResetBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    let fr1 = p.finish_reset(1, true, false, 60)
+    assert match fr1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+
+    let w3 = p.enqueue_waiter(3, k(1, 1), 70)
+    assert !p.head_has_pending_backend()
+    let o3 = p.try_prepare_head(70)
+    assert match o3 {
+        .ProbeIdle { waiter: waiter, backend_id: backend_id } => waiter == w3 && backend_id == 1
+        _ => false
+    }
+    assert p.head_has_pending_backend()
+
+    let rel2 = p.begin_release(2, true, false, 80)
+    assert match rel2 { .ResetBackend { backend_id: backend_id } => backend_id == 2, _ => false }
+    assert p.head_has_pending_backend()
+    let fr2 = p.finish_reset(2, true, false, 90)
+    assert match fr2 { .Idle { backend_id: backend_id } => backend_id == 2, _ => false }
+    assert match p.head_waiter() { .Some(h) => h == w3, .None => false }
+
+    let r3 = p.finish_probe(1, true, 100)
+    assert match r3 { .Ready { waiter: waiter, backend_id: backend_id } => waiter == w3 && backend_id == 1, _ => false }
+    assert p.head_waiter() is .None
+    assert match p.backend(2) { .Some(b) => b.state is .Idle, .None => false }
+}
+
 test "pool lru idle eviction when global cap is reached" {
     let p = new_pool(2, 2, 100, 1000)
     let _ = p.enqueue_waiter(1, k(1, 1), 100)

@@ -189,6 +189,24 @@ pub fn PoolState.has_waiter(p: PoolState, client_id: u64) -> bool {
     false
 }
 
+pub fn PoolState.head_has_pending_backend(p: PoolState) -> bool {
+    let head_opt = p.head_waiter()
+    let w = match head_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    for i in 0..p.backends.len() {
+        let b = p.backends[i]
+        if b.state == BackendState.Resetting && b.key == w.key {
+            return true
+        }
+        if b.owner_client == w.client_id && (b.state == BackendState.Connecting || b.state == BackendState.Probing) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn PoolState.try_prepare_head(mut p: PoolState, now_ms: u64) -> PrepareOutcome {
     let head = match p.head_waiter() {
         .Some(w) => w
@@ -375,6 +393,16 @@ pub fn PoolState.begin_release(mut p: PoolState, backend_id: u64, clean: bool, s
     }
 }
 
+priv fn waiter_has_pending_backend(p: PoolState, client_id: u64) -> bool {
+    for i in 0..p.backends.len() {
+        let b = p.backends[i]
+        if b.owner_client == client_id && (b.state == BackendState.Connecting || b.state == BackendState.Probing) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn PoolState.finish_reset(mut p: PoolState, backend_id: u64, healthy: bool, shutdown: bool, now_ms: u64) -> FinishReset {
     let idx = match p.backend_index(backend_id) {
         .Some(i) => i
@@ -387,7 +415,7 @@ pub fn PoolState.finish_reset(mut p: PoolState, backend_id: u64, healthy: bool, 
     let b = p.backends[idx]
     match p.head_waiter() {
         .Some(w) => {
-            if w.key == b.key {
+            if w.key == b.key && !waiter_has_pending_backend(p, w.client_id) {
                 let _ = p.waiters.try_remove(0)
                 let updated = BackendSlot {
                     state: BackendState.Active,

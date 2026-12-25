@@ -14,8 +14,7 @@ pub enum Phase {
     TlsHandshake,
     Startup,
     Probe,
-    ResetFirst,
-    ResetSecond,
+    Reset,
     Idle,
     Active
 }
@@ -36,7 +35,6 @@ pub enum ControlEvent {
     StartupComplete,
     ProbeOk,
     ProbeFailed,
-    ResetFirstOk,
     ResetOk,
     ResetFailed,
     Fatal
@@ -45,10 +43,12 @@ pub enum ControlEvent {
 pub struct ParamCache {
     pub entries: Vec<(str, str)>,
     pub total_bytes: u64,
+    priv wire: std.bytes.Bytes,
+    priv wire_dirty: bool,
 }
 
 pub fn ParamCache.new() -> ParamCache {
-    ParamCache { entries: [], total_bytes: 0 }
+    ParamCache { entries: [], total_bytes: 0, wire: std.bytes.Bytes.new(), wire_dirty: false }
 }
 
 pub fn ParamCache.set(mut c: ParamCache, name: str, value: str) -> bool {
@@ -65,6 +65,7 @@ pub fn ParamCache.set(mut c: ParamCache, name: str, value: str) -> bool {
             }
             c.entries[i] = (name.clone(), value.clone())
             c.total_bytes = next_total
+            c.wire_dirty = true
             return true
         }
     }
@@ -73,16 +74,26 @@ pub fn ParamCache.set(mut c: ParamCache, name: str, value: str) -> bool {
     }
     c.entries.push((name.clone(), value.clone()))
     c.total_bytes += add_bytes
+    c.wire_dirty = true
     true
 }
 
-pub fn ParamCache.messages(c: ParamCache) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    for e in c.entries {
-        let msg = bloodpool.protocol.parameter_status(e.0, e.1)
-        out.push_bytes(msg)
+pub fn ParamCache.push_messages(mut c: ParamCache, mut out: std.bytes.Bytes) {
+    if c.wire_dirty {
+        let wire = std.bytes.Bytes.with_capacity(c.total_bytes + c.entries.len() * 5)
+        for e in c.entries {
+            let len = 4 + e.0.len() + 1 + e.1.len() + 1
+            wire.push_byte('S')
+            wire.push_u32_be(len.to_u32())
+            wire.push_str(e.0)
+            wire.push_byte(0)
+            wire.push_str(e.1)
+            wire.push_byte(0)
+        }
+        c.wire = wire
+        c.wire_dirty = false
     }
-    out.into_vec()
+    out.push_bytes(c.wire.view_of())
 }
 
 pub fn parse_parameter_status(payload: [u8]) -> Option<(str, str)> {
@@ -189,6 +200,7 @@ pub struct Upstream {
     pub deadline_ms: u64,
     pub timeout_ms: u64,
     pub request_pending: bool,
+    pub reset_ready_seen: u64,
 }
 
 pub fn Upstream.new(
@@ -228,6 +240,39 @@ pub fn Upstream.new(
         deadline_ms: now_ms + timeout_ms,
         timeout_ms,
         request_pending: false,
+        reset_ready_seen: 0,
+    }
+}
+
+/// Allocation-free placeholder for relay calls that forward frontend frames.
+/// Frontend frames never read or update upstream state.
+pub fn Upstream.placeholder() -> Upstream {
+    Upstream {
+        active: false,
+        fd: -1,
+        pool_id: 0,
+        user_id: 0,
+        database_id: 0,
+        user: "",
+        database: "",
+        application_name: "",
+        client_encoding: Option<str>.None,
+        password: "",
+        phase: Phase.Connecting,
+        auth_step: AuthStep.WaitInitial,
+        scram_client: bloodpool.scram.ScramClient.with_nonce("", ""),
+        scram_started: false,
+        cleared_sent: false,
+        have_backend_key: false,
+        backend_pid: 0,
+        backend_secret: 0,
+        params: ParamCache.new(),
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        deadline_ms: 0,
+        timeout_ms: 0,
+        request_pending: false,
+        reset_ready_seen: 0,
     }
 }
 
@@ -257,20 +302,15 @@ pub fn Upstream.begin_probe(mut u: Upstream, now_ms: u64) {
 }
 
 pub fn Upstream.begin_reset(mut u: Upstream, now_ms: u64) {
-    u.phase = Phase.ResetFirst
+    u.phase = Phase.Reset
+    u.reset_ready_seen = 0
     u.inbox.clear()
     u.outbox.clear()
     u.deadline_ms = now_ms + u.timeout_ms
-    let q = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_one())
-    u.outbox.push_bytes(q)
-}
-
-pub fn Upstream.begin_reset_second(mut u: Upstream, now_ms: u64) {
-    u.phase = Phase.ResetSecond
-    u.inbox.clear()
-    u.deadline_ms = now_ms + u.timeout_ms
-    let q = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_two())
-    u.outbox.push_bytes(q)
+    let first = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_one())
+    let second = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_two())
+    u.outbox.push_bytes(first)
+    u.outbox.push_bytes(second)
 }
 
 pub fn Upstream.enter_idle(mut u: Upstream) {
@@ -287,8 +327,8 @@ pub fn Upstream.enter_active(mut u: Upstream) {
     u.outbox.clear()
 }
 
-pub fn Upstream.param_messages(u: Upstream) -> Vec<u8> {
-    u.params.messages()
+pub fn Upstream.push_param_messages(mut u: Upstream, mut out: std.bytes.Bytes) {
+    u.params.push_messages(mut out)
 }
 
 pub fn Upstream.update_param(mut u: Upstream, payload: [u8]) -> bool {
@@ -473,15 +513,16 @@ priv fn handle_probe_frame(mut u: Upstream, tag: u8, payload: [u8]) -> ControlEv
     .ProbeFailed
 }
 
-priv fn handle_reset_frame(mut u: Upstream, tag: u8, payload: [u8], second: bool) -> ControlEvent {
+priv fn handle_reset_frame(mut u: Upstream, tag: u8, payload: [u8]) -> ControlEvent {
     if tag == 'Z' {
         if payload.len() != 1 || payload[0] != 'I' {
             return .ResetFailed
         }
-        if second {
-            return .ResetOk
+        u.reset_ready_seen += 1
+        if u.reset_ready_seen < 2 {
+            return .None
         }
-        return .ResetFirstOk
+        return .ResetOk
     }
     if tag == 'S' {
         if !u.update_param(payload) {
@@ -534,10 +575,8 @@ pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> Contro
             handle_startup_frame(mut u, tag, payload, now_ms)
         } else if u.phase == Phase.Probe {
             handle_probe_frame(mut u, tag, payload)
-        } else if u.phase == Phase.ResetFirst {
-            handle_reset_frame(mut u, tag, payload, false)
-        } else if u.phase == Phase.ResetSecond {
-            handle_reset_frame(mut u, tag, payload, true)
+        } else if u.phase == Phase.Reset {
+            handle_reset_frame(mut u, tag, payload)
         } else {
             ControlEvent.Fatal
         }

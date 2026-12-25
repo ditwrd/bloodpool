@@ -30,7 +30,7 @@ pub fn RelayParser.new(backend_side: bool) -> RelayParser {
         payload_len: 0,
         tag: 0,
         drop_frame: false,
-        capture: std.bytes.Bytes.with_capacity(256),
+        capture: std.bytes.Bytes.new(),
         capture_kind: 0,
     }
 }
@@ -172,7 +172,7 @@ pub fn RelayParser.feed_frontend(
 ) -> RelayResult {
     let n = data.len()
     let pos: u64 = 0
-    let dummy = bloodpool.upstream.Upstream.new(0, 0, 0, "", "", "bloodpool", Option<str>.None, "", 0, 1)
+    let dummy = bloodpool.upstream.Upstream.placeholder()
     while pos < n {
         if p.payload_rem > 0 {
             let available = n - pos
