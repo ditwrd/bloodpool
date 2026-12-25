@@ -2,9 +2,10 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-# Canonical benchmark harness for the feature-parity phase.
-# Primary metric: weighted feature_score from scripts/parity_probe.py.
-# Secondary metrics: steady/churn TPS ratios against PgBouncer/PgCat.
+# Canonical benchmark harness for the performance-parity phase.
+# Primary metric: perf_ratio (higher is better), the weaker of Bloodpool's
+# steady and connection-churn TPS ratios against the best of PgBouncer/PgCat.
+# Secondary metrics: feature_score (gated at 100), steady/churn ratios and raw TPS.
 # Deterministic workload: fixed pgbench parameters, fresh PostgreSQL data dir,
 # local Docker images only, no network/time-of-day inputs.
 
@@ -157,7 +158,7 @@ run_performance_benchmark() {
   POOLER_BIN="$POOLER_BIN" \
   scripts/compare-poolers.sh \
     --poolers bloodpool,pgbouncer,pgcat \
-    --runs 3 \
+    --runs 5 \
     --duration 3 \
     --warmup 1 \
     --scale 1 \
