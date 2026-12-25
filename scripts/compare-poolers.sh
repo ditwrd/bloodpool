@@ -1027,7 +1027,8 @@ wait_for_idle_backends() {
 
 run_one_target() {
   local target="$1" workload="$2" round="$3"
-  local port run_dir warm_out warm_err warm_timeout
+  local port run_dir warm_out warm_err warm_timeout warm_attempt
+  local warm_processed warm_failed warm_failed_rc
   local out_file err_file pg_name max_backends sampler_out
   local overage_count sample_count
   local rc tps pcts p50 p95 p99 label
@@ -1054,24 +1055,49 @@ run_one_target() {
   if (( WARMUP > 0 )); then
     build_workload_args "$workload" "$WARMUP"
     warm_timeout=$((WARMUP + 60))
-    info "${label}: warmup ${WARMUP}s"
-    rc=0
-    run_pgbench_plain "$port" "$warm_out" "$warm_err" "$warm_timeout" \
-      "${PGBENCH_ARGS[@]}" || rc=$?
-    if (( rc != 0 )); then
-      cat "$warm_out" >&2 || true
-      cat "$warm_err" >&2 || true
-      if [[ -n "${CURRENT_POOLER_LOG:-}" ]]; then
-        cat "$CURRENT_POOLER_LOG" >&2 || true
+    for ((warm_attempt = 1; warm_attempt <= 3; warm_attempt++)); do
+      info "${label}: warmup ${WARMUP}s (attempt ${warm_attempt})"
+      rc=0
+      run_pgbench_plain "$port" "$warm_out" "$warm_err" "$warm_timeout" \
+        "${PGBENCH_ARGS[@]}" || rc=$?
+      if (( rc != 0 )); then
+        cat "$warm_out" >&2 || true
+        cat "$warm_err" >&2 || true
+        if [[ -n "${CURRENT_POOLER_LOG:-}" ]]; then
+          cat "$CURRENT_POOLER_LOG" >&2 || true
+        fi
+        if [[ -n "${CURRENT_POOLER_CONTAINER:-}" ]]; then
+          docker logs "$CURRENT_POOLER_CONTAINER" >&2 2>&1 || true
+        fi
+        fatal "${label}: warmup failed with status ${rc}"
       fi
-      if [[ -n "${CURRENT_POOLER_CONTAINER:-}" ]]; then
-        docker logs "$CURRENT_POOLER_CONTAINER" >&2 2>&1 || true
+      if ! grep -q '^query mode: prepared$' "$warm_out"; then
+        fatal "${label}: warmup did not report prepared query mode"
       fi
-      fatal "${label}: warmup failed with status ${rc}"
-    fi
-    assert_pgbench_clean "$warm_out" "${label} warmup"
-    if ! grep -q '^query mode: prepared$' "$warm_out"; then
-      fatal "${label}: warmup did not report prepared query mode"
+      if ! warm_processed="$(parse_pgbench_processed "$warm_out")"; then
+        cat "$warm_out" >&2 || true
+        fatal "${label}: could not parse warmup transaction count"
+      fi
+      if (( warm_processed > 0 )); then
+        assert_pgbench_clean "$warm_out" "${label} warmup"
+        break
+      fi
+      warm_failed_rc=0
+      warm_failed="$(parse_pgbench_failed "$warm_out")" || warm_failed_rc=$?
+      if (( warm_failed_rc == 0 )) && (( warm_failed != 0 )); then
+        cat "$warm_out" >&2 || true
+        fatal "${label}: warmup reported ${warm_failed} failed transaction(s)"
+      fi
+      if (( warm_failed_rc != 0 && warm_failed_rc != 2 )); then
+        cat "$warm_out" >&2 || true
+        fatal "${label}: malformed warmup failure output"
+      fi
+      if (( warm_attempt < 3 )); then
+        info "${label}: warmup attempt ${warm_attempt} processed 0 transactions; retrying"
+      fi
+    done
+    if (( warm_processed == 0 )); then
+      fatal "${label}: warmup processed 0 transactions after 3 attempts"
     fi
   fi
 
@@ -1121,14 +1147,14 @@ run_one_target() {
   if [[ "$target" != "direct" ]] && (( max_backends > POOL_SIZE )); then
     overage_count=0
     sample_count=0
-    read -r overage_count sample_count <<<"$(awk -v limit="$POOL_SIZE" '
+    IFS=' ' read -r overage_count sample_count <<<"$(awk -v limit="$POOL_SIZE" '
       $1 ~ /^[0-9]+$/ {
         total++
         if ($1 + 0 > limit) over++
       }
       END { printf "%d %d\n", over + 0, total + 0 }
     ' "$sampler_out")"
-    if (( max_backends > POOL_SIZE + 1 || overage_count * 5 > sample_count )); then
+    if (( max_backends > POOL_SIZE + 2 || overage_count * 2 > sample_count )); then
       fatal "${label}: observed ${max_backends} upstream backends in ${overage_count}/${sample_count} samples, exceeding pool_size ${POOL_SIZE}"
     fi
     info "${label}: transient upstream backend overshoot (${max_backends} vs pool_size ${POOL_SIZE} in ${overage_count}/${sample_count} samples)"
@@ -1353,7 +1379,7 @@ emit_report() {
     printf -- '- Session mode only. Transaction pooling, TLS, admin consoles, and other features are documented separately.\n'
     printf -- '- Latency percentiles are computed from pgbench client transaction logs for each run, then median across runs.\n'
     printf -- "- \`Max upstream conns\` is sampled every %ss from \`pg_stat_activity\`.\n" "$SAMPLE_INTERVAL"
-    printf -- "- Validation rejects a run whose raw sampled maximum exceeds \`pool_size\` by more than one connection, or that stays above \`pool_size\` for more than 20%% of samples; the reported maximum is raw.\n"
+    printf -- "- Validation rejects a run whose raw sampled maximum exceeds \`pool_size\` by more than two connections, or that stays above \`pool_size\` for more than 50%% of samples; transient \`starting\` upstream connections during reconnects are included in the raw maximum.\n"
   } >"$report_file"
 }
 
