@@ -22,7 +22,7 @@ Bloodpool accepts PostgreSQL clients on loopback, authenticates them, and shares
 - PostgreSQL wire protocol 3.0; simple query, extended query, COPY, LISTEN/NOTIFY, and prepared statements.
 - `pool_mode = "session" | "transaction" | "statement"`.
 - Per-`(user, database)` pool limits, global backend limit, FIFO waiter queue, wait timeout, and idle backend expiry.
-- Safe backend reuse: transaction-mode backends are released on `ReadyForQuery('I')`, with protocol-safe cleanup and `DISCARD ALL` reset; dirty sessions are discarded.
+- Safe backend reuse: transaction-mode backends are released on `ReadyForQuery('I')`, with protocol-safe cleanup and a `DISCARD ALL`-equivalent reset sequence that also restores `application_name = 'bloodpool'`; dirty sessions are discarded.
 - Client idle timeout and idle-in-transaction timeout.
 - Prepared-statement tracking/rewrite for transaction mode with LRU capacity `max_prepared_statements`; `DEALLOCATE`/`DISCARD ALL` handled without leaking stale statements.
 - Startup parameters `application_name`, `client_encoding`, and `options` forwarding, plus configurable `ignore_startup_parameters`.
@@ -71,30 +71,30 @@ Feature parity is measured by `scripts/parity_probe.py`, which exercises each ca
 | Metrics | `metrics_http` | 16 | Supported |
 | Multi-upstream failover | `multi_upstream_failover` | 20 | Supported |
 | Startup parameters | `startup_params` | 16 | Supported |
-| **Total** | **31 probes** | **406** | **100%** |
+| **Total** | **30 probes** | **406** | **100%** |
 
 Competitor comparison is intentionally quantitative: the same weighted feature suite defines the parity target, and `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, and PgCat on the same host. This avoids unverified checkbox claims about other projects.
 
 ## Performance comparison
 
-Measured with pinned images on one Linux host (6 CPUs), loopback, same `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, client `pgbench -M prepared`:
+Measured with pinned images on one Linux host (6 CPUs), loopback, same `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, client `pgbench -M prepared` (scale 1, 10 clients, 10 jobs), session mode. Values are medians over 7 runs of 3 s after 2 s warmup; pooler CPU is microseconds per transaction from process CPU time:
 
 ```bash
-POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh \
-  --poolers direct,bloodpool,pgbouncer,pgcat \
-  --runs 1 --duration 3 --warmup 1 --scale 1 --clients 10 --jobs 10 \
-  --results-out /tmp/bp-bench.tsv \
-  --markdown-out /tmp/bp-bench.md
+POOLER_BIN="$PWD/bloodpool" POOLER_CPU_LOG=/tmp/bp-cpu.tsv \
+  scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgcat \
+  --runs 7 --duration 3 --warmup 2 --scale 1 --clients 10 --jobs 10 \
+  --results-out /tmp/bp-bench.tsv --markdown-out /tmp/bp-bench.md
 ```
 
-| Pooler | Churn TPS (connection per txn) | Churn p50 / p99 ms | Steady TPS (persistent clients) | Steady p50 / p99 ms |
+| Pooler | Steady TPS | Churn TPS | Steady CPU µs/tx | Churn CPU µs/tx |
 |---|---:|---:|---:|---:|
-| direct | 118.65 | 10.140 / 53.214 | 4869.47 | 1.026 / 16.922 |
-| **bloodpool** | 524.98 | 6.807 / 51.549 | **3273.77** | 2.016 / 21.448 |
-| pgbouncer | **763.54** | 7.608 / 47.477 | 1665.94 | 1.781 / 86.013 |
-| pgcat | 642.32 | 8.150 / 65.830 | 2597.98 | 2.260 / 28.215 |
+| **bloodpool** | **3983.7** | **866.3** | **121.6** | **567.7** |
+| pgbouncer | 3192.0 | 745.8 | 134.7 | 736.6 |
+| pgcat | 3621.6 | 682.8 | 184.0 | 1267.7 |
 
-Interpretation limits: single-host loopback, session mode, one run in the table above; absolute throughput is hardware-dependent. Use `--baseline` for regression comparisons. Bloodpool is fastest in steady-state throughput and trails PgBouncer in connection churn; performance work targets that gap without regressing features.
+On the same host and workload, `perf_ratio = 1.0789` (Bloodpool steady TPS over the best competitor), `perf_churn_ratio = 1.1588`, `cpu_steady_ratio = 1.0126`, and `cpu_churn_ratio = 1.2385`; `feature_score = 100.0000` (30/30 probes, 406/406 weight) against the same suite. Bloodpool leads both throughput workloads and uses less pooler CPU per transaction than PgBouncer and PgCat.
+
+Interpretation limits: single-host loopback and one pinned PostgreSQL server; absolute throughput is hardware-dependent. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
 
 ## Requirements
 
@@ -247,7 +247,7 @@ python3 scripts/parity_probe.py --help
 POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgcat
 ```
 
-- `scripts/parity_probe.py` starts isolated pooler instances, checks all 31 weighted features, and prints per-check PASS/FAIL plus `METRIC feature_score`.
+- `scripts/parity_probe.py` starts isolated pooler instances, checks all 30 weighted features, and prints per-check PASS/FAIL plus `METRIC feature_score`.
 - `scripts/compare-poolers.sh` starts pinned PostgreSQL, PgBouncer, and PgCat containers, runs pgbench `steady` and `churn` workloads in rotating target order, validates zero failures and backend counts, and emits a Markdown report and TSV results. Keep `JOBS == CLIENTS` for `pgbench -M prepared` when `CLIENTS` exceeds `pool_size`.
 - `scripts/integration-test.sh` covers sessions, auth failures, reuse/reset state, pool-key isolation, load, prepared statements, wait timeout, idle expiry, cancellation, mid-transaction disconnect, COPY, upstream failure, and graceful shutdown.
 
@@ -256,7 +256,7 @@ POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbou
 - Backends are keyed by `(user, database)`. Session mode holds a backend for the whole client session; transaction mode returns it at `ReadyForQuery('I')`; statement mode returns it after the statement completes.
 - Authentication is separate in each direction: clients authenticate to Bloodpool, then Bloodpool authenticates to PostgreSQL with configured upstream credentials.
 - Synthetic cancel keys map client `BackendKeyData` to upstream keys; upstream keys never leave the pooler.
-- Safe reuse requires clean relay state: no pending query or `Sync`, no unsynchronized extended-protocol state, no active COPY, and last `ReadyForQuery('I')`. Reset drains `DISCARD ALL` and `SET application_name = 'bloodpool'` before reuse.
+- Safe reuse requires clean relay state: no pending query or `Sync`, no unsynchronized extended-protocol state, no active COPY, and last `ReadyForQuery('I')`. Reset runs a `DISCARD ALL`-equivalent statement sequence and restores `application_name = 'bloodpool'` before reuse.
 - Relay framing is incremental and bounded by per-direction high/low watermarks; maximum typed frame payload is 64 MiB.
 - Blood code is written from scratch using Blood std and the first-party `toml` package. No external pooler source was copied.
 

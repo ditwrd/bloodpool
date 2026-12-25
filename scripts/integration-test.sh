@@ -661,7 +661,7 @@ hold_pid=$!
 BG_PIDS+=("$hold_pid")
 
 wait_for_sql_value \
-  "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'bloodpool' AND state = 'active' AND query ILIKE '%pg_sleep(8)%'" \
+  "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(8)'" \
   "1" 5 "held pg_sleep backend"
 
 second_start_ms="$(now_ms)"
@@ -726,9 +726,9 @@ cancel_pid=$!
 BG_PIDS+=("$cancel_pid")
 
 wait_for_sql_value \
-  "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'bloodpool' AND state = 'active' AND query ILIKE '%pg_sleep(10)%'" \
+  "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(10)'" \
   "1" 5 "active pg_sleep backend before cancel"
-cancel_backend_pid="$(run_psql "$PG_PORT" postgres postgres bloodpool_test disable -Atq -c "SELECT pid FROM pg_stat_activity WHERE application_name = 'bloodpool' AND state = 'active' AND query ILIKE '%pg_sleep(10)%' LIMIT 1")"
+cancel_backend_pid="$(run_psql "$PG_PORT" postgres postgres bloodpool_test disable -Atq -c "SELECT pid FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(10)' LIMIT 1")"
 require_digits "$cancel_backend_pid" "cancelled backend pid"
 
 cancel_start_ms="$(now_ms)"
@@ -832,9 +832,9 @@ docker run --rm --name "$active_name" --network host \
 active_client_pid=$!
 BG_PIDS+=("$active_client_pid")
 wait_for_sql_value \
-  "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'bloodpool' AND state = 'active' AND query ILIKE '%pg_sleep(10)%'" \
+  "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(10)'" \
   "1" 5 "active pooler backend before termination"
-active_backend_pid="$(run_psql "$PG_PORT" postgres postgres bloodpool_test disable -Atq -c "SELECT pid FROM pg_stat_activity WHERE application_name = 'bloodpool' AND state = 'active' AND query ILIKE '%pg_sleep(10)%' LIMIT 1")"
+active_backend_pid="$(run_psql "$PG_PORT" postgres postgres bloodpool_test disable -Atq -c "SELECT pid FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(10)' LIMIT 1")"
 require_digits "$active_backend_pid" "active backend pid before termination"
 term_active_out="$(run_psql "$PG_PORT" postgres postgres bloodpool_test disable -Atq -c "SELECT pg_terminate_backend(${active_backend_pid})")"
 assert_eq "$term_active_out" "t" "pg_terminate_backend on active backend"
@@ -871,7 +871,7 @@ docker run --rm --name "$grace_name" --network host \
 grace_pid=$!
 BG_PIDS+=("$grace_pid")
 wait_for_sql_value \
-  "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'bloodpool' AND state = 'active' AND query ILIKE '%pg_sleep(4)%'" \
+  "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(4)'" \
   "1" 5 "active query before graceful shutdown"
 
 grace_pooler_pid="$CURRENT_POOLER_PID"
@@ -933,7 +933,7 @@ docker run --rm --name "$forced_name" --network host \
 forced_pid=$!
 BG_PIDS+=("$forced_pid")
 wait_for_sql_value \
-  "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'bloodpool' AND state = 'active' AND query ILIKE '%pg_sleep(10)%'" \
+  "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query = 'SELECT pg_sleep(10)'" \
   "1" 5 "active query before forced shutdown"
 
 forced_pooler_pid="$CURRENT_POOLER_PID"
