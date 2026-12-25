@@ -1,0 +1,245 @@
+namespace bloodpool.relay
+
+
+@derive(Copy, Eq, Show)
+pub enum RelayResult {
+    Ok,
+    Terminate,
+    Fatal,
+    CopyBoth
+}
+
+pub struct RelayParser {
+    pub backend_side: bool,
+    priv header: [u8; 5],
+    priv header_len: u64,
+    priv payload_rem: u64,
+    priv payload_len: u64,
+    priv tag: u8,
+    priv drop_frame: bool,
+    priv capture: std.bytes.Bytes,
+    priv capture_kind: u8,
+}
+
+pub fn RelayParser.new(backend_side: bool) -> RelayParser {
+    RelayParser {
+        backend_side,
+        header: [0u8; 5],
+        header_len: 0,
+        payload_rem: 0,
+        payload_len: 0,
+        tag: 0,
+        drop_frame: false,
+        capture: std.bytes.Bytes.with_capacity(256),
+        capture_kind: 0,
+    }
+}
+
+priv fn validate_header(p: RelayParser) -> bool {
+    let len32 = std.bytes.load_u32_be(p.header, 1)
+    if len32 < 4 {
+        return false
+    }
+    let total = len32.to_u64()
+    if total > bloodpool.protocol.MAX_TYPED_FRAME {
+        return false
+    }
+    true
+}
+
+priv fn finish_frame(
+    mut p: RelayParser,
+    mut st: bloodpool.pool.RelayState,
+    mut u: bloodpool.upstream.Upstream,
+    mut out: std.bytes.Bytes,
+) -> RelayResult {
+    let kind = p.capture_kind
+    p.capture_kind = 0
+    p.header_len = 0
+    p.tag = 0
+    p.payload_len = 0
+    p.drop_frame = false
+    if kind == 1 {
+        let payload = p.capture.view_of()
+        let ok = bloodpool.upstream.Upstream.update_param(mut u, payload)
+        p.capture.clear()
+        if !ok {
+            return .Fatal
+        }
+    } else if kind == 2 {
+        if p.capture.len() != 1 {
+            p.capture.clear()
+            return .Fatal
+        }
+        let status = p.capture.byte(0)
+        p.capture.clear()
+        bloodpool.pool.RelayState.on_backend_ready(mut st, status)
+    }
+    let _ = out
+    .Ok
+}
+
+priv fn start_frame(
+    mut p: RelayParser,
+    mut st: bloodpool.pool.RelayState,
+    data: [u8],
+    pos: u64,
+    mut out: std.bytes.Bytes,
+    mut u: bloodpool.upstream.Upstream,
+) -> RelayResult {
+    let len32 = std.bytes.load_u32_be(p.header, 1)
+    let total_payload = len32.to_u64() - 4
+    p.payload_len = total_payload
+    p.payload_rem = total_payload
+    let tag = p.header[0]
+    p.tag = tag
+    p.drop_frame = false
+    p.capture_kind = 0
+    p.capture.clear()
+    let _ = data
+    let _ = pos
+
+    if p.backend_side {
+        if tag == 'K' {
+            p.drop_frame = true
+        } else if tag == 'S' {
+            if total_payload < 2 || total_payload > bloodpool.upstream.PARAM_MAX_VALUE_BYTES {
+                return .Fatal
+            }
+            p.capture_kind = 1
+        } else if tag == 'Z' {
+            if total_payload != 1 {
+                return .Fatal
+            }
+            p.capture_kind = 2
+        } else if tag == 'W' {
+            bloodpool.pool.RelayState.on_backend_tag(mut st, tag)
+            return .CopyBoth
+        } else {
+            bloodpool.pool.RelayState.on_backend_tag(mut st, tag)
+        }
+    } else {
+        if tag == 'X' {
+            if total_payload != 0 {
+                return .Fatal
+            }
+            p.drop_frame = true
+            bloodpool.pool.RelayState.on_frontend_tag(mut st, tag)
+            return .Terminate
+        }
+        bloodpool.pool.RelayState.on_frontend_tag(mut st, tag)
+    }
+
+    if !p.drop_frame {
+        out.push_bytes(p.header)
+    }
+    if p.payload_rem == 0 {
+        return finish_frame(mut p, mut st, mut u, mut out)
+    }
+    .Ok
+}
+
+pub fn RelayParser.feed_frontend(
+    mut p: RelayParser,
+    mut st: bloodpool.pool.RelayState,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+) -> RelayResult {
+    let n = data.len()
+    let pos: u64 = 0
+    let dummy = bloodpool.upstream.Upstream.new(0, 0, 0, "", "", "", 0, 1)
+    while pos < n {
+        if p.payload_rem > 0 {
+            let available = n - pos
+            let take = if available < p.payload_rem { available } else { p.payload_rem }
+            if !p.drop_frame {
+                out.push_bytes(data[pos..pos + take])
+            }
+            pos += take
+            p.payload_rem -= take
+            if p.payload_rem == 0 {
+                let ev = finish_frame(mut p, mut st, mut dummy, mut out)
+                if ev != .Ok {
+                    return ev
+                }
+            }
+        } else {
+            let need = bloodpool.protocol.FRAME_HEADER_LEN - p.header_len
+            let available = n - pos
+            let take = if available < need { available } else { need }
+            let i: u64 = 0
+            while i < take {
+                p.header[p.header_len + i] = data[pos + i]
+                i += 1
+            }
+            p.header_len += take
+            pos += take
+            if p.header_len == bloodpool.protocol.FRAME_HEADER_LEN {
+                if !validate_header(p) {
+                    return .Fatal
+                }
+                let ev = start_frame(mut p, mut st, data, pos, mut out, mut dummy)
+                if ev != .Ok {
+                    return ev
+                }
+            }
+        }
+    }
+    .Ok
+}
+
+pub fn RelayParser.feed_backend(
+    mut p: RelayParser,
+    mut st: bloodpool.pool.RelayState,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut u: bloodpool.upstream.Upstream,
+) -> RelayResult {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        if p.payload_rem > 0 {
+            let available = n - pos
+            let take = if available < p.payload_rem { available } else { p.payload_rem }
+            let segment = data[pos..pos + take]
+            if !p.drop_frame {
+                out.push_bytes(segment)
+            }
+            if p.capture_kind != 0 {
+                if p.capture.len() + take > bloodpool.upstream.PARAM_MAX_VALUE_BYTES {
+                    return .Fatal
+                }
+                p.capture.push_bytes(segment)
+            }
+            pos += take
+            p.payload_rem -= take
+            if p.payload_rem == 0 {
+                let ev = finish_frame(mut p, mut st, mut u, mut out)
+                if ev != .Ok {
+                    return ev
+                }
+            }
+        } else {
+            let need = bloodpool.protocol.FRAME_HEADER_LEN - p.header_len
+            let available = n - pos
+            let take = if available < need { available } else { need }
+            let i: u64 = 0
+            while i < take {
+                p.header[p.header_len + i] = data[pos + i]
+                i += 1
+            }
+            p.header_len += take
+            pos += take
+            if p.header_len == bloodpool.protocol.FRAME_HEADER_LEN {
+                if !validate_header(p) {
+                    return .Fatal
+                }
+                let ev = start_frame(mut p, mut st, data, pos, mut out, mut u)
+                if ev != .Ok {
+                    return ev
+                }
+            }
+        }
+    }
+    .Ok
+}
