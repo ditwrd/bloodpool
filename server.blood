@@ -1864,66 +1864,50 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
         close_backend_conn(mut s, backend_id)
         return
     };
-    let .Some(b) = take_backend_at(mut s, bi) else {
-        return
-    };
-    let .Some(c) = take_client_at(mut s, owner_idx) else {
-        s.backends.push(b)
-        return
-    };
-    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
-    temp.clear()
-    match read_backend_conn_some(mut b, mut temp, READ_CHUNK) {
+    s.read_scratch.clear()
+    match read_backend_conn_some(mut s.backends[bi], mut s.read_scratch, READ_CHUNK) {
         .Moved { n: _ } => {
-            let ev = bloodpool.relay.RelayParser.feed_backend(mut b.relay_back, mut c.relay_state, temp.view_of(), mut c.outbox, mut b.upstream, mut b.prepared)
-            s.read_scratch = temp
+            let ev = bloodpool.relay.RelayParser.feed_backend(
+                mut s.backends[bi].relay_back,
+                mut s.clients[owner_idx].relay_state,
+                s.read_scratch.view_of(),
+                mut s.clients[owner_idx].outbox,
+                mut s.backends[bi].upstream,
+                mut s.backends[bi].prepared,
+            )
             if ev == bloodpool.relay.RelayResult.Ok {
-                s.backends.push(b)
-                s.clients.push(c)
-                let new_bi = s.backends.len() - 1
-                let new_ci = s.clients.len() - 1
-                let _ = flush_client(mut s, new_ci)
-                s.clients[new_ci].last_activity_ms = now
-                let released = false
-                if s.cfg.pool_mode != "session" && bloodpool.pool.RelayState.is_clean(s.clients[new_ci].relay_state) {
-                    s.clients[new_ci].backend_id = .None
-                    s.clients[new_ci].relay_state = bloodpool.pool.RelayState.new()
-                    s.clients[new_ci].relay_front = bloodpool.relay.RelayParser.new(false)
+                let _ = flush_client(mut s, owner_idx)
+                s.clients[owner_idx].last_activity_ms = now
+                if s.cfg.pool_mode != "session" && bloodpool.pool.RelayState.is_clean(s.clients[owner_idx].relay_state) {
+                    s.clients[owner_idx].backend_id = .None
+                    s.clients[owner_idx].relay_state = bloodpool.pool.RelayState.new()
+                    s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
                     release_backend(mut s, backend_id, true, now)
-                    released = true
-                }
-                if released {
-                    update_client_watch(mut s, new_ci)
-                } else if !active_pair_watches_are_readable_only(s, new_ci, new_bi) {
-                    update_client_watch(mut s, new_ci)
-                    update_backend_watch(mut s, new_bi)
+                    update_client_watch(mut s, owner_idx)
+                } else if !active_pair_watches_are_readable_only(s, owner_idx, bi) {
+                    update_client_watch(mut s, owner_idx)
+                    update_backend_watch(mut s, bi)
                 }
             } else {
-                let sqlstate = if ev == bloodpool.relay.RelayResult.CopyBoth { "0A000" } else { "08P01" }
-                let msg = if ev == bloodpool.relay.RelayResult.CopyBoth { "COPY BOTH is not supported" } else { "protocol error from upstream" }
-                consume_backend_conn(move b)
+                let sqlstate = if ev == .CopyBoth { "0A000" } else { "08P01" }
+                let msg = if ev == .CopyBoth { "COPY BOTH is not supported" } else { "protocol error from upstream" }
                 let _ = s.pool.discard_backend(backend_id)
-                close_client_detached(mut s, move c, true, sqlstate, msg, true, now)
+                close_backend_conn(mut s, backend_id)
+                drop_client(mut s, owner_idx, true, sqlstate, msg, true, now)
             }
         },
-        .Blocked => {
-            s.read_scratch = temp
-            s.backends.push(b)
-            s.clients.push(c)
-        },
+        .Blocked => {},
         .Ended => {
-            s.read_scratch = temp
             log_event(s, .Warn, "backend closed while active backend_id=${backend_id}")
-            consume_backend_conn(move b)
             let _ = s.pool.discard_backend(backend_id)
-            close_client_detached(mut s, move c, true, "08006", "upstream connection lost", true, now)
+            close_backend_conn(mut s, backend_id)
+            drop_client(mut s, owner_idx, true, "08006", "upstream connection lost", true, now)
         },
         .Failed => {
-            s.read_scratch = temp
             log_event(s, .Warn, "backend active read failed backend_id=${backend_id}")
-            consume_backend_conn(move b)
             let _ = s.pool.discard_backend(backend_id)
-            close_client_detached(mut s, move c, true, "08006", "upstream connection lost", true, now)
+            close_backend_conn(mut s, backend_id)
+            drop_client(mut s, owner_idx, true, "08006", "upstream connection lost", true, now)
         },
     }
 }
@@ -2458,12 +2442,10 @@ fn process_client_waiting(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
 fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
     let backend_id_opt = s.clients[ci].backend_id
     if backend_id_opt is .None {
-        let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
-        temp.clear()
-        match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
+        s.read_scratch.clear()
+        match read_client_conn_some(mut s.clients[ci], mut s.read_scratch, READ_CHUNK) {
             .Moved { n: _ } => {
-                s.clients[ci].input_buf.push_bytes(temp.view_of())
-                s.read_scratch = temp
+                s.clients[ci].input_buf.push_bytes(s.read_scratch.view_of())
                 if s.clients[ci].input_buf.len() == 5 {
                     let view = s.clients[ci].input_buf.view_of()
                     if view[0] == 'X' && std.bytes.load_u32_be(view, 1) == 4 {
@@ -2478,15 +2460,11 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                 }
                 update_client_watch(mut s, ci)
             },
-            .Blocked => {
-                s.read_scratch = temp
-            },
+            .Blocked => {},
             .Ended => {
-                s.read_scratch = temp
                 close_client_on_disconnect(mut s, ci, now)
             },
             .Failed => {
-                s.read_scratch = temp
                 close_client_on_disconnect(mut s, ci, now)
             },
         }
@@ -2501,68 +2479,52 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
         drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
         return
     };
-    let .Some(c) = take_client_at(mut s, ci) else {
-        return
-    };
-    let .Some(b) = take_backend_at(mut s, bi) else {
-        s.clients.push(c)
-        return
-    };
-    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
-    temp.clear()
-    match read_client_conn_some(mut c, mut temp, READ_CHUNK) {
+    s.read_scratch.clear()
+    match read_client_conn_some(mut s.clients[ci], mut s.read_scratch, READ_CHUNK) {
         .Moved { n: _ } => {
-            let ev = bloodpool.relay.RelayParser.feed_frontend(mut c.relay_front, mut c.relay_state, temp.view_of(), mut b.upstream.outbox, mut c.prepared, mut b.prepared, s.cfg.max_prepared_statements)
-            s.read_scratch = temp
+            let ev = bloodpool.relay.RelayParser.feed_frontend(
+                mut s.clients[ci].relay_front,
+                mut s.clients[ci].relay_state,
+                s.read_scratch.view_of(),
+                mut s.backends[bi].upstream.outbox,
+                mut s.clients[ci].prepared,
+                mut s.backends[bi].prepared,
+                s.cfg.max_prepared_statements,
+            )
             match ev {
                 .Ok => {
-                    s.backends.push(b)
-                    s.clients.push(c)
-                    let new_bi = s.backends.len() - 1
-                    let new_ci = s.clients.len() - 1
-                    let flushed = flush_backend(mut s, new_bi)
+                    let flushed = flush_backend(mut s, bi)
                     if !flushed {
-                        let bid = s.backends[new_bi].id
+                        let bid = s.backends[bi].id
                         handle_active_backend_failure(mut s, bid, now)
                         return
                     }
-                    if !active_pair_watches_are_readable_only(s, new_ci, new_bi) {
-                        update_backend_watch(mut s, new_bi)
-                        update_client_watch(mut s, new_ci)
+                    if !active_pair_watches_are_readable_only(s, ci, bi) {
+                        update_backend_watch(mut s, bi)
+                        update_client_watch(mut s, ci)
                     }
                 },
                 .Terminate => {
-                    let clean = bloodpool.pool.RelayState.is_clean(c.relay_state)
-                    s.backends.push(b)
+                    let clean = bloodpool.pool.RelayState.is_clean(s.clients[ci].relay_state)
                     if !clean {
                         let _ = s.pool.mark_discard(backend_id)
                     }
-                    close_client_detached(mut s, move c, !clean, "", "", false, now)
+                    drop_client(mut s, ci, !clean, "", "", false, now)
                 },
                 .Fatal => {
-                    s.backends.push(b)
-                    close_client_detached(mut s, move c, true, "08P01", "frontend protocol error", true, now)
+                    drop_client(mut s, ci, true, "08P01", "frontend protocol error", true, now)
                 },
                 .CopyBoth => {
-                    s.backends.push(b)
-                    close_client_detached(mut s, move c, true, "0A000", "COPY BOTH is not supported", true, now)
+                    drop_client(mut s, ci, true, "0A000", "COPY BOTH is not supported", true, now)
                 },
             }
         },
-        .Blocked => {
-            s.read_scratch = temp
-            s.backends.push(b)
-            s.clients.push(c)
-        },
+        .Blocked => {},
         .Ended => {
-            s.read_scratch = temp
-            s.backends.push(b)
-            close_client_detached(mut s, move c, false, "", "", false, now)
+            close_client_on_disconnect(mut s, ci, now)
         },
         .Failed => {
-            s.read_scratch = temp
-            s.backends.push(b)
-            close_client_detached(mut s, move c, false, "", "", false, now)
+            close_client_on_disconnect(mut s, ci, now)
         },
     }
 }
