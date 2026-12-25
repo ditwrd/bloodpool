@@ -1,0 +1,394 @@
+namespace bloodpool.protocol
+
+priv fn t_startup_frame(body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + body.len())
+    b.push_u32_be((8 + body.len()).to_u32())
+    b.push_u32_be(PROTOCOL_V3)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+priv fn t_special_frame(code: u32, extra: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + extra.len())
+    b.push_u32_be((8 + extra.len()).to_u32())
+    b.push_u32_be(code)
+    b.push_bytes(extra)
+    b.into_vec()
+}
+
+priv fn t_bytes_eq(v: [u8], want: [u8]) -> bool {
+    std.bytes.eq(v, want)
+}
+
+priv fn t_option_text(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want,
+        .None => false,
+    }
+}
+
+priv fn t_startup_err(bytes: [u8]) -> str {
+    try {
+        let _ = parse_startup_packet(bytes)?
+        "OK"
+    } catch {
+        ProtoError { sqlstate, msg: _ } => sqlstate,
+    }
+}
+
+priv fn t_length_err(header: [u8]) -> str {
+    try {
+        let _ = parse_startup_length(header)?
+        "OK"
+    } catch {
+        ProtoError { sqlstate, msg: _ } => sqlstate,
+    }
+}
+
+priv fn t_frame_err(raw: [u8]) -> str {
+    try {
+        let _ = parse_frame(raw)?
+        "OK"
+    } catch {
+        ProtoError { sqlstate, msg: _ } => sqlstate,
+    }
+}
+
+priv fn t_header_err(payload_len: u64) -> str {
+    try {
+        let _ = frame_header('R', payload_len)?
+        "OK"
+    } catch {
+        ProtoError { sqlstate, msg: _ } => sqlstate,
+    }
+}
+
+priv fn t_feed_err(data: [u8]) -> str {
+    let asm = FrameAssembler.new()
+    try {
+        let _ = asm.feed(data)?
+        "OK"
+    } catch {
+        ProtoError { sqlstate, msg: _ } => sqlstate,
+    }
+}
+
+priv fn t_cstring_err(payload: [u8], max_len: u64) -> str {
+    try {
+        let _ = parse_cstring_payload(payload, max_len)?
+        "OK"
+    } catch {
+        ProtoError { sqlstate, msg: _ } => sqlstate,
+    }
+}
+
+priv fn t_user_only_body(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16 + n)
+    b.push_str("user")
+    b.push_byte(0)
+    let i: u64 = 0
+    while i < n {
+        b.push_byte('x')
+        i += 1
+    }
+    b.push_byte(0)
+    b.push_byte(0)
+    b.into_vec()
+}
+
+priv fn t_param_body(key: str, value_len: u64, fill: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64 + value_len)
+    b.push_str("user")
+    b.push_byte(0)
+    b.push_str("u")
+    b.push_byte(0)
+    b.push_str(key)
+    b.push_byte(0)
+    let i: u64 = 0
+    while i < value_len {
+        b.push_byte(fill)
+        i += 1
+    }
+    b.push_byte(0)
+    b.push_byte(0)
+    b.into_vec()
+}
+
+test "startup length header accepts bounds and rejects invalid values" {
+    assert parse_startup_length(b"\x00\x00\x00\x08")? == 8
+    assert parse_startup_length(b"\x00\x00\x27\x10")? == 10000
+    assert parse_startup_length(b"\x00\x00\x00\x08extra")? == 8
+    assert t_length_err(b"\x00\x00") == "08P01"
+    assert t_length_err(b"\x00\x00\x00\x07") == "08P01"
+    assert t_length_err(b"\x00\x00\x27\x11") == "08P01"
+}
+
+test "startup packet parses parameters in any order" {
+    let first = parse_startup_packet(t_startup_frame(b"application_name\x00psql\x00user\x00alice\x00database\x00app\x00\x00"))?
+    match first {
+        .Startup { user, database, application_name } => {
+            assert user == "alice"
+            assert t_option_text(database, "app")
+            assert t_option_text(application_name, "psql")
+        },
+        _ => assert false,
+    }
+
+    let second = parse_startup_packet(t_startup_frame(b"database\x00app\x00application_name\x00psql\x00user\x00alice\x00\x00"))?
+    match second {
+        .Startup { user, database, application_name } => {
+            assert user == "alice"
+            assert t_option_text(database, "app")
+            assert t_option_text(application_name, "psql")
+        },
+        _ => assert false,
+    }
+}
+
+test "startup packet defaults missing and empty parameters" {
+    let minimal = parse_startup_packet(t_startup_frame(b"user\x00bob\x00\x00"))?
+    match minimal {
+        .Startup { user, database, application_name } => {
+            assert user == "bob"
+            assert database.is_none()
+            assert application_name.is_none()
+        },
+        _ => assert false,
+    }
+
+    let empty_app = parse_startup_packet(t_startup_frame(b"user\x00bob\x00application_name\x00\x00\x00"))?
+    match empty_app {
+        .Startup { user, database, application_name } => {
+            assert user == "bob"
+            assert database.is_none()
+            assert t_option_text(application_name, "")
+        },
+        _ => assert false,
+    }
+}
+
+test "SSLRequest and GSSENCRequest parse and require exactly eight bytes" {
+    let ssl = parse_startup_packet(t_special_frame(SSL_REQUEST, b""))?
+    assert ssl is .SslRequest
+
+    let gss = parse_startup_packet(t_special_frame(GSSENC_REQUEST, b""))?
+    assert gss is .GssencRequest
+
+    assert t_startup_err(t_special_frame(SSL_REQUEST, b"x")) == "08P01"
+    assert t_startup_err(t_special_frame(GSSENC_REQUEST, b"xy")) == "08P01"
+    assert t_startup_err(b"\x00\x00\x00\x07\x04\xd2\x16\x2f") == "08P01"
+}
+
+test "CancelRequest requires sixteen bytes and decodes pid and secret" {
+    let cancelled = parse_startup_packet(t_special_frame(CANCEL_REQUEST, b"\x00\x00\x00\x07\x00\x00\x00\x09"))?
+    match cancelled {
+        .CancelRequest { pid, secret } => {
+            assert pid == 7
+            assert secret == 9
+        },
+        _ => assert false,
+    }
+
+    assert t_startup_err(t_special_frame(CANCEL_REQUEST, b"\x00\x00\x00\x07")) == "08P01"
+    assert t_startup_err(t_special_frame(CANCEL_REQUEST, b"\x00\x00\x00\x07\x00\x00\x00\x09\x00")) == "08P01"
+}
+
+test "startup rejects missing, empty, overlong, and invalid user values" {
+    assert t_startup_err(t_startup_frame(b"database\x00app\x00\x00")) == "28P01"
+    assert t_startup_err(t_startup_frame(t_user_only_body(0))) == "28P01"
+    assert t_startup_err(t_startup_frame(t_user_only_body(64))) == "28P01"
+
+    let boundary = parse_startup_packet(t_startup_frame(t_user_only_body(63)))?
+    match boundary {
+        .Startup { user, database, application_name } => {
+            assert user.len() == 63
+            assert database.is_none()
+            assert application_name.is_none()
+        },
+        _ => assert false,
+    }
+
+    assert t_startup_err(t_startup_frame(b"user\x00\xff\x00\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"us\xffer\x00a\x00\x00")) == "08P01"
+}
+
+test "startup rejects duplicate, malformed, trailing, and disallowed parameters" {
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00user\x00b\x00\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00database\x00x\x00database\x00y\x00\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00application_name\x00x\x00application_name\x00y\x00\x00")) == "08P01"
+
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00options\x00-x\x00\x00")) == "0A000"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00_pq_.foo\x00bar\x00\x00")) == "0A000"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00client_encoding\x00UTF8\x00\x00")) == "0A000"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00replication\x00database\x00\x00")) == "0A000"
+
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00options\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00database\x00app\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00\x00junk")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00\x00options\x00x\x00\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"\x00user\x00a\x00\x00")) == "08P01"
+}
+
+test "startup rejects oversized packets, mismatched lengths, and unsupported protocol versions" {
+    let total: u64 = 10001
+    let big = std.bytes.Bytes.with_capacity(total)
+    big.push_u32_be(10001)
+    big.push_u32_be(PROTOCOL_V3)
+    for _ in 8..total {
+        big.push_byte(0)
+    }
+    let oversized = big.into_vec()
+    assert t_startup_err(oversized) == "08P01"
+
+    let extra = t_startup_frame(b"user\x00a\x00\x00")
+    extra.push(0)
+    assert t_startup_err(extra) == "08P01"
+
+    let truncated = t_startup_frame(b"user\x00a\x00\x00")
+    let cut = truncated.len() - 1
+    truncated.truncate(cut)
+    assert t_startup_err(truncated) == "08P01"
+
+    assert t_startup_err(t_startup_frame(b"")) == "08P01"
+    assert t_startup_err(t_special_frame(196609, b"user\x00a\x00\x00")) == "08P01"
+    assert t_startup_err(t_special_frame(196610, b"user\x00a\x00\x00")) == "08P01"
+}
+
+test "startup enforces database and application_name length limits" {
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00database\x00\x00\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00database\x00\xff\x00\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(t_param_body("database", 64, 'd'))) == "08P01"
+
+    let db_ok = parse_startup_packet(t_startup_frame(t_param_body("database", 63, 'd')))?
+    match db_ok {
+        .Startup { user: _, database, application_name } => {
+            assert database.is_some()
+            match database {
+                .Some(value) => assert value.len() == 63,
+                .None => assert false,
+            }
+            assert application_name.is_none()
+        },
+        _ => assert false,
+    }
+
+    assert t_startup_err(t_startup_frame(t_param_body("application_name", 65, 'a'))) == "08P01"
+
+    let app_ok = parse_startup_packet(t_startup_frame(t_param_body("application_name", 64, 'a')))?
+    match app_ok {
+        .Startup { user: _, database: _, application_name } => {
+            assert application_name.is_some()
+            match application_name {
+                .Some(value) => assert value.len() == 64,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "typed frame parsing validates lengths and payload bounds" {
+    let frame = parse_frame(b"Q\x00\x00\x00\x06ab")?
+    assert frame.tag == 'Q'
+    assert std.bytes.eq(frame.payload, b"ab")
+
+    let empty = parse_frame(b"R\x00\x00\x00\x04")?
+    assert empty.tag == 'R'
+    assert empty.payload.len() == 0
+
+    assert t_frame_err(b"R\x00\x00\x00\x03") == "08P01"
+    assert t_frame_err(b"R\x04\x00\x00\x01") == "08P01"
+    assert t_frame_err(b"R\x00\x00\x00\x04x") == "08P01"
+    assert t_frame_err(b"R\x00\x00\x00\x05") == "08P01"
+    assert t_frame_err(b"R\x00") == "08P01"
+}
+
+test "frame header encodes length and enforces maximum payload" {
+    assert t_bytes_eq(frame_header('R', 0)?, b"R\x00\x00\x00\x04")
+    assert t_bytes_eq(frame_header('Z', 1)?, b"Z\x00\x00\x00\x05")
+    assert t_bytes_eq(frame_header('K', MAX_TYPED_FRAME - 4)?, b"K\x04\x00\x00\x00")
+    assert t_header_err(MAX_TYPED_FRAME - 3) == "08P01"
+}
+
+test "FrameAssembler streams headers and payloads across chunks" {
+    let asm = FrameAssembler.new()
+
+    let r0 = asm.feed(b"Q\x00")?
+    assert r0.len() == 0
+
+    let r1 = asm.feed(b"\x00\x00\x09R\x00")?
+    assert r1.len() == 1
+    assert r1[0].tag == 'Q'
+    assert r1[0].payload_len == 5
+
+    let r2 = asm.feed(b"\x00\x00")?
+    assert r2.len() == 0
+    let r3 = asm.feed(b"\x04")?
+    assert r3.len() == 0
+
+    let r4 = asm.feed(b"Z\x00")?
+    assert r4.len() == 0
+    let r5 = asm.feed(b"\x00\x00\x05I")?
+    assert r5.len() == 1
+    assert r5[0].tag == 'Z'
+    assert r5[0].payload_len == 1
+
+    let r6 = asm.feed(b"R\x00\x00\x00\x04")?
+    assert r6.len() == 1
+    assert r6[0].tag == 'R'
+    assert r6[0].payload_len == 0
+}
+
+test "FrameAssembler emits multiple frames and rejects malformed headers" {
+    let asm = FrameAssembler.new()
+    let out = asm.feed(b"R\x00\x00\x00\x04Z\x00\x00\x00\x05I")?
+    assert out.len() == 2
+    assert out[0].tag == 'R'
+    assert out[0].payload_len == 0
+    assert out[1].tag == 'Z'
+    assert out[1].payload_len == 1
+
+    assert t_feed_err(b"R\x00\x00\x00\x03") == "08P01"
+    assert t_feed_err(b"R\x00\x00\x00\x04R\x00\x00\x00\x03") == "08P01"
+    assert t_feed_err(b"R\x04\x00\x00\x01") == "08P01"
+
+    let split = FrameAssembler.new()
+    let s0 = split.feed(b"R\x00")?
+    assert s0.len() == 0
+    let state = try {
+        let _ = split.feed(b"\x00\x00\x03")?
+        "OK"
+    } catch {
+        ProtoError { sqlstate, msg: _ } => sqlstate,
+    }
+    assert state == "08P01"
+}
+
+test "cstring payload parsing enforces caps, NUL termination, and UTF-8" {
+    assert parse_cstring_payload(b"hello\x00", 6)? == "hello"
+    assert parse_cstring_payload(b"\x00", 1)? == ""
+    assert parse_cstring_payload(b"caf\xc3\xa9\x00", 6)? == "café"
+
+    assert t_cstring_err(b"hello\x00", 5) == "08P01"
+    assert t_cstring_err(b"", 4) == "08P01"
+    assert t_cstring_err(b"hello", 6) == "08P01"
+    assert t_cstring_err(b"he\x00lo\x00", 16) == "08P01"
+    assert t_cstring_err(b"\xff\x00", 8) == "08P01"
+    assert t_cstring_err(b"\x00", 0) == "08P01"
+}
+
+test "auth and error message builders match wire bytes" {
+    assert t_bytes_eq(auth_ok(), b"R\x00\x00\x00\x08\x00\x00\x00\x00")
+    assert t_bytes_eq(auth_cleartext(), b"R\x00\x00\x00\x08\x00\x00\x00\x03")
+    assert t_bytes_eq(error_response("42P01", "no table"), b"E\x00\x00\x00\x24SFATAL\x00VFATAL\x00C42P01\x00Mno table\x00\x00")
+}
+
+test "session and query builders match wire bytes" {
+    assert t_bytes_eq(parameter_status("client_encoding", "UTF8"), b"S\x00\x00\x00\x19client_encoding\x00UTF8\x00")
+    assert t_bytes_eq(backend_key_data(0x01020304, 0x05060708), b"K\x00\x00\x00\x0c\x01\x02\x03\x04\x05\x06\x07\x08")
+    assert t_bytes_eq(ready_for_query('I'), b"Z\x00\x00\x00\x05I")
+    assert t_bytes_eq(query_message("SELECT 1"), b"Q\x00\x00\x00\x0dSELECT 1\x00")
+    assert t_bytes_eq(password_message("secret"), b"p\x00\x00\x00\x0bsecret\x00")
+    assert t_bytes_eq(cancel_request(7, 9), b"\x00\x00\x00\x10\x04\xd2\x16\x2e\x00\x00\x00\x07\x00\x00\x00\x09")
+    assert t_bytes_eq(startup_message("alice", "app"), b"\x00\x00\x00\x3c\x00\x03\x00\x00user\x00alice\x00database\x00app\x00application_name\x00bloodpool\x00\x00")
+}

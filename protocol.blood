@@ -1,0 +1,365 @@
+namespace bloodpool.protocol
+
+pub const PROTOCOL_V3: u32 = 196608
+pub const SSL_REQUEST: u32 = 80877103
+pub const GSSENC_REQUEST: u32 = 80877104
+pub const CANCEL_REQUEST: u32 = 80877102
+pub const MAX_STARTUP_PACKET: u64 = 10000
+pub const MAX_TYPED_FRAME: u64 = 67_108_864
+pub const MAX_PASSWORD_PAYLOAD: u64 = 1024
+pub const MAX_SASL_PAYLOAD: u64 = 65536
+pub const FRAME_HEADER_LEN: u64 = 5
+
+@derive(Show)
+pub struct ProtoError { pub sqlstate: str, pub msg: str }
+
+@derive(Show)
+pub enum StartupPacket {
+    SslRequest,
+    GssencRequest,
+    CancelRequest { pub pid: u32, pub secret: u32 },
+    Startup { pub user: str, pub database: Option<str>, pub application_name: Option<str> }
+}
+
+priv fn typed_payload_len(len: u32) -> u64 fails { ProtoError } {
+    let n = len.to_u64()
+    if n < 4 || n > MAX_TYPED_FRAME {
+        fail ProtoError { sqlstate: "08P01", msg: "invalid typed message length" }
+    }
+    n - 4
+}
+
+priv fn decode_utf8(bytes: [u8]) -> str fails { ProtoError } {
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => fail ProtoError { sqlstate: "08P01", msg: "invalid UTF-8" },
+    }
+}
+
+pub fn parse_startup_length(header: [u8]) -> u64 fails { ProtoError } {
+    if header.len() < 4 {
+        fail ProtoError { sqlstate: "08P01", msg: "startup header too short" }
+    }
+    let total = std.bytes.load_u32_be(header, 0).to_u64()
+    if total < 8 || total > MAX_STARTUP_PACKET {
+        fail ProtoError { sqlstate: "08P01", msg: "invalid startup packet length" }
+    }
+    total
+}
+
+pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
+    let total = parse_startup_length(bytes)?
+    if bytes.len() != total {
+        fail ProtoError { sqlstate: "08P01", msg: "startup length mismatch" }
+    }
+    let code = std.bytes.load_u32_be(bytes, 4)
+    if code == SSL_REQUEST {
+        if total != 8 {
+            fail ProtoError { sqlstate: "08P01", msg: "SSLRequest length mismatch" }
+        }
+        return .SslRequest
+    }
+    if code == GSSENC_REQUEST {
+        if total != 8 {
+            fail ProtoError { sqlstate: "08P01", msg: "GSSENCRequest length mismatch" }
+        }
+        return .GssencRequest
+    }
+    if code == CANCEL_REQUEST {
+        if total != 16 {
+            fail ProtoError { sqlstate: "08P01", msg: "CancelRequest length mismatch" }
+        }
+        return .CancelRequest {
+            pid: std.bytes.load_u32_be(bytes, 8),
+            secret: std.bytes.load_u32_be(bytes, 12),
+        }
+    }
+    if code != PROTOCOL_V3 {
+        fail ProtoError { sqlstate: "08P01", msg: "unsupported protocol version" }
+    }
+
+    let user: str = ""
+    let seen_user = false
+    let database: Option<str> = Option<str>.None
+    let application_name: Option<str> = Option<str>.None
+    let at: u64 = 8
+    let end = bytes.len()
+    let done = false
+    while !done {
+        if at >= end {
+            fail ProtoError { sqlstate: "08P01", msg: "missing startup terminator" }
+        }
+        if bytes[at] == 0 {
+            if at + 1 != end {
+                fail ProtoError { sqlstate: "08P01", msg: "trailing bytes after startup terminator" }
+            }
+            done = true
+        } else {
+            let key_start = at
+            while at < end && bytes[at] != 0 {
+                at += 1
+            }
+            if at >= end {
+                fail ProtoError { sqlstate: "08P01", msg: "unterminated startup key" }
+            }
+            let key_bytes = bytes[key_start..at]
+            at += 1
+
+            let value_start = at
+            while at < end && bytes[at] != 0 {
+                at += 1
+            }
+            if at >= end {
+                fail ProtoError { sqlstate: "08P01", msg: "unterminated startup value" }
+            }
+            let value_bytes = bytes[value_start..at]
+            at += 1
+
+            let key = decode_utf8(key_bytes)?
+            if !std.bytes.is_valid_utf8(value_bytes) {
+                fail ProtoError { sqlstate: "08P01", msg: "invalid UTF-8 startup value" }
+            }
+            if key == "user" {
+                if seen_user {
+                    fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
+                }
+                seen_user = true
+                if value_bytes.len() == 0 || value_bytes.len() > 63 {
+                    fail ProtoError { sqlstate: "28P01", msg: "invalid user length" }
+                }
+                user = decode_utf8(value_bytes)?
+            } else if key == "database" {
+                if database.is_some() {
+                    fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
+                }
+                if value_bytes.len() == 0 || value_bytes.len() > 63 {
+                    fail ProtoError { sqlstate: "08P01", msg: "invalid database length" }
+                }
+                database = Option<str>.Some(decode_utf8(value_bytes)?)
+            } else if key == "application_name" {
+                if application_name.is_some() {
+                    fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
+                }
+                if value_bytes.len() > 64 {
+                    fail ProtoError { sqlstate: "08P01", msg: "application_name too long" }
+                }
+                application_name = Option<str>.Some(decode_utf8(value_bytes)?)
+            } else if key == "replication" {
+                fail ProtoError { sqlstate: "0A000", msg: "replication startup parameter is not supported" }
+            } else {
+                fail ProtoError { sqlstate: "0A000", msg: "unsupported startup parameter" }
+            }
+        }
+    }
+    if !seen_user {
+        fail ProtoError { sqlstate: "28P01", msg: "missing user" }
+    }
+    .Startup { user: user, database: database, application_name: application_name }
+}
+
+@derive(Eq, Copy, Show)
+pub struct FrameInfo { pub tag: u8, pub payload_len: u64 }
+
+@derive(Copy)
+pub struct FrameAssembler {
+    priv header: [u8; 5],
+    priv header_len: u64,
+    priv payload_remaining: u64,
+}
+
+pub fn FrameAssembler.new() -> FrameAssembler {
+    FrameAssembler {
+        header: [0u8; 5],
+        header_len: 0,
+        payload_remaining: 0,
+    }
+}
+
+pub fn FrameAssembler.feed(mut a: FrameAssembler, data: [u8]) -> Vec<FrameInfo> fails { ProtoError } {
+    let out = Vec.new<FrameInfo>()
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if a.payload_remaining > 0 {
+            let available = n - pos
+            if available >= a.payload_remaining {
+                pos += a.payload_remaining
+                a.payload_remaining = 0
+            } else {
+                a.payload_remaining = a.payload_remaining - available
+                pos = n
+            }
+        } else {
+            let need = FRAME_HEADER_LEN - a.header_len
+            let available = n - pos
+            let take = if available < need { available } else { need }
+            let i: u64 = 0
+            while i < take {
+                a.header[a.header_len + i] = data[pos + i]
+                i += 1
+            }
+            a.header_len += take
+            pos += take
+            if a.header_len == FRAME_HEADER_LEN {
+                let len32 = std.bytes.load_u32_be(a.header, 1)
+                let payload_len = typed_payload_len(len32)?
+                let tag = a.header[0]
+                a.header_len = 0
+                out.push(FrameInfo { tag: tag, payload_len: payload_len })
+                a.payload_remaining = payload_len
+            }
+        }
+    }
+    out
+}
+
+@derive(Show)
+pub struct Frame { pub tag: u8, pub payload: Vec<u8> }
+
+pub fn parse_frame(raw: [u8]) -> Frame fails { ProtoError } {
+    if raw.len() < FRAME_HEADER_LEN {
+        fail ProtoError { sqlstate: "08P01", msg: "frame header too short" }
+    }
+    let tag = raw[0]
+    let len32 = std.bytes.load_u32_be(raw, 1)
+    let payload_len = typed_payload_len(len32)?
+    let total = FRAME_HEADER_LEN + payload_len
+    if raw.len() != total {
+        fail ProtoError { sqlstate: "08P01", msg: "frame length mismatch" }
+    }
+    let payload = Vec.with_capacity<u8>(payload_len)
+    for i in FRAME_HEADER_LEN..total {
+        payload.push(raw[i])
+    }
+    Frame { tag: tag, payload: payload }
+}
+
+pub fn frame_header(tag: u8, payload_len: u64) -> [u8; 5] fails { ProtoError } {
+    if payload_len > MAX_TYPED_FRAME - 4 {
+        fail ProtoError { sqlstate: "08P01", msg: "frame payload too large" }
+    }
+    let len = (payload_len + 4).to_u32()
+    [tag, (len >> 24).to_u8(), (len >> 16).to_u8(), (len >> 8).to_u8(), len.to_u8()]
+}
+
+pub fn parse_cstring_payload(payload: [u8], max_len: u64) -> str fails { ProtoError } {
+    let n = payload.len()
+    if n < 1 || n > max_len {
+        fail ProtoError { sqlstate: "08P01", msg: "invalid cstring payload length" }
+    }
+    let last = n - 1
+    if payload[last] != 0 {
+        fail ProtoError { sqlstate: "08P01", msg: "cstring payload is not terminated" }
+    }
+    let body = payload[0..last]
+    if std.bytes.count_byte(body, 0) != 0 {
+        fail ProtoError { sqlstate: "08P01", msg: "embedded NUL in cstring payload" }
+    }
+    decode_utf8(body)?
+}
+
+priv fn typed_message(tag: u8, payload: std.bytes.Bytes) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 5)
+    out.push_byte(tag)
+    out.push_u32_be((payload.len() + 4).to_u32())
+    out.push_bytes(payload.view_of())
+    out.into_vec()
+}
+
+pub fn auth_ok() -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(4)
+    payload.push_u32_be(0)
+    typed_message('R', payload)
+}
+
+pub fn auth_cleartext() -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(4)
+    payload.push_u32_be(3)
+    typed_message('R', payload)
+}
+
+pub fn error_response(sqlstate: str, message: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(32 + sqlstate.len() + message.len())
+    payload.push_byte('S')
+    payload.push_str("FATAL")
+    payload.push_byte(0)
+    payload.push_byte('V')
+    payload.push_str("FATAL")
+    payload.push_byte(0)
+    payload.push_byte('C')
+    payload.push_str(sqlstate)
+    payload.push_byte(0)
+    payload.push_byte('M')
+    payload.push_str(message)
+    payload.push_byte(0)
+    payload.push_byte(0)
+    typed_message('E', payload)
+}
+
+pub fn parameter_status(name: str, value: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(name.len() + value.len() + 2)
+    payload.push_str(name)
+    payload.push_byte(0)
+    payload.push_str(value)
+    payload.push_byte(0)
+    typed_message('S', payload)
+}
+
+pub fn backend_key_data(pid: u32, secret: u32) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u32_be(pid)
+    payload.push_u32_be(secret)
+    typed_message('K', payload)
+}
+
+pub fn ready_for_query(status: u8) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(1)
+    payload.push_byte(status)
+    typed_message('Z', payload)
+}
+
+pub fn query_message(sql: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(sql.len() + 1)
+    payload.push_str(sql)
+    payload.push_byte(0)
+    typed_message('Q', payload)
+}
+
+pub fn password_message(password: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(password.len() + 1)
+    payload.push_str(password)
+    payload.push_byte(0)
+    typed_message('p', payload)
+}
+
+pub fn cancel_request(pid: u32, secret: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_be(16)
+    out.push_u32_be(CANCEL_REQUEST)
+    out.push_u32_be(pid)
+    out.push_u32_be(secret)
+    out.into_vec()
+}
+
+pub fn startup_message(user: str, database: str) -> Vec<u8> {
+    let params = std.bytes.Bytes.with_capacity(64 + user.len() + database.len())
+    params.push_u32_be(PROTOCOL_V3)
+    params.push_str("user")
+    params.push_byte(0)
+    params.push_str(user)
+    params.push_byte(0)
+    params.push_str("database")
+    params.push_byte(0)
+    params.push_str(database)
+    params.push_byte(0)
+    params.push_str("application_name")
+    params.push_byte(0)
+    params.push_str("bloodpool")
+    params.push_byte(0)
+    params.push_byte(0)
+    let out = std.bytes.Bytes.with_capacity(params.len() + 4)
+    out.push_u32_be((params.len() + 4).to_u32())
+    out.push_bytes(params.view_of())
+    out.into_vec()
+}
