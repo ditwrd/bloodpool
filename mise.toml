@@ -1,0 +1,3 @@
+[tools]
+clang = "23.1.7"
+"github:anomalyco/blood" = "0.0.22"
