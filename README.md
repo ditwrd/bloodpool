@@ -1,6 +1,17 @@
+<div align="center">
+
 # bloodpool
 
-Bloodpool is a small session-mode PostgreSQL connection pooler written in Blood. It accepts loopback PostgreSQL clients, authenticates them with a configured username and password, and shares a bounded pool of lazy-opened upstream PostgreSQL connections per `(user, database)` key. Reused backends are reset with `DISCARD ALL` and re-tagged with `application_name = 'bloodpool'` before another client receives them.
+A small session-mode PostgreSQL connection pooler written in Blood.
+
+[![License](https://img.shields.io/github/license/ditwrd/bloodpool?style=for-the-badge)](https://github.com/ditwrd/bloodpool/blob/main/LICENSE)
+[![Stars](https://img.shields.io/github/stars/ditwrd/bloodpool?style=for-the-badge)](https://github.com/ditwrd/bloodpool/stargazers)
+
+</div>
+
+## What is this?
+
+Bloodpool accepts loopback PostgreSQL clients, authenticates them with a configured username and password, and shares a bounded pool of upstream PostgreSQL connections per `(user, database)` key. Reused backends run `DISCARD ALL` and restore `application_name = 'bloodpool'` before another client receives them.
 
 > **Warning: pre-alpha experimental MVP for local development only.** It listens on plaintext loopback only and does not support TLS. Credentials live in plaintext in the local TOML config. The implementation is not production hardened, not audited, and not a security boundary. It is tested with pinned PostgreSQL 18.7 and Blood 0.0.22.
 
@@ -9,7 +20,7 @@ Bloodpool is a small session-mode PostgreSQL connection pooler written in Blood.
 - PostgreSQL wire protocol 3.0 on IPv4 loopback `127.0.0.1` only.
 - Client authentication by configured username/password sent as cleartext over loopback.
 - Upstream authentication using trust, cleartext password, or SCRAM-SHA-256 (RFC 5802/7677, no channel binding).
-- Session pooling with per-`(user, database)` size limits, a global backend limit, FIFO wait queue, wait timeout, and idle expiry.
+- Session pooling with per-`(user, database)` limits, a global backend limit, FIFO wait queue, wait timeout, and idle expiry.
 - Query, extended query protocol, prepared statements, COPY, LISTEN/NOTIFY, and session state within one session because the backend remains attached for the whole client session.
 - Synthetic client cancel keys routed to the real upstream cancel request; a backend targeted by a routed cancel is discarded after the session.
 - Graceful `SIGTERM`/`SIGINT` shutdown with a bounded grace period.
@@ -27,7 +38,7 @@ Bloodpool is a small session-mode PostgreSQL connection pooler written in Blood.
 - Docker for PostgreSQL integration tests and the benchmark smoke script.
 - Host `psql` and `pgbench` are not required; scripts run them inside the PostgreSQL image.
 
-## Quickstart
+## Quick Start
 
 ```bash
 mise trust mise.toml        # only if mise asks
@@ -67,9 +78,68 @@ docker run --rm --network host -e PGPASSWORD=bloodpool_test \
 
 Stop the pooler with `Ctrl-C` or `SIGTERM`. Credentials in the example config are throwaway local values.
 
+## Project Structure
+
+```text
+scripts/
+  bench.sh
+  integration-test.sh
+.gitattributes
+.gitignore
+AGENTS.md
+LICENSE
+README.md
+blood-lint.json
+bloodpool.example.toml
+config.blood
+config_tests.blood
+main.blood
+mise.toml
+package.blood
+package.lock
+pool.blood
+pool_tests.blood
+protocol.blood
+protocol_tests.blood
+relay.blood
+scram.blood
+scram_tests.blood
+server.blood
+upstream.blood
+```
+
+- `main.blood` — CLI argument handling, config loading, and startup exit codes.
+- `server.blood` — nonblocking listener, client authentication, client/backend state, timers, and shutdown.
+- `pool.blood` — per-key session pools, FIFO waiters, reset lifecycle, idle expiry, and cancel-key routing.
+- `relay.blood` — bounded bidirectional protocol relay, frame validation, backpressure, and safe-reuse checks.
+- `upstream.blood` — nonblocking upstream connect, startup, and authentication.
+- `protocol.blood`, `scram.blood`, `config.blood` — wire framing/startup parsing, SCRAM-SHA-256 helpers, and TOML configuration validation.
+
+The client-to-upstream path:
+
+```mermaid
+flowchart LR
+    C["psql / pgbench"] -->|"PostgreSQL wire 3.0 on loopback"| S["bloodpool server"]
+    S --> P["session pool + wait queue"]
+    P --> R["bounded relay"]
+    R --> U["authenticated upstream backend"]
+    U --> PG["PostgreSQL 18.7"]
+```
+
+## Documentation
+
+| Resource | Description |
+|---|---|
+| [`bloodpool.example.toml`](bloodpool.example.toml) | Annotated configuration example with every key |
+| [`scripts/integration-test.sh`](scripts/integration-test.sh) | End-to-end PostgreSQL 18.7 integration suite in Docker |
+| [`scripts/bench.sh`](scripts/bench.sh) | pgbench direct/pooled smoke benchmark with backend sampling |
+| [`package.blood`](package.blood) | Blood package manifest and `toml` dependency |
+| [`AGENTS.md`](AGENTS.md) | Repository notes for agent-assisted development |
+| [`LICENSE`](LICENSE) | MIT license text |
+
 ## CLI
 
-```
+```text
 ./bloodpool [--config PATH]
 ./bloodpool --help
 ./bloodpool --version
@@ -82,7 +152,7 @@ Stop the pooler with `Ctrl-C` or `SIGTERM`. Credentials in the example config ar
 - Config or runtime startup errors exit 1; usage and config validation errors exit 2.
 - Successful graceful shutdown exits 0.
 
-## Configuration reference
+## Configuration
 
 See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with comments.
 
@@ -105,7 +175,7 @@ See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with commen
 
 Unknown keys and wrong types are errors. Config errors are sanitized and never include passwords. Startup config failures print to stderr and exit 2 before binding a listener.
 
-## Testing and benchmark smoke
+## Testing and Benchmark
 
 Run the unit tests:
 
@@ -131,7 +201,7 @@ This starts a fresh container, initializes a small `pgbench` database, and runs 
 
 The default workload is `-c 20 -j 20 -T 10 -S -n -M prepared --connect` against `pool_size=10`. `JOBS` defaults to `CLIENTS` rather than `2`: with PostgreSQL 18.7 `pgbench -M prepared`, a thread with more than one client can block on a queued client's synchronous `Parse` while that thread's other clients still hold the backends needed to unblock it. Override `SCALE`, `CLIENTS`, `JOBS`, or `DURATION` through the environment, but keep `JOBS` equal to `CLIENTS` when `CLIENTS` exceeds `pool_size`.
 
-## Protocol and design notes
+## Protocol and Design Notes
 
 - Session pooling: a backend is assigned to one client for the whole session and returned only after the client disconnects cleanly.
 - Authentication: clients authenticate to the pooler; the pooler authenticates separately to upstream PostgreSQL using the same configured credentials.
@@ -142,6 +212,22 @@ The default workload is `-c 20 -j 20 -T 10 -S -n -M prepared --connect` against 
 - Loopback-only: only `127.0.0.1` listener and upstream hosts are accepted; TLS and GSS encryption requests are refused.
 - Original implementation: Blood code in this repository is written from scratch using Blood std and the first-party `toml` package. No external pooler source code was copied.
 
+## Contributing
+
+Issues and pull requests are welcome. Keep changes focused, run `blood check`, `blood lint`, and `blood test`, and update the integration script when behavior changes.
+
+<a href="https://github.com/ditwrd/bloodpool/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ditwrd/bloodpool" alt="Contributors" />
+</a>
+
 ## License
 
-MIT licensed. See [LICENSE](LICENSE).
+MIT licensed. See [`LICENSE`](LICENSE).
+
+---
+
+<div align="center">
+
+[![Star History Chart](https://api.star-history.com/svg?repos=ditwrd/bloodpool&type=Date)](https://star-history.com/#ditwrd/bloodpool&Date)
+
+</div>
