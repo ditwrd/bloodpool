@@ -23,11 +23,6 @@ cleanup() {
   trap - EXIT INT TERM
   set +e
   if [[ -n "$PG_CONTAINER" ]]; then
-    # The container chowns the mounted cert directory to postgres; reclaim it
-    # before removing the work directory.
-    if [[ -n "${CERT_DIR:-}" ]] && [[ -d "$CERT_DIR" ]]; then
-      docker exec "$PG_CONTAINER" chown -R "$(id -u):$(id -g)" /certs >/dev/null 2>&1
-    fi
     docker rm --force "$PG_CONTAINER" >/dev/null 2>&1
   fi
   rm -rf -- "$WORK_DIR"
@@ -111,10 +106,10 @@ start_postgres() {
     --env POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
     --env POSTGRES_DB=postgres \
     --publish "127.0.0.1:${PG_PORT}:5432" \
-    --volume "${CERT_DIR}:/certs:rw" \
+    --volume "${CERT_DIR}:/host-certs:ro" \
     --entrypoint bash \
     "$POSTGRES_IMAGE" -c \
-    "chown postgres:postgres /certs /certs/*; chmod 600 /certs/server.key; chmod 644 /certs/server.crt /certs/ca.crt; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key" \
+    "install -d -o postgres -g postgres -m 700 /certs && install -o postgres -g postgres -m 600 /host-certs/server.key /certs/server.key && install -o postgres -g postgres -m 644 /host-certs/server.crt /certs/server.crt && install -o postgres -g postgres -m 644 /host-certs/ca.crt /certs/ca.crt && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key" \
     >"${WORK_DIR}/logs/postgres-run.log" 2>&1; then
     cat "${WORK_DIR}/logs/postgres-run.log" >&2
     die "failed to start PostgreSQL container"
@@ -150,6 +145,11 @@ run_feature_probes() {
     | tee "${WORK_DIR}/probe.out"
   grep -q '^METRIC feature_score=' "${WORK_DIR}/probe.out" \
     || die "feature probe did not emit feature_score"
+  awk -F= '
+    $1 == "METRIC feature_score" && ($2 + 0) >= 100 { ok = 1 }
+    END { exit(ok ? 0 : 1) }
+  ' "${WORK_DIR}/probe.out" \
+    || die "feature_score dropped below 100"
 }
 
 run_performance_benchmark() {
@@ -157,12 +157,12 @@ run_performance_benchmark() {
   POOLER_BIN="$POOLER_BIN" \
   scripts/compare-poolers.sh \
     --poolers bloodpool,pgbouncer,pgcat \
-    --runs 1 \
-    --duration 2 \
+    --runs 3 \
+    --duration 3 \
     --warmup 1 \
     --scale 1 \
-    --clients 5 \
-    --jobs 5 \
+    --clients 10 \
+    --jobs 10 \
     --results-out "${WORK_DIR}/bench-results.tsv" \
     --markdown-out "${WORK_DIR}/bench-report.md" \
     >"${WORK_DIR}/bench.stdout" 2>"${WORK_DIR}/bench.stderr" \
@@ -176,22 +176,37 @@ emit_perf_metrics() {
   local results="${WORK_DIR}/bench-results.tsv"
   [[ -f "$results" ]] || die "benchmark results file missing"
   awk -F '\t' '
-    BEGIN {
-      b_steady = 0; pgb_steady = 0; pgc_steady = 0
-      b_churn = 0; pgb_churn = 0; pgc_churn = 0
+    function median(key, count,    i, j, t) {
+      for (i = 1; i <= count; i++) {
+        vals[i] = data[key, i] + 0
+      }
+      for (i = 2; i <= count; i++) {
+        t = vals[i]
+        j = i - 1
+        while (j >= 1 && vals[j] > t) {
+          vals[j + 1] = vals[j]
+          j--
+        }
+        vals[j + 1] = t
+      }
+      if (count % 2 == 1) {
+        return vals[(count + 1) / 2]
+      }
+      return (vals[count / 2] + vals[count / 2 + 1]) / 2
     }
     /^#/ || $1 == "target" || NF == 0 { next }
-    $2 == "steady" {
-      if ($1 == "bloodpool") b_steady = $4 + 0
-      else if ($1 == "pgbouncer") pgb_steady = $4 + 0
-      else if ($1 == "pgcat") pgc_steady = $4 + 0
-    }
-    $2 == "churn" {
-      if ($1 == "bloodpool") b_churn = $4 + 0
-      else if ($1 == "pgbouncer") pgb_churn = $4 + 0
-      else if ($1 == "pgcat") pgc_churn = $4 + 0
+    {
+      key = $1 SUBSEP $2
+      idx = ++count[key]
+      data[key, idx] = $4
     }
     END {
+      b_steady = median("bloodpool" SUBSEP "steady", count["bloodpool" SUBSEP "steady"])
+      pgb_steady = median("pgbouncer" SUBSEP "steady", count["pgbouncer" SUBSEP "steady"])
+      pgc_steady = median("pgcat" SUBSEP "steady", count["pgcat" SUBSEP "steady"])
+      b_churn = median("bloodpool" SUBSEP "churn", count["bloodpool" SUBSEP "churn"])
+      pgb_churn = median("pgbouncer" SUBSEP "churn", count["pgbouncer" SUBSEP "churn"])
+      pgc_churn = median("pgcat" SUBSEP "churn", count["pgcat" SUBSEP "churn"])
       best_steady = (pgb_steady > pgc_steady ? pgb_steady : pgc_steady)
       best_churn = (pgb_churn > pgc_churn ? pgb_churn : pgc_churn)
       steady_ratio = (best_steady > 0 ? b_steady / best_steady : 0)

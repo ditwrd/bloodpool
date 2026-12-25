@@ -1,17 +1,20 @@
 # Bloodpool example configuration.
-# Loopback plaintext MVP only; these are throwaway local credentials.
+# Local loopback development configuration with placeholder credentials.
 
-# Listener address. Only literal 127.0.0.1 is accepted.
+# Client listener. Only literal 127.0.0.1 is supported.
 listen_host = "127.0.0.1"
 # Client-facing port. Required, 1..65535, must differ from upstream_port.
 listen_port = 6432
 
-# Upstream PostgreSQL address. Only literal 127.0.0.1 is accepted.
+# Primary upstream PostgreSQL address. Loopback IPv4 only.
 upstream_host = "127.0.0.1"
-# Upstream PostgreSQL port. Required, 1..65535.
+# Primary upstream PostgreSQL port. Required, 1..65535.
 upstream_port = 5432
+# Optional additional upstream endpoints (host:port entries, loopback only).
+# Health checks remove failed backends and recover them when they return.
+# upstream_hosts = ["127.0.0.1:5433", "127.0.0.1:5434"]
 
-# Only "session" is supported.
+# "session", "transaction", or "statement".
 pool_mode = "session"
 # Maximum backends per (user, database) key, >=1 and <= max_server_conns.
 pool_size = 10
@@ -19,14 +22,58 @@ pool_size = 10
 max_client_conn = 100
 # Global maximum upstream backends across all pools, >=1.
 max_server_conns = 50
+# Maximum prepared statements tracked per server connection in transaction or
+# statement mode (LRU eviction). 0 disables prepared statement rewriting.
+max_prepared_statements = 0
+
 # Maximum time an authenticated client waits for a backend (ms, >0).
 wait_timeout_ms = 5000
 # Close idle backends older than this (ms, >=0; 0 disables expiry).
 idle_timeout_ms = 300000
+# Close idle clients after this many ms (>=0; 0 disables expiry).
+client_idle_timeout_ms = 0
+# Maximum time a transaction may stay idle in transaction (ms, >=0; 0 disables).
+idle_transaction_timeout_ms = 0
+# Extra startup parameters to accept and ignore (array of strings).
+ignore_startup_parameters = []
 # Upstream connect/startup/auth timeout and client startup/auth timeout (ms, >0).
 connect_timeout_ms = 5000
 # Grace period for active sessions on SIGTERM/SIGINT (ms, >0).
 shutdown_timeout_ms = 10000
+
+# Client authentication: "cleartext", "md5", "scram-sha-256", or "trust".
+auth_type = "scram-sha-256"
+# Optional password lookup query for users not listed in [[users]].
+# Sends the username as $1 over a dedicated plaintext connection to upstream
+# database "postgres" using auth_user/auth_password.
+# auth_query = "SELECT username, password FROM bloodpool_auth_users WHERE username = $1"
+# auth_user = "postgres"
+# auth_password = "bloodpool_test"
+
+# Optional admin database name (handled inside the pooler, no upstream backend).
+# Clients that connect to this database must be listed in admin_users.
+# Supports SHOW POOLS, PAUSE, and RESUME.
+# admin_db = "pgbouncer"
+# admin_users = ["postgres"]
+
+# Optional Prometheus metrics listener. Port 0 disables it.
+# metrics_host may be "127.0.0.1" or "0.0.0.0".
+metrics_host = "127.0.0.1"
+metrics_port = 0
+
+# Client TLS mode: "disable", "allow", "prefer", or "require".
+# Modes other than disable require client_tls_cert_file and client_tls_key_file.
+client_tls_mode = "disable"
+# client_tls_cert_file = "/etc/bloodpool/server.crt"
+# client_tls_key_file = "/etc/bloodpool/server.key"
+# client_tls_server_name = "localhost"
+
+# Upstream TLS mode: "disable", "require", "verify-ca", or "verify-full".
+# Modes other than disable require upstream_tls_ca_file.
+upstream_tls_mode = "disable"
+# upstream_tls_ca_file = "/etc/bloodpool/upstream-ca.crt"
+# upstream_tls_server_name = "localhost"
+
 # One of: error, warn, info, debug.
 log_level = "info"
 

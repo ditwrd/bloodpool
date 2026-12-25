@@ -69,5 +69,5 @@ pub fn main() -> u8 needs {
             return 2
         },
     }
-    bloodpool.server.serve(move cfg)
+    bloodpool.server.serve(move cfg, path)
 }

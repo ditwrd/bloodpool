@@ -382,13 +382,13 @@ pub fn parse_sasl_initial(payload: [u8]) -> Option<SaslInitial> {
     .Some(SaslInitial { mechanism, data })
 }
 
-pub fn error_response(sqlstate: str, message: str) -> Vec<u8> {
+priv fn error_response_with_severity(severity: str, sqlstate: str, message: str) -> Vec<u8> {
     let payload = std.bytes.Bytes.with_capacity(32 + sqlstate.len() + message.len())
     payload.push_byte('S')
-    payload.push_str("FATAL")
+    payload.push_str(severity)
     payload.push_byte(0)
     payload.push_byte('V')
-    payload.push_str("FATAL")
+    payload.push_str(severity)
     payload.push_byte(0)
     payload.push_byte('C')
     payload.push_str(sqlstate)
@@ -398,6 +398,48 @@ pub fn error_response(sqlstate: str, message: str) -> Vec<u8> {
     payload.push_byte(0)
     payload.push_byte(0)
     typed_message('E', payload)
+}
+
+pub fn error_response(sqlstate: str, message: str) -> Vec<u8> {
+    error_response_with_severity("FATAL", sqlstate, message)
+}
+
+pub fn query_error_response(sqlstate: str, message: str) -> Vec<u8> {
+    error_response_with_severity("ERROR", sqlstate, message)
+}
+
+pub fn row_description(fields: Vec<str>) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(2 + fields.len() * 20)
+    payload.push_u16_be(fields.len().to_u16())
+    for field in fields {
+        payload.push_str(field)
+        payload.push_byte(0)
+        payload.push_u32_be(0)
+        payload.push_u16_be(0)
+        payload.push_u32_be(25)
+        payload.push_u16_be(0xffff)
+        payload.push_u32_be(0xffffffff)
+        payload.push_u16_be(0)
+    }
+    typed_message('T', payload)
+}
+
+pub fn data_row(values: Vec<str>) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(2 + values.len() * 8)
+    payload.push_u16_be(values.len().to_u16())
+    for value in values {
+        let bytes: [u8] = value
+        payload.push_u32_be(bytes.len().to_u32())
+        payload.push_bytes(bytes)
+    }
+    typed_message('D', payload)
+}
+
+pub fn command_complete(tag: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(tag.len() + 1)
+    payload.push_str(tag)
+    payload.push_byte(0)
+    typed_message('C', payload)
 }
 
 pub fn parameter_status(name: str, value: str) -> Vec<u8> {
@@ -429,11 +471,47 @@ pub fn query_message(sql: str) -> Vec<u8> {
     typed_message('Q', payload)
 }
 
+pub fn extended_query_with_one_param(sql: str, param: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(sql.len() + param.len() + 96)
+    let parse_payload = std.bytes.Bytes.with_capacity(sql.len() + 4)
+    parse_payload.push_byte(0)
+    parse_payload.push_str(sql)
+    parse_payload.push_byte(0)
+    parse_payload.push_u16_be(0)
+    out.push_bytes(typed_message('P', parse_payload))
+
+    let bind_payload = std.bytes.Bytes.with_capacity(param.len() + 20)
+    bind_payload.push_byte(0)
+    bind_payload.push_byte(0)
+    bind_payload.push_u16_be(0)
+    bind_payload.push_u16_be(1)
+    bind_payload.push_u32_be(param.len().to_u32())
+    bind_payload.push_str(param)
+    bind_payload.push_u16_be(0)
+    out.push_bytes(typed_message('B', bind_payload))
+
+    let execute_payload = std.bytes.Bytes.with_capacity(5)
+    execute_payload.push_byte(0)
+    execute_payload.push_u32_be(0)
+    out.push_bytes(typed_message('E', execute_payload))
+
+    let sync_payload = std.bytes.Bytes.with_capacity(0)
+    out.push_bytes(typed_message('S', sync_payload))
+    out.into_vec()
+}
+
 pub fn password_message(password: str) -> Vec<u8> {
     let payload = std.bytes.Bytes.with_capacity(password.len() + 1)
     payload.push_str(password)
     payload.push_byte(0)
     typed_message('p', payload)
+}
+
+pub fn ssl_request() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u32_be(8)
+    out.push_u32_be(SSL_REQUEST)
+    out.into_vec()
 }
 
 pub fn cancel_request(pid: u32, secret: u32) -> Vec<u8> {

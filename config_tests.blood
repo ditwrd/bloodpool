@@ -49,6 +49,7 @@ test "defaults apply to optional keys and required keys parse" {
     assert cfg.pool_size == 10
     assert cfg.max_client_conn == 100
     assert cfg.max_server_conns == 50
+    assert cfg.max_prepared_statements == 0
     assert cfg.wait_timeout_ms == 5000
     assert cfg.idle_timeout_ms == 300000
     assert cfg.connect_timeout_ms == 5000
@@ -60,7 +61,7 @@ test "defaults apply to optional keys and required keys parse" {
 }
 
 test "full config accepts every key explicitly" {
-    let text = "listen_host = \"127.0.0.1\"\nlisten_port = 6432\nupstream_host = \"127.0.0.1\"\nupstream_port = 5432\npool_mode = \"session\"\npool_size = 8\nmax_client_conn = 80\nmax_server_conns = 40\nwait_timeout_ms = 1500\nidle_timeout_ms = 0\nconnect_timeout_ms = 2000\nshutdown_timeout_ms = 3000\nlog_level = \"debug\"\n[[users]]\nname = \"postgres\"\npassword = \"bloodpool_test\"\n[[users]]\nname = \"alice\"\npassword = \"s3cr3t\"\n"
+    let text = "listen_host = \"127.0.0.1\"\nlisten_port = 6432\nupstream_host = \"127.0.0.1\"\nupstream_port = 5432\npool_mode = \"session\"\npool_size = 8\nmax_client_conn = 80\nmax_server_conns = 40\nmax_prepared_statements = 16\nwait_timeout_ms = 1500\nidle_timeout_ms = 0\nconnect_timeout_ms = 2000\nshutdown_timeout_ms = 3000\nlog_level = \"debug\"\n[[users]]\nname = \"postgres\"\npassword = \"bloodpool_test\"\n[[users]]\nname = \"alice\"\npassword = \"s3cr3t\"\n"
     let cfg = parse_config(text)?
     assert cfg.listen_host == "127.0.0.1"
     assert cfg.listen_port == 6432
@@ -70,6 +71,7 @@ test "full config accepts every key explicitly" {
     assert cfg.pool_size == 8
     assert cfg.max_client_conn == 80
     assert cfg.max_server_conns == 40
+    assert cfg.max_prepared_statements == 16
     assert cfg.wait_timeout_ms == 1500
     assert cfg.idle_timeout_ms == 0
     assert cfg.connect_timeout_ms == 2000
@@ -176,6 +178,7 @@ test "limits and timeouts are validated" {
     assert error_contains(config_with_extra("max_client_conn = -1"), "max_client_conn")
     assert error_contains(config_with_extra("max_server_conns = 0"), "max_server_conns")
     assert error_contains(config_with_extra("max_server_conns = -1"), "max_server_conns")
+    assert error_contains(config_with_extra("max_prepared_statements = -1"), "max_prepared_statements")
     assert error_contains(config_with_extra("wait_timeout_ms = 0"), "wait_timeout_ms")
     assert error_contains(config_with_extra("wait_timeout_ms = -1"), "wait_timeout_ms")
     assert error_contains(config_with_extra("idle_timeout_ms = -1"), "idle_timeout_ms")
@@ -188,6 +191,7 @@ test "limits and timeouts are validated" {
     assert error_contains(config_with_extra("pool_size = 10.5"), "pool_size")
     assert error_contains(config_with_extra("pool_size = true"), "pool_size")
     assert error_contains(config_with_extra("max_client_conn = \"100\""), "max_client_conn")
+    assert error_contains(config_with_extra("max_prepared_statements = \"16\""), "max_prepared_statements")
     assert error_contains(config_with_extra("wait_timeout_ms = 5000.0"), "wait_timeout_ms")
 }
 

@@ -10,6 +10,8 @@ pub const PARAM_MAX_VALUE_BYTES: u64 = 8192
 @derive(Copy, Eq, Show)
 pub enum Phase {
     Connecting,
+    TlsRequest,
+    TlsHandshake,
     Startup,
     Probe,
     ResetFirst,
@@ -241,7 +243,7 @@ pub fn Upstream.begin_startup(mut u: Upstream, now_ms: u64) {
     u.inbox.clear()
     u.outbox.clear()
     u.deadline_ms = now_ms + u.timeout_ms
-    let msg = bloodpool.protocol.startup_message(u.user, u.database, u.application_name, u.client_encoding.clone())
+    let msg = bloodpool.protocol.startup_message(u.user, u.database, u.application_name, u.client_encoding)
     u.outbox.push_bytes(msg)
 }
 
@@ -494,7 +496,7 @@ priv fn handle_reset_frame(mut u: Upstream, tag: u8, payload: [u8], second: bool
 }
 
 pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> ControlEvent needs { std.sys.Random } {
-    if u.phase == Phase.Connecting || u.phase == Phase.Idle || u.phase == Phase.Active {
+    if u.phase == Phase.Connecting || u.phase == Phase.TlsRequest || u.phase == Phase.TlsHandshake || u.phase == Phase.Idle || u.phase == Phase.Active {
         return .Fatal
     }
     if data.len() > CONTROL_MAX_INBOX {

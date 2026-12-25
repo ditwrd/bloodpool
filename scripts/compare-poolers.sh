@@ -289,6 +289,17 @@ port_is_open() {
 
 find_free_port() {
   local attempt port rc
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+    return 0
+  fi
   for ((attempt = 0; attempt < 500; attempt++)); do
     port=$((20000 + RANDOM % 20000))
     rc=0
@@ -599,10 +610,10 @@ build_workload_args() {
   PGBENCH_ARGS=()
   case "$workload" in
     churn)
-      PGBENCH_ARGS=(-c "$CLIENTS" -j "$JOBS" -T "$duration" -S -n -M prepared --connect)
+      PGBENCH_ARGS=(-c "$CLIENTS" -j "$JOBS" -T "$duration" -S -n -M prepared --connect --random-seed=42)
       ;;
     steady)
-      PGBENCH_ARGS=(-c "$STEADY_CLIENTS" -j "$STEADY_JOBS" -T "$duration" -S -n -M prepared)
+      PGBENCH_ARGS=(-c "$STEADY_CLIENTS" -j "$STEADY_JOBS" -T "$duration" -S -n -M prepared --random-seed=42)
       ;;
     *)
       fatal "unknown workload: ${workload}"

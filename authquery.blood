@@ -1,0 +1,227 @@
+namespace bloodpool.authquery;
+
+const MAX_FRAME: u64 = 262144
+
+priv fn close_socket(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn send_bytes(fd: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok: bool = try {
+        std.sys.Net.send(f, bytes)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn recv_bytes(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Option<u64> = try {
+        .Some(std.sys.Net.recv_upto(f, mut into, max_bytes)?)
+    } catch {
+        _ => .None,
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn parse_data_row_password(payload: [u8]) -> Option<str> {
+    if payload.len() < 2 {
+        return Option<str>.None
+    }
+    let count = std.bytes.load_u16_be(payload, 0).to_u64()
+    if count < 2 {
+        return Option<str>.None
+    }
+    let pos: u64 = 2
+    let password: Option<str> = .None
+    for col in 0..count {
+        if pos + 4 > payload.len() {
+            return Option<str>.None
+        }
+        let len_i = std.bytes.load_i32_be(payload, pos).to_i64()
+        pos += 4
+        if len_i < 0 {
+            if col == 1 {
+                return Option<str>.None
+            }
+            continue
+        }
+        let field_len = len_i.to_u64()
+        if pos + field_len > payload.len() {
+            return Option<str>.None
+        }
+        if col == 1 {
+            let text_opt: Option<str> = try {
+                .Some(std.bytes.to_str(payload[pos..pos + field_len])?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            let .Some(text) = text_opt else {
+                return Option<str>.None
+            }
+            password = .Some(text)
+        }
+        pos += field_len
+    }
+    password
+}
+
+priv fn run_query(fd: i32, sql: str, username: str, now: u64) -> Option<str> needs { std.sys.Net } {
+    let messages = bloodpool.protocol.extended_query_with_one_param(sql, username)
+    if !send_bytes(fd, messages.view_of()) {
+        return Option<str>.None
+    }
+    let inbox = std.bytes.Bytes.with_capacity(8192)
+    let password: Option<str> = .None
+    let failed = false
+    let ready = false
+    let finished = false
+    while !finished {
+        let tmp = std.bytes.Bytes.with_capacity(8192)
+        let got = recv_bytes(fd, mut tmp, 8192)
+        let .Some(n) = got else {
+            return Option<str>.None
+        }
+        if n == 0 {
+            return Option<str>.None
+        }
+        inbox.push_bytes(tmp.view_of())
+        let parse_more = true
+        while parse_more && !finished {
+            if inbox.len() < 5 {
+                parse_more = false
+            } else {
+                let view = inbox.view_of()
+                let tag = view[0]
+                let len32 = std.bytes.load_u32_be(view, 1)
+                if len32 < 4 || len32.to_u64() - 4 > MAX_FRAME {
+                    return Option<str>.None
+                }
+                let payload_len = len32.to_u64() - 4
+                let total = 1 + len32.to_u64()
+                if inbox.len() < total {
+                    parse_more = false
+                } else {
+                    let payload = Vec.with_capacity<u8>(payload_len)
+                    let frame_view = inbox.view_of()
+                    for i in 0..payload_len {
+                        payload.push(frame_view[5 + i])
+                    }
+                    inbox.consume(total)
+                    if tag == 'E' {
+                        failed = true
+                        finished = true
+                    } else if tag == 'D' {
+                        let parsed = parse_data_row_password(payload)
+                        match parsed {
+                            .Some(text) => {
+                                password = .Some(text)
+                            },
+                            .None => {
+                                failed = true
+                                finished = true
+                            },
+                        }
+                    } else if tag == 'Z' {
+                        ready = true
+                        finished = true
+                    }
+                }
+            }
+        }
+    }
+    let _ = now
+    if failed || !ready {
+        return Option<str>.None
+    }
+    password
+}
+
+priv fn exchange(
+    cfg: bloodpool.config.Config,
+    username: str,
+    database: str,
+    now: u64,
+    fd: i32,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Random } {
+    let db_name = if database.len() > 0 { database } else { "postgres" }
+    let upstream = bloodpool.upstream.Upstream.new(
+        0,
+        0,
+        0,
+        cfg.auth_user,
+        db_name,
+        "bloodpool",
+        Option<str>.None,
+        cfg.auth_password,
+        now,
+        timeout_ms,
+    )
+    upstream.fd = fd
+    upstream.begin_startup(now)
+    let startup_done = false
+    while !startup_done {
+        if upstream.outbox.len() > 0 {
+            let pending = std.mem.replace(mut upstream.outbox, std.bytes.Bytes.new())
+            if !send_bytes(fd, pending.view_of()) {
+                return Option<str>.None
+            }
+        }
+        let tmp = std.bytes.Bytes.with_capacity(8192)
+        let got = recv_bytes(fd, mut tmp, 8192)
+        let .Some(n) = got else {
+            return Option<str>.None
+        }
+        if n == 0 {
+            return Option<str>.None
+        }
+        let event = upstream.feed_control(tmp.view_of(), now)
+        if event == bloodpool.upstream.ControlEvent.StartupComplete {
+            // Continue to the query phase.
+            if upstream.outbox.len() > 0 {
+                let pending = std.mem.replace(mut upstream.outbox, std.bytes.Bytes.new())
+                if !send_bytes(fd, pending.view_of()) {
+                    return Option<str>.None
+                }
+            }
+            return run_query(fd, cfg.auth_query, username, now)
+        }
+        if event != bloodpool.upstream.ControlEvent.None {
+            return Option<str>.None
+        }
+    }
+    Option<str>.None
+}
+
+pub fn lookup_password(
+    cfg: bloodpool.config.Config,
+    username: str,
+    database: str,
+    now: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Random } {
+    if cfg.auth_query.len() == 0 || cfg.auth_user.len() == 0 {
+        return Option<str>.None
+    }
+    let timeout_ms = if cfg.connect_timeout_ms > 0 { cfg.connect_timeout_ms } else { 3000 }
+    let timeout_sec = ((timeout_ms + 999) / 1000).to_i64()
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, cfg.upstream_port)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: timeout_sec, nsec: 0 }))?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(fd_lin) = fd_opt else {
+        return Option<str>.None
+    }
+    let fd = std.os.into_raw(move fd_lin)
+    let result = exchange(cfg, username, database, now, fd, timeout_ms)
+    close_socket(fd)
+    result
+}
