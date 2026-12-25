@@ -67,20 +67,21 @@ pub fn BackendPrepared.remove(mut bp: BackendPrepared, name: str) {
     }
 }
 
-pub fn BackendPrepared.touch(mut bp: BackendPrepared, name: str) {
+pub fn BackendPrepared.touch(mut bp: BackendPrepared, name: str) -> bool {
     let i: u64 = 0
     while i < bp.names.len() {
         if bp.names[i] == name {
             if i + 1 == bp.names.len() {
-                return
+                return true
             }
             let existing = bp.names[i].clone()
             let _ = bp.names.try_remove(i)
             bp.names.push(existing)
-            return
+            return true
         }
         i += 1
     }
+    false
 }
 
 priv fn find_nul(payload: [u8], start: u64) -> Option<u64> {
@@ -138,11 +139,11 @@ pub fn push_frame(mut out: std.bytes.Bytes, tag: u8, payload: [u8]) {
 }
 
 priv fn push_close_statement(name: str, mut out: std.bytes.Bytes) {
-    let payload = std.bytes.Bytes.with_capacity(name.len() + 2)
-    payload.push_byte('S')
-    payload.push_str(name)
-    payload.push_byte(0)
-    push_frame(mut out, 'C', payload.view_of())
+    out.push_byte('C')
+    out.push_u32_be((name.len() + 6).to_u32())
+    out.push_byte('S')
+    out.push_str(name)
+    out.push_byte(0)
 }
 
 priv fn evict_for_capacity(mut bp: BackendPrepared, cap: u64, mut out: std.bytes.Bytes) {
@@ -161,8 +162,7 @@ priv fn evict_for_capacity(mut bp: BackendPrepared, cap: u64, mut out: std.bytes
 }
 
 priv fn register_prepared(mut bp: BackendPrepared, name: str, cap: u64, mut out: std.bytes.Bytes) {
-    if BackendPrepared.has(bp, name) {
-        BackendPrepared.touch(mut bp, name)
+    if BackendPrepared.touch(mut bp, name) {
         return
     }
     evict_for_capacity(mut bp, cap, mut out)
@@ -170,22 +170,38 @@ priv fn register_prepared(mut bp: BackendPrepared, name: str, cap: u64, mut out:
 }
 
 priv fn push_parse(internal: str, rest: [u8], mut out: std.bytes.Bytes) {
-    let payload = std.bytes.Bytes.with_capacity(internal.len() + 1 + rest.len())
-    payload.push_str(internal)
-    payload.push_byte(0)
-    payload.push_bytes(rest)
-    push_frame(mut out, 'P', payload.view_of())
+    let payload_len = internal.len() + 1 + rest.len()
+    out.push_byte('P')
+    out.push_u32_be((payload_len + 4).to_u32())
+    out.push_str(internal)
+    out.push_byte(0)
+    out.push_bytes(rest)
 }
 
 priv fn inject_parse(internal: str, rest: [u8], mut bp: BackendPrepared, mut out: std.bytes.Bytes, cap: u64) {
-    if BackendPrepared.has(bp, internal) {
-        BackendPrepared.touch(mut bp, internal)
+    if BackendPrepared.touch(mut bp, internal) {
         return
     }
     evict_for_capacity(mut bp, cap, mut out)
     push_parse(internal, rest, mut out)
     bp.names.push(internal.clone())
     bp.swallow_parse += 1
+}
+
+priv fn push_replaced(
+    mut out: std.bytes.Bytes,
+    tag: u8,
+    payload: [u8],
+    start: u64,
+    end: u64,
+    replacement: str,
+) {
+    let payload_len = payload.len() - (end - start) + replacement.len()
+    out.push_byte(tag)
+    out.push_u32_be((payload_len + 4).to_u32())
+    out.push_bytes(payload[0..start])
+    out.push_str(replacement)
+    out.push_bytes(payload[end..])
 }
 
 priv fn rewrite_parse(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrepared, mut out: std.bytes.Bytes, cap: u64) {
@@ -208,13 +224,10 @@ priv fn rewrite_parse(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrep
         },
     }
     let existing = find_stmt_index(cp, name)
-    let internal: str = match existing {
+    match existing {
         .Some(idx) => {
-            let existing_internal = cp.stmts[idx].internal.clone()
-            if !BackendPrepared.has(bp, existing_internal) {
-                inject_parse(existing_internal, cp.stmts[idx].rest.view_of(), mut bp, mut out, cap)
-            }
-            existing_internal
+            inject_parse(cp.stmts[idx].internal, cp.stmts[idx].rest.view_of(), mut bp, mut out, cap)
+            push_parse(cp.stmts[idx].internal, payload[nul + 1..], mut out)
         },
         .None => {
             let seq = cp.next_seq
@@ -228,11 +241,9 @@ priv fn rewrite_parse(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrep
                 rest: rest,
             })
             register_prepared(mut bp, new_internal, cap, mut out)
-            new_internal
+            push_parse(new_internal, payload[nul + 1..], mut out)
         },
     }
-    let rewritten_rest = payload[nul + 1..]
-    push_parse(internal, rewritten_rest, mut out)
 }
 
 priv fn rewrite_bind(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrepared, mut out: std.bytes.Bytes, cap: u64) {
@@ -262,19 +273,16 @@ priv fn rewrite_bind(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrepa
             return
         },
     }
-    let target: str = match find_stmt_index(cp, name) {
+    match find_stmt_index(cp, name) {
         .Some(idx) => {
-            let internal = cp.stmts[idx].internal.clone()
-            inject_parse(internal, cp.stmts[idx].rest.view_of(), mut bp, mut out, cap)
-            internal
+            inject_parse(cp.stmts[idx].internal, cp.stmts[idx].rest.view_of(), mut bp, mut out, cap)
+            push_replaced(mut out, 'B', payload, stmt_start, stmt_end, cp.stmts[idx].internal)
         },
-        .None => next_missing(mut cp),
+        .None => {
+            let target = next_missing(mut cp)
+            push_replaced(mut out, 'B', payload, stmt_start, stmt_end, target)
+        },
     }
-    let rewritten = std.bytes.Bytes.with_capacity(payload.len() + target.len())
-    rewritten.push_bytes(payload[0..stmt_start])
-    rewritten.push_str(target)
-    rewritten.push_bytes(payload[stmt_end..])
-    push_frame(mut out, 'B', rewritten.view_of())
 }
 
 priv fn rewrite_describe(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrepared, mut out: std.bytes.Bytes, cap: u64) {
@@ -300,19 +308,16 @@ priv fn rewrite_describe(payload: [u8], mut cp: ClientPrepared, mut bp: BackendP
             return
         },
     }
-    let target: str = match find_stmt_index(cp, name) {
+    match find_stmt_index(cp, name) {
         .Some(idx) => {
-            let internal = cp.stmts[idx].internal.clone()
-            inject_parse(internal, cp.stmts[idx].rest.view_of(), mut bp, mut out, cap)
-            internal
+            inject_parse(cp.stmts[idx].internal, cp.stmts[idx].rest.view_of(), mut bp, mut out, cap)
+            push_replaced(mut out, 'D', payload, 1, name_end, cp.stmts[idx].internal)
         },
-        .None => next_missing(mut cp),
+        .None => {
+            let target = next_missing(mut cp)
+            push_replaced(mut out, 'D', payload, 1, name_end, target)
+        },
     }
-    let rewritten = std.bytes.Bytes.with_capacity(payload.len() + target.len())
-    rewritten.push_byte('S')
-    rewritten.push_str(target)
-    rewritten.push_bytes(payload[name_end..])
-    push_frame(mut out, 'D', rewritten.view_of())
 }
 
 priv fn rewrite_close(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrepared, mut out: std.bytes.Bytes, cap: u64) {
@@ -339,20 +344,17 @@ priv fn rewrite_close(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrep
             return
         },
     }
-    let target: str = match find_stmt_index(cp, name) {
+    match find_stmt_index(cp, name) {
         .Some(idx) => {
-            let internal = cp.stmts[idx].internal.clone()
-            BackendPrepared.remove(mut bp, internal)
+            BackendPrepared.remove(mut bp, cp.stmts[idx].internal)
+            push_replaced(mut out, 'C', payload, 1, name_end, cp.stmts[idx].internal)
             let _ = cp.stmts.try_remove(idx)
-            internal
         },
-        .None => next_missing(mut cp),
+        .None => {
+            let target = next_missing(mut cp)
+            push_replaced(mut out, 'C', payload, 1, name_end, target)
+        },
     }
-    let rewritten = std.bytes.Bytes.with_capacity(payload.len() + target.len())
-    rewritten.push_byte('S')
-    rewritten.push_str(target)
-    rewritten.push_bytes(payload[name_end..])
-    push_frame(mut out, 'C', rewritten.view_of())
 }
 
 priv fn is_space_byte(b: u8) -> bool {

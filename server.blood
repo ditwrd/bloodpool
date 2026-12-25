@@ -114,6 +114,7 @@ pub struct Server {
     pub metrics_fd: i32,
     pub metrics_active: bool,
     pub synth_counter: u64,
+    pub connection_seq: u64,
     pub client_tls_cert_pem: Vec<u8>,
     pub client_tls_key_pem: Vec<u8>,
     pub upstream_tls_ca_pem: Vec<u8>,
@@ -205,7 +206,7 @@ priv fn take_backend_at(mut s: Server, i: u64) -> Option<BackendConn> {
     .Some(b)
 }
 
-pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64) -> Client {
+pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u64) -> Client {
     Client {
         id: fd.to_u64(),
         fd: fd,
@@ -231,7 +232,7 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64) -> Client {
         backend_id: .None,
         relay_front: bloodpool.relay.RelayParser.new(false),
         relay_state: bloodpool.pool.RelayState.new(),
-        prepared: bloodpool.prepared.ClientPrepared.new(fd.to_u64()),
+        prepared: bloodpool.prepared.ClientPrepared.new(connection_seq),
         synth_pid: 0,
         synth_secret: 0,
         cancel_registered: false,
@@ -1312,7 +1313,6 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
     let pooled = s.cfg.pool_mode != "session"
     b.upstream.enter_active()
     b.relay_back = bloodpool.relay.RelayParser.new(true)
-    b.prepared.reset()
     c.relay_front = bloodpool.relay.RelayParser.new(false)
     c.relay_state = bloodpool.pool.RelayState.new()
     if !pooled {
@@ -1343,8 +1343,8 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
     let feed_event = bloodpool.relay.RelayResult.Ok
     if pooled || deferred_session {
         if c.input_buf.len() > 0 {
-            let buffered = std.mem.replace(mut c.input_buf, std.bytes.Bytes.new())
-            feed_event = bloodpool.relay.RelayParser.feed_frontend(mut c.relay_front, mut c.relay_state, buffered.view_of(), mut b.upstream.outbox, mut c.prepared, mut b.prepared, s.cfg.max_prepared_statements)
+            feed_event = bloodpool.relay.RelayParser.feed_frontend(mut c.relay_front, mut c.relay_state, c.input_buf.view_of(), mut b.upstream.outbox, mut c.prepared, mut b.prepared, s.cfg.max_prepared_statements)
+            c.input_buf.clear()
         }
     }
     s.backends.push(b)
@@ -1678,6 +1678,7 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                     let bi2 = backend_index(s, iid)
                     match bi2 {
                         .Some(idx) => {
+                            s.backends[idx].prepared.reset()
                             s.backends[idx].upstream.enter_idle()
                             update_backend_watch(mut s, idx)
                         },
@@ -1688,6 +1689,10 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                     }
                 },
                 .Assign { backend_id: aid, waiter: w } => {
+                    match backend_index(s, aid) {
+                        .Some(idx) => s.backends[idx].prepared.reset(),
+                        .None => {},
+                    }
                     assign_backend(mut s, aid, w.client_id, now)
                 },
             }
@@ -2760,7 +2765,8 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, s
             log_event(s, .Warn, "client rejected at max_client_conn")
             continue
         }
-        let c = Client.new(raw, now, s.cfg.connect_timeout_ms)
+        s.connection_seq += 1
+        let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq)
         s.clients.push(c)
         let ci = s.clients.len() - 1
         update_client_watch(mut s, ci)
@@ -3250,6 +3256,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         metrics_fd: metrics_fd,
         metrics_active: metrics_active,
         synth_counter: 0,
+        connection_seq: 0,
         client_tls_cert_pem: client_cert_pem,
         client_tls_key_pem: client_key_pem,
         upstream_tls_ca_pem: upstream_ca_pem,
