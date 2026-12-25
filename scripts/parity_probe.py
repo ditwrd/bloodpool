@@ -69,6 +69,7 @@ CHECKS: list[tuple[str, int]] = [
     ("metrics_http", 16),
     ("multi_upstream_failover", 20),
     ("startup_params", 16),
+    ("database_mapping", 18),
 ]
 WEIGHTS = dict(CHECKS)
 
@@ -494,25 +495,34 @@ class Pooler:
         return self.proc.returncode or 0, log
 
 
+def _render_toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(json.dumps(v) for v in value) + "]"
+    return str(value)
+
+
 def _write_config(path: Path, cfg: dict) -> None:
     lines: list[str] = []
     for key, value in cfg.items():
-        if key == "users" or value is None:
+        if key in ("users", "databases") or value is None:
             continue
-        if isinstance(value, bool):
-            rendered = "true" if value else "false"
-        elif isinstance(value, str):
-            rendered = json.dumps(value)
-        elif isinstance(value, list):
-            rendered = "[" + ", ".join(json.dumps(v) for v in value) + "]"
-        else:
-            rendered = str(value)
-        lines.append(f"{key} = {rendered}")
+        lines.append(f"{key} = {_render_toml_value(value)}")
     lines.append("")
     for user in cfg.get("users", []):
         lines.append("[[users]]")
         lines.append(f"name = {json.dumps(user['name'])}")
         lines.append(f"password = {json.dumps(user['password'])}")
+        lines.append("")
+    for database in cfg.get("databases", []):
+        lines.append("[[databases]]")
+        for key, value in database.items():
+            if value is None:
+                continue
+            lines.append(f"{key} = {_render_toml_value(value)}")
         lines.append("")
     path.write_text("\n".join(lines))
 
@@ -1275,6 +1285,81 @@ def probe_multi_upstream_failover(ctx: Context) -> None:
         expect(result.scalar() == "1", "failover to second upstream failed")
 
 
+def probe_database_mapping(ctx: Context) -> None:
+    ctx.psql(
+        "DO $$ BEGIN "
+        "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parity_map_user') THEN "
+        "CREATE ROLE parity_map_user LOGIN; "
+        "END IF; "
+        "END $$;"
+    )
+    ctx.psql("ALTER ROLE parity_map_user WITH LOGIN PASSWORD 'mappass1'")
+    if ctx.psql("SELECT 1 FROM pg_database WHERE datname = 'parity_map_db'") != "1":
+        ctx.psql("CREATE DATABASE parity_map_db")
+    databases = [
+        {
+            "name": "app_alias",
+            "upstream_database": "parity_map_db",
+            "user": "parity_map_user",
+            "password": "mappass1",
+        },
+        {
+            "name": "pass_alias",
+            "upstream_database": "parity_map_db",
+        },
+        {
+            "name": "*",
+            "upstream_database": "postgres",
+        },
+    ]
+    with ctx.pooler("database_mapping", {"databases": databases}) as p:
+        conn = PGConn("127.0.0.1", p.port, "postgres", "app_alias", "bloodpool_test")
+        try:
+            result = conn.query_ok("SELECT current_database(), current_user")
+            expect(
+                result.rows == [["parity_map_db", "parity_map_user"]],
+                f"fixed-credential mapping returned {result.rows!r}",
+            )
+            conn.send_query("SELECT pg_sleep(5)")
+            time.sleep(0.25)
+            started = time.monotonic()
+            conn.send_cancel()
+            cancelled = conn._read_until_ready()
+            elapsed = time.monotonic() - started
+            expect(
+                cancelled.error is not None and cancelled.error.sqlstate == "57014",
+                f"mapped cancel did not return 57014: {cancelled.error}",
+            )
+            expect(elapsed < 3.0, f"mapped cancel took {elapsed:.2f}s")
+        finally:
+            conn.close()
+        bad = True
+        try:
+            wrong = PGConn("127.0.0.1", p.port, "postgres", "app_alias", "wrong-password")
+            wrong.close()
+        except (PGError, PGConnectionClosed):
+            bad = False
+        expect(not bad, "database mapping bypassed client password authentication")
+        passthrough = PGConn("127.0.0.1", p.port, "postgres", "pass_alias", "bloodpool_test")
+        try:
+            result = passthrough.query_ok("SELECT current_database(), current_user")
+            expect(
+                result.rows == [["parity_map_db", "postgres"]],
+                f"passthrough mapping returned {result.rows!r}",
+            )
+        finally:
+            passthrough.close()
+        wildcard = PGConn("127.0.0.1", p.port, "postgres", "unmapped_database", "bloodpool_test")
+        try:
+            result = wildcard.query_ok("SELECT current_database(), current_user")
+            expect(
+                result.rows == [["postgres", "postgres"]],
+                f"wildcard mapping returned {result.rows!r}",
+            )
+        finally:
+            wildcard.close()
+
+
 def probe_startup_params(ctx: Context) -> None:
     overrides = {"ignore_startup_parameters": ["options"]}
     with ctx.pooler("startup_params", overrides) as p:
@@ -1336,6 +1421,7 @@ PROBES = {
     "metrics_http": probe_metrics_http,
     "multi_upstream_failover": probe_multi_upstream_failover,
     "startup_params": probe_startup_params,
+    "database_mapping": probe_database_mapping,
 }
 
 

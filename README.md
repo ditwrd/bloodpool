@@ -11,7 +11,7 @@ A compact PostgreSQL connection pooler written in Blood.
 
 ## What is this?
 
-Bloodpool accepts PostgreSQL clients on loopback, authenticates them, and shares bounded pools of authenticated PostgreSQL backends per `(user, database)` key. It supports session, transaction, and statement pooling, prepared-statement tracking in transaction mode, TLS in both directions, common client authentication methods, an admin database, Prometheus metrics, live auth/config reload, and multi-upstream failover.
+Bloodpool accepts PostgreSQL clients on loopback, authenticates them, and shares bounded pools of authenticated PostgreSQL backends per `(user, database)` key. It supports session, transaction, and statement pooling, prepared-statement tracking in transaction mode, TLS in both directions, common client authentication methods, per-database upstream mappings, an admin database, Prometheus metrics, live auth/config reload, and multi-upstream failover.
 
 > **Warning: pre-alpha experimental project for local development only.** It is not production hardened, not audited, and not a security boundary. Client and upstream listeners are restricted to loopback IPv4 (`127.0.0.1`) unless `metrics_host = "0.0.0.0"` is explicitly configured for the metrics endpoint. Credentials live in the local TOML config. Tested with pinned PostgreSQL 18.7 and Blood 0.0.22.
 
@@ -22,6 +22,7 @@ Bloodpool accepts PostgreSQL clients on loopback, authenticates them, and shares
 - PostgreSQL wire protocol 3.0; simple query, extended query, COPY, LISTEN/NOTIFY, and prepared statements.
 - `pool_mode = "session" | "transaction" | "statement"`.
 - Per-`(user, database)` pool limits, global backend limit, FIFO waiter queue, wait timeout, and idle backend expiry.
+- Per-database upstream mappings (`[[databases]]`): exact or wildcard (`*`) client database names map to an upstream database, optional fixed upstream user/password, optional port, and optional per-database failover list; unrelated client database names use the global upstream.
 - Safe backend reuse: transaction-mode backends are released on `ReadyForQuery('I')`, with protocol-safe cleanup and a `DISCARD ALL`-equivalent reset sequence that also restores `application_name = 'bloodpool'`; dirty sessions are discarded.
 - Client idle timeout and idle-in-transaction timeout.
 - Prepared-statement tracking/rewrite for transaction mode with LRU capacity `max_prepared_statements`; `DEALLOCATE`/`DISCARD ALL` handled without leaking stale statements.
@@ -71,7 +72,8 @@ Feature parity is measured by `scripts/parity_probe.py`, which exercises each ca
 | Metrics | `metrics_http` | 16 | Supported |
 | Multi-upstream failover | `multi_upstream_failover` | 20 | Supported |
 | Startup parameters | `startup_params` | 16 | Supported |
-| **Total** | **30 probes** | **406** | **100%** |
+| Database mappings | `database_mapping` | 18 | Supported |
+| **Total** | **31 probes** | **424** | **100%** |
 
 Competitor comparison is intentionally quantitative: the same weighted feature suite defines the parity target, and `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, and PgCat on the same host. This avoids unverified checkbox claims about other projects.
 
@@ -92,7 +94,7 @@ POOLER_BIN="$PWD/bloodpool" POOLER_CPU_LOG=/tmp/bp-cpu.tsv \
 | pgbouncer | 3770.0 | 719.8 | 128.0 | 738.5 |
 | pgcat | 2944.6 | 625.0 | 215.4 | 1406.6 |
 
-On the same host and workload, `perf_ratio = 1.1399` (paired-median Bloodpool throughput ratio against the strongest competitor), `perf_steady_ratio = 1.2033`, `perf_churn_ratio = 1.1399`, `cpu_steady_ratio = 1.1651`, and `cpu_churn_ratio = 1.1997`; `feature_score = 100.0000` (30/30 probes, 406/406 weight) against the same suite. Bloodpool matches or beats the strongest competitor in throughput and uses less pooler CPU per transaction than PgBouncer and PgCat.
+On the same host and workload, `perf_ratio = 1.1399` (paired-median Bloodpool throughput ratio against the strongest competitor), `perf_steady_ratio = 1.2033`, `perf_churn_ratio = 1.1399`, `cpu_steady_ratio = 1.1651`, and `cpu_churn_ratio = 1.1997`; `feature_score = 100.0000` (31/31 probes, 424/424 weight) against the same suite. Bloodpool matches or beats the strongest competitor in throughput and uses less pooler CPU per transaction than PgBouncer and PgCat.
 
 Interpretation limits: single-host loopback and one pinned PostgreSQL server; absolute throughput is hardware-dependent. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
 
@@ -233,8 +235,9 @@ See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with commen
 | `shutdown_timeout_ms` | `10000` | `> 0`; graceful shutdown grace period. |
 | `log_level` | `"info"` | `error`, `warn`, `info`, `debug`. |
 | `[[users]]` | required | Non-empty array of `{ name, password }`; unique 1..63-byte UTF-8 names and 1..1024-byte UTF-8 passwords, NUL-free. |
+| `[[databases]]` | `[]` | Optional non-empty array of `{ name, upstream_host?, upstream_port?, upstream_database?, user?, password?, upstream_hosts? }`; unique names, exact match before `*`; `user` and `password` must be set together; upstream database defaults to the client database name except `*` (which defaults to passthrough); upstream_hosts/port must differ from `listen_port`. |
 
-`SIGHUP` reloads `users`, `auth_query` credentials, `admin_users`, and `log_level`; authentication type, listener, TLS, pool, and timeout settings require a restart.
+`SIGHUP` reloads `users`, `auth_query` credentials, `admin_users`, and `log_level`; authentication type, listener, TLS, pool, timeout, and `[[databases]]` mapping settings require a restart.
 
 ## Testing and benchmarks
 
@@ -247,7 +250,7 @@ python3 scripts/parity_probe.py --help
 POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgcat
 ```
 
-- `scripts/parity_probe.py` starts isolated pooler instances, checks all 30 weighted features, and prints per-check PASS/FAIL plus `METRIC feature_score`.
+- `scripts/parity_probe.py` starts isolated pooler instances, checks all 31 weighted features, and prints per-check PASS/FAIL plus `METRIC feature_score`.
 - `scripts/compare-poolers.sh` starts pinned PostgreSQL, PgBouncer, and PgCat containers, runs pgbench `steady` and `churn` workloads in rotating target order, validates zero failures and backend counts, and emits a Markdown report and TSV results. Keep `JOBS == CLIENTS` for `pgbench -M prepared` when `CLIENTS` exceeds `pool_size`.
 - `scripts/integration-test.sh` covers sessions, auth failures, reuse/reset state, pool-key isolation, load, prepared statements, wait timeout, idle expiry, cancellation, mid-transaction disconnect, COPY, upstream failure, and graceful shutdown.
 

@@ -13,6 +13,16 @@ pub struct UserConfig {
     pub password: str,
 }
 
+pub struct DatabaseConfig {
+    pub name: str,
+    pub upstream_host: str,
+    pub upstream_port: u16,
+    pub upstream_database: str,
+    pub user: str,
+    pub password: str,
+    pub upstream_hosts: Vec<str>,
+}
+
 pub struct Config {
     pub listen_host: str,
     pub listen_port: u16,
@@ -48,6 +58,7 @@ pub struct Config {
     pub shutdown_timeout_ms: u64,
     pub log_level: LogLevel,
     pub users: Vec<UserConfig>,
+    pub databases: Vec<DatabaseConfig>,
 }
 
 priv fn parse_toml(text: str) -> toml.Value fails { ConfigError } {
@@ -154,6 +165,7 @@ priv fn is_allowed_top_key(key: str) -> bool {
         || key == "shutdown_timeout_ms"
         || key == "log_level"
         || key == "users"
+        || key == "databases"
 }
 
 priv fn optional_string_array(entries: Vec<toml.Entry>, key: str) -> Vec<str> fails { ConfigError } {
@@ -220,6 +232,141 @@ priv fn validate_user_password(password: str) fails { ConfigError } {
     }
 }
 
+priv fn validate_upstream_hosts(hosts: Vec<str>) fails { ConfigError } {
+    for host_entry in hosts {
+        let parts = host_entry.split(":")
+        if parts.len() != 2 {
+            fail ConfigError { msg: "upstream_hosts entries must be host:port" }
+        }
+        if parts[0] != "127.0.0.1" {
+            fail ConfigError { msg: "upstream_hosts host must be 127.0.0.1" }
+        }
+        let host_port: u64 = try {
+            std.num.parse_u64(parts[1])?
+        } catch {
+            _ => fail ConfigError { msg: "upstream_hosts port must be an integer" },
+        }
+        if host_port < 1 || host_port > 65535 {
+            fail ConfigError { msg: "upstream_hosts port must be between 1 and 65535" }
+        }
+    }
+}
+
+priv fn validate_database_name(name: str) fails { ConfigError } {
+    let bytes: [u8] = name
+    if bytes.len == 0 {
+        fail ConfigError { msg: "database name must not be empty" }
+    }
+    if bytes.len > 63 {
+        fail ConfigError { msg: "database name must be at most 63 bytes" }
+    }
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
+        fail ConfigError { msg: "database name must not contain a NUL byte" }
+    }
+}
+
+priv fn validate_database_upstream_name(name: str) fails { ConfigError } {
+    let bytes: [u8] = name
+    if bytes.len > 63 {
+        fail ConfigError { msg: "database upstream_database must be at most 63 bytes" }
+    }
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
+        fail ConfigError { msg: "database upstream_database must not contain a NUL byte" }
+    }
+}
+
+priv fn parse_databases(
+    entries: Vec<toml.Entry>,
+    default_host: str,
+    default_port_i: i64,
+    listen_port_i: i64,
+) -> Vec<DatabaseConfig> fails { ConfigError } {
+    let out: Vec<DatabaseConfig> = []
+    let found = lookup_index(entries, "databases")
+    let .Some(di) = found else {
+        return out
+    }
+    if entries[di].value is toml.Value.Array { items } {
+        if items.len() == 0 {
+            fail ConfigError { msg: "databases must not be empty" }
+        }
+        let names: Vec<str> = []
+        for idx in 0..items.len() {
+            match items[idx] {
+                toml.Value.Table { entries: de } => {
+                    for k in 0..de.len() {
+                        let key = de[k].key
+                        if !(key == "name"
+                            || key == "upstream_host"
+                            || key == "upstream_port"
+                            || key == "upstream_database"
+                            || key == "user"
+                            || key == "password"
+                            || key == "upstream_hosts") {
+                            fail ConfigError { msg: "unknown database key: ${key}" }
+                        }
+                    }
+                    let name: str = required_string(de, "name")?
+                    validate_database_name(name)?
+                    if name_in_list(names, name) {
+                        fail ConfigError { msg: "duplicate database name" }
+                    }
+                    names.push(name.clone())
+                    let upstream_host: str = optional_string(de, "upstream_host", default_host)?
+                    if upstream_host != "127.0.0.1" {
+                        fail ConfigError { msg: "database upstream_host must be 127.0.0.1" }
+                    }
+                    let port_i: i64 = optional_int(de, "upstream_port", default_port_i)?
+                    if port_i < 1 || port_i > 65535 {
+                        fail ConfigError { msg: "database upstream_port must be between 1 and 65535" }
+                    }
+                    if port_i == listen_port_i {
+                        fail ConfigError { msg: "database upstream_port must differ from listen_port" }
+                    }
+                    let upstream_port: u16 = port_i.to_u16()
+                    let upstream_database: str = if lookup_index(de, "upstream_database") is .Some(_) {
+                        optional_string(de, "upstream_database", "")?
+                    } else if name == "*" {
+                        ""
+                    } else {
+                        name.clone()
+                    }
+                    if upstream_database.len() == 0 && name != "*" {
+                        fail ConfigError { msg: "database upstream_database must not be empty" }
+                    }
+                    validate_database_upstream_name(upstream_database)?
+                    let user: str = optional_string(de, "user", "")?
+                    let password: str = optional_string(de, "password", "")?
+                    if user.len() > 0 && password.len() == 0 {
+                        fail ConfigError { msg: "database user and password must be set together" }
+                    }
+                    if user.len() == 0 && password.len() > 0 {
+                        fail ConfigError { msg: "database user and password must be set together" }
+                    }
+                    if user.len() > 0 {
+                        validate_user_name(user)?
+                        validate_user_password(password)?
+                    }
+                    let upstream_hosts: Vec<str> = optional_string_array(de, "upstream_hosts")?
+                    validate_upstream_hosts(upstream_hosts)?
+                    out.push(DatabaseConfig {
+                        name,
+                        upstream_host,
+                        upstream_port,
+                        upstream_database,
+                        user,
+                        password,
+                        upstream_hosts,
+                    })
+                },
+                _ => fail ConfigError { msg: "databases must be an array of tables" },
+            }
+        }
+        return out
+    }
+    fail ConfigError { msg: "databases must be an array of tables" }
+}
+
 priv fn parse_users(entries: Vec<toml.Entry>) -> Vec<UserConfig> fails { ConfigError } {
     let found = lookup_index(entries, "users")
     let Option.Some(ui) = found else {
@@ -278,23 +425,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         fail ConfigError { msg: "upstream_host must be 127.0.0.1" }
     }
     let upstream_hosts: Vec<str> = optional_string_array(entries, "upstream_hosts")?
-    for host_entry in upstream_hosts {
-        let parts = host_entry.split(":")
-        if parts.len() != 2 {
-            fail ConfigError { msg: "upstream_hosts entries must be host:port" }
-        }
-        if parts[0] != "127.0.0.1" {
-            fail ConfigError { msg: "upstream_hosts host must be 127.0.0.1" }
-        }
-        let host_port: u64 = try {
-            std.num.parse_u64(parts[1])?
-        } catch {
-            _ => fail ConfigError { msg: "upstream_hosts port must be an integer" },
-        }
-        if host_port < 1 || host_port > 65535 {
-            fail ConfigError { msg: "upstream_hosts port must be between 1 and 65535" }
-        }
-    }
+    validate_upstream_hosts(upstream_hosts)?
     let pool_mode: str = optional_string(entries, "pool_mode", "session")?
     if pool_mode != "session" && pool_mode != "transaction" && pool_mode != "statement" {
         fail ConfigError { msg: "pool_mode must be session, transaction, or statement" }
@@ -429,6 +560,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     }
 
     let users: Vec<UserConfig> = parse_users(entries)?
+    let databases: Vec<DatabaseConfig> = parse_databases(entries, upstream_host, upstream_port_i, listen_port_i)?
 
     Config {
         listen_host,
@@ -465,6 +597,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         shutdown_timeout_ms,
         log_level,
         users,
+        databases,
     }
 }
 
@@ -496,4 +629,39 @@ pub fn find_user(cfg: Config, name: str) -> Option<UserConfig> {
         }
     }
     .None
+}
+
+pub fn find_database_index(cfg: Config, name: str) -> Option<u64> {
+    for i in 0..cfg.databases.len() {
+        if cfg.databases[i].name == name {
+            return .Some(i)
+        }
+    }
+    for i in 0..cfg.databases.len() {
+        if cfg.databases[i].name == "*" {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn database_upstream_port(cfg: Config, index: u64) -> u16 {
+    if index >= cfg.databases.len() {
+        return cfg.upstream_port
+    }
+    let hosts = cfg.databases[index].upstream_hosts
+    if hosts.len() > 0 {
+        let parts = hosts[0].split(":")
+        if parts.len() == 2 {
+            let parsed: u64 = try {
+                std.num.parse_u64(parts[1])?
+            } catch {
+                _ => 0,
+            }
+            if parsed >= 1 && parsed <= 65535 {
+                return parsed.to_u16()
+            }
+        }
+    }
+    cfg.databases[index].upstream_port
 }

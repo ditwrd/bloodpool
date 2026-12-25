@@ -55,6 +55,9 @@ pub struct Client {
     pub refusals: u64,
     pub user_name: str,
     pub database: str,
+    pub backend_user: str,
+    pub backend_database: str,
+    pub route_id: u64,
     pub application_name: str,
     pub client_encoding: Option<str>,
     pub last_activity_ms: u64,
@@ -89,6 +92,7 @@ pub struct BackendConn {
     pub relay_back: bloodpool.relay.RelayParser,
     pub prepared: bloodpool.prepared.BackendPrepared,
     pub addr_index: u64,
+    pub route_id: u64,
     pub tls_hs: Vec<Option<tls.io.Handshake>>,
     pub tls_stream: Vec<Option<tls.io.Stream>>,
     pub tls_pending_write: bool,
@@ -97,12 +101,16 @@ pub struct BackendConn {
     pub watch_registered: bool,
 }
 
+pub struct UpstreamRoute {
+    pub addrs: Vec<std.sys.SocketAddr>,
+}
+
 pub struct Server {
     pub cfg: bloodpool.config.Config,
     pub poll: std.sys.Poller,
     pub listener_fd: i32,
     pub listener_active: bool,
-    pub upstream_addrs: Vec<std.sys.SocketAddr>,
+    pub routes: Vec<UpstreamRoute>,
     pub pool: bloodpool.pool.PoolState,
     pub cancel: bloodpool.pool.CancelRouter,
     pub clients: Vec<Client>,
@@ -218,6 +226,9 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u6
         refusals: 0,
         user_name: "",
         database: "",
+        backend_user: "",
+        backend_database: "",
+        route_id: 0,
         application_name: "bloodpool",
         client_encoding: Option<str>.None,
         last_activity_ms: now,
@@ -246,7 +257,7 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u6
     }
 }
 
-pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstream, addr_index: u64) -> BackendConn {
+pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstream, addr_index: u64, route_id: u64) -> BackendConn {
     BackendConn {
         id: id,
         fd: fd,
@@ -254,6 +265,7 @@ pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstr
         relay_back: bloodpool.relay.RelayParser.new(true),
         prepared: bloodpool.prepared.BackendPrepared.new(),
         addr_index: addr_index,
+        route_id: route_id,
         tls_hs: Vec.new_linear<Option<tls.io.Handshake>>(),
         tls_stream: Vec.new_linear<Option<tls.io.Stream>>(),
         tls_pending_write: false,
@@ -1280,7 +1292,7 @@ fn handle_active_backend_failure(mut s: Server, backend_id: u64, now: u64) needs
     kill_active_backend(mut s, backend_id, "08006", "upstream connection lost", now)
 }
 
-pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backend_secret: u32) -> bool needs { std.sys.Random } {
+pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool needs { std.sys.Random } {
     let attempt: u64 = 0
     while attempt < 32 {
         let rnd = try {
@@ -1299,7 +1311,7 @@ pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backe
             0
         }
         if pid != 0 && secret != 0 {
-            if s.cancel.register(pid, secret, backend_pid, backend_secret) {
+            if s.cancel.register(pid, secret, backend_pid, backend_secret, route_id, addr_index) {
                 c.synth_pid = pid
                 c.synth_secret = secret
                 c.cancel_registered = true
@@ -1314,7 +1326,7 @@ pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backe
         let pid: u32 = (s.synth_counter & 0x7fff_ffff).to_u32()
         let secret: u32 = (fnv1a64(c.user_name) ^ std.u64.wrapping_mul(s.synth_counter, 2654435761)).to_u32()
         if pid != 0 && secret != 0 {
-            if s.cancel.register(pid, secret, backend_pid, backend_secret) {
+            if s.cancel.register(pid, secret, backend_pid, backend_secret, route_id, addr_index) {
                 c.synth_pid = pid
                 c.synth_secret = secret
                 c.cancel_registered = true
@@ -1351,7 +1363,7 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
     if !pooled {
         let real_pid = b.upstream.backend_pid
         let real_secret = b.upstream.backend_secret
-        let key_ok = generate_unique_key(mut s, mut c, real_pid, real_secret)
+        let key_ok = generate_unique_key(mut s, mut c, real_pid, real_secret, b.route_id, b.addr_index)
         if !key_ok {
             s.backends.push(b)
             s.clients.push(c)
@@ -1421,6 +1433,27 @@ fn start_probe_idle(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Ne
     }
 }
 
+fn build_route_addrs(fallback_port: u16, hosts: Vec<str>) -> Vec<std.sys.SocketAddr> {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    if hosts.len() > 0 {
+        for host_entry in hosts {
+            let parts = host_entry.split(":")
+            let parsed_port: u64 = try {
+                std.num.parse_u64(parts[1])?
+            } catch {
+                _ => 0,
+            }
+            if parsed_port >= 1 && parsed_port <= 65535 {
+                addrs.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, parsed_port.to_u16()))
+            }
+        }
+    }
+    if addrs.len() == 0 {
+        addrs.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, fallback_port))
+    }
+    addrs
+}
+
 fn configure_upstream_fd(move fd_lin: std.os.Fd) -> Option<i32> needs { std.sys.Net } {
     let raw = std.os.into_raw(move fd_lin)
     let cf = std.os.from_raw(raw)
@@ -1446,18 +1479,19 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
         return
     }
     let password = s.clients[c_idx].user_password.clone()
-    let user = s.clients[c_idx].user_name.clone()
-    let database = s.clients[c_idx].database.clone()
+    let user = s.clients[c_idx].backend_user.clone()
+    let database = s.clients[c_idx].backend_database.clone()
+    let route_id = s.clients[c_idx].route_id
     let application_name = s.clients[c_idx].application_name.clone()
     let client_encoding = s.clients[c_idx].client_encoding.clone()
-    let addrs_len = s.upstream_addrs.len()
+    let addrs_len = s.routes[route_id].addrs.len()
     let attempt = start_index
     let chosen_fd: Option<i32> = .None
     let chosen_index = 0
     let connected_now = false
     while attempt < addrs_len && chosen_fd is .None {
         let started: Option<std.os.TcpConnectStart> = try {
-            .Some(std.sys.Net.connect_start(s.upstream_addrs[attempt])?)
+            .Some(std.sys.Net.connect_start(s.routes[route_id].addrs[attempt])?)
         } catch {
             _ => .None,
         }
@@ -1502,7 +1536,7 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
     let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, application_name, client_encoding, password, now, s.cfg.connect_timeout_ms)
     u.fd = raw
     u.phase = bloodpool.upstream.Phase.Connecting
-    let b = BackendConn.new(backend_id, raw, move u, chosen_index)
+    let b = BackendConn.new(backend_id, raw, move u, chosen_index, route_id)
     s.backends.push(b)
     let bi = s.backends.len() - 1
     if connected_now {
@@ -1520,15 +1554,20 @@ fn start_connect_new(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Wait
 }
 
 fn retry_connecting_backend(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
-    let next_index = match backend_index(s, backend_id) {
-        .Some(bi) => s.backends[bi].addr_index + 1,
-        .None => s.upstream_addrs.len(),
+    let next_index: u64 = 0
+    let route_id: u64 = 0
+    match backend_index(s, backend_id) {
+        .Some(bi) => {
+            next_index = s.backends[bi].addr_index + 1
+            route_id = s.backends[bi].route_id
+        },
+        .None => {},
     }
     let slot_opt = s.pool.backend(backend_id)
     close_backend_conn(mut s, backend_id)
     match slot_opt {
         .Some(slot) => {
-            if next_index < s.upstream_addrs.len() {
+            if next_index < s.routes[route_id].addrs.len() {
                 match client_index(s, slot.owner_client) {
                     .Some(_) => {
                         let waiter = bloodpool.pool.Waiter {
@@ -1601,7 +1640,7 @@ fn propose_cancel(mut s: Server, pid: u32, secret: u32, now: u64) needs { std.sy
     }
     let real_pid = entry.backend_pid
     let real_secret = entry.backend_secret
-    let target = s.upstream_addrs[0]
+    let target = s.routes[entry.route_id].addrs[entry.addr_index]
     let msg = bloodpool.protocol.cancel_request(real_pid, real_secret)
     let fd_opt: Option<std.os.Fd> = try {
         .Some(std.sys.Net.connect(target, Option.Some(std.os.Timespec { sec: 1, nsec: 0 }))?)
@@ -2100,11 +2139,19 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                             drop_client(mut s, ci, true, "0A000", "unsupported startup parameter", true, now)
                             return
                         }
+                        let candidate_db: str = match db_opt {
+                            .Some(name) => name.clone(),
+                            .None => user.clone(),
+                        }
+                        let auth_port: u16 = match bloodpool.config.find_database_index(s.cfg, candidate_db) {
+                            .Some(idx) => bloodpool.config.database_upstream_port(s.cfg, idx),
+                            .None => s.cfg.upstream_port,
+                        }
                         let found: Option<bloodpool.config.UserConfig> = match bloodpool.config.find_user(s.cfg, user) {
                             .Some(u) => .Some(u),
                             .None => {
                                 if s.cfg.auth_query.len() > 0 {
-                                    match bloodpool.authquery.lookup_password(s.cfg, user, "postgres", now) {
+                                    match bloodpool.authquery.lookup_password(s.cfg, user, "postgres", auth_port, now) {
                                         .Some(password) => .Some(bloodpool.config.UserConfig {
                                             name: user.clone(),
                                             password: password,
@@ -2122,20 +2169,45 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                 return
                             },
                             .Some(u) => {
-                                let db = match db_opt {
-                                    .Some(name) => name,
-                                    .None => u.name.clone(),
-                                }
+                                let db = candidate_db
                                 let app_name: str = match app_opt {
                                     .Some(name) => name,
                                     .None => "bloodpool",
                                 }
+                                let route_id: u64 = match bloodpool.config.find_database_index(s.cfg, db) {
+                                    .Some(idx) => idx + 1,
+                                    .None => 0,
+                                }
+                                let backend_user: str = if route_id == 0 {
+                                    u.name.clone()
+                                } else if s.cfg.databases[route_id - 1].user.len() > 0 {
+                                    s.cfg.databases[route_id - 1].user.clone()
+                                } else {
+                                    u.name.clone()
+                                }
+                                let backend_password: str = if route_id == 0 {
+                                    u.password.clone()
+                                } else if s.cfg.databases[route_id - 1].user.len() > 0 {
+                                    s.cfg.databases[route_id - 1].password.clone()
+                                } else {
+                                    u.password.clone()
+                                }
+                                let backend_database: str = if route_id == 0 {
+                                    db.clone()
+                                } else if s.cfg.databases[route_id - 1].upstream_database.len() > 0 {
+                                    s.cfg.databases[route_id - 1].upstream_database.clone()
+                                } else {
+                                    db.clone()
+                                }
                                 s.clients[ci].user_name = u.name
                                 s.clients[ci].database = db
+                                s.clients[ci].backend_user = backend_user
+                                s.clients[ci].backend_database = backend_database
+                                s.clients[ci].route_id = route_id
                                 s.clients[ci].application_name = app_name
                                 s.clients[ci].client_encoding = enc_opt
-                                s.clients[ci].expected_password = u.password.clone()
-                                s.clients[ci].user_password = u.password
+                                s.clients[ci].expected_password = u.password
+                                s.clients[ci].user_password = backend_password
                                 s.clients[ci].scram_active = false
                                 s.clients[ci].md5_salt = [0u8; 4]
                                 if s.clients[ci].startup_buf.len() > 0 {
@@ -2226,8 +2298,12 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         }
         return
     }
-    let uid = fnv1a64(s.clients[ci].user_name)
-    let did = fnv1a64(s.clients[ci].database)
+    let uid = fnv1a64(s.clients[ci].backend_user)
+    let did = if s.clients[ci].route_id == 0 {
+        fnv1a64(s.clients[ci].backend_database)
+    } else {
+        fnv1a64("${s.clients[ci].route_id}:${s.clients[ci].backend_database}")
+    }
     let key = bloodpool.pool.PoolKey { user_id: uid, database_id: did }
     s.clients[ci].key = key
     bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
@@ -3167,22 +3243,12 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         metrics_fd = m_raw
         metrics_active = true
     }
-    let upstream_addrs: Vec<std.sys.SocketAddr> = []
-    if cfg.upstream_hosts.len() > 0 {
-        for host_entry in cfg.upstream_hosts {
-            let parts = host_entry.split(":")
-            let parsed_port: u64 = try {
-                std.num.parse_u64(parts[1])?
-            } catch {
-                _ => 0,
-            }
-            if parsed_port >= 1 && parsed_port <= 65535 {
-                upstream_addrs.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, parsed_port.to_u16()))
-            }
-        }
-    }
-    if upstream_addrs.len() == 0 {
-        upstream_addrs.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, cfg.upstream_port))
+    let routes: Vec<UpstreamRoute> = []
+    let default_route_addrs = build_route_addrs(cfg.upstream_port, cfg.upstream_hosts)
+    routes.push(UpstreamRoute { addrs: default_route_addrs })
+    for i in 0..cfg.databases.len() {
+        let db_route_addrs = build_route_addrs(cfg.databases[i].upstream_port, cfg.databases[i].upstream_hosts)
+        routes.push(UpstreamRoute { addrs: db_route_addrs })
     }
     let client_cert_pem: Vec<u8> = if cfg.client_tls_mode != "disable" {
         try {
@@ -3217,7 +3283,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         poll: poll,
         listener_fd: listener_fd,
         listener_active: true,
-        upstream_addrs: upstream_addrs,
+        routes: routes,
         pool: pool_state,
         cancel: bloodpool.pool.CancelRouter.new(),
         clients: Vec.new<Client>(),

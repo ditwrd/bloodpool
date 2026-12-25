@@ -611,6 +611,8 @@ pub struct CancelEntry {
     pub secret: u32
     pub backend_pid: u32
     pub backend_secret: u32
+    pub route_id: u64
+    pub addr_index: u64
     pub discard: bool
 }
 
@@ -622,23 +624,25 @@ pub fn CancelRouter.new() -> CancelRouter {
     CancelRouter { entries: Vec.new<CancelEntry>() }
 }
 
-pub fn CancelRouter.register(mut r: CancelRouter, pid: u32, secret: u32, backend_pid: u32, backend_secret: u32) -> bool {
-    if pid == 0 || secret == 0 {
-        return false
-    }
-    for i in 0..r.entries.len() {
-        let e = r.entries[i]
-        if e.pid == pid && e.secret == secret {
-            return false
-        }
-    }
-    r.entries.push(CancelEntry {
-        pid: pid,
-        secret: secret,
-        backend_pid: backend_pid,
-        backend_secret: backend_secret,
-        discard: false,
-    })
+pub fn CancelRouter.register(mut r: CancelRouter, pid: u32, secret: u32, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool {
+if pid == 0 || secret == 0 {
+return false
+}
+for i in 0..r.entries.len() {
+let e = r.entries[i]
+if e.pid == pid && e.secret == secret {
+return false
+}
+}
+r.entries.push(CancelEntry {
+pid: pid,
+secret: secret,
+backend_pid: backend_pid,
+backend_secret: backend_secret,
+route_id: route_id,
+addr_index: addr_index,
+discard: false,
+})
     true
 }
 

@@ -269,6 +269,53 @@ test "malformed TOML is rejected with sanitized line and column coordinates" {
     assert error_contains("this is not toml\n", "invalid TOML syntax")
 }
 
+test "database mappings parse defaults and resolution order" {
+    let text = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n[[databases]]\nname = \"app\"\n[[databases]]\nname = \"*\"\nupstream_database = \"fallback\"\nupstream_port = 5433\nuser = \"backend\"\npassword = \"backendpw\"\nupstream_hosts = [\"127.0.0.1:5434\", \"127.0.0.1:5435\"]\n"
+    let cfg = parse_config(text)?
+    assert cfg.databases.len() == 2
+    assert cfg.databases[0].name == "app"
+    assert cfg.databases[0].upstream_host == "127.0.0.1"
+    assert cfg.databases[0].upstream_port == 5432
+    assert cfg.databases[0].upstream_database == "app"
+    assert cfg.databases[0].user == ""
+    assert cfg.databases[0].password == ""
+    assert cfg.databases[0].upstream_hosts.len() == 0
+    assert cfg.databases[1].name == "*"
+    assert cfg.databases[1].upstream_database == "fallback"
+    assert cfg.databases[1].upstream_port == 5433
+    assert cfg.databases[1].user == "backend"
+    assert cfg.databases[1].password == "backendpw"
+    assert database_upstream_port(cfg, 1) == 5434
+    assert find_database_index(cfg, "app") is .Some(0)
+    assert find_database_index(cfg, "fallback") is .Some(1)
+    assert find_database_index(cfg, "missing") is .Some(1)
+    assert find_database_index(cfg, "APP") is .Some(1)
+    assert database_upstream_port(cfg, 0) == 5432
+
+    let wildcard = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n[[databases]]\nname = \"*\"\n"
+    let wc = parse_config(wildcard)?
+    assert wc.databases[0].upstream_database == ""
+    assert find_database_index(wc, "anything") is .Some(0)
+    assert database_upstream_port(wc, 0) == 5432
+}
+
+test "database mapping validation rejects invalid entries" {
+    assert error_contains(config_with_extra("databases = []\n"), "databases")
+    assert error_contains(config_with_extra("[[databases]]\n"), "name")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"\"\n"), "name")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nunknown = 1\n"), "unknown")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\n[[databases]]\nname = \"a\"\n"), "duplicate")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_host = \"10.0.0.1\"\n"), "upstream_host")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_port = 0\n"), "upstream_port")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_port = 65536\n"), "upstream_port")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_port = 6432\n"), "differ")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nuser = \"backend\"\n"), "together")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\npassword = \"p\"\n"), "together")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_database = \"\"\n"), "upstream_database")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_hosts = [\"127.0.0.1:0\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_hosts = [\"127.0.0.2:5432\"]\n"), "upstream_hosts")
+}
+
 test "parse errors never contain password values" {
     let secret: str = "supersecret_pw_98765"
 

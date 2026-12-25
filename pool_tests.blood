@@ -1021,45 +1021,45 @@ test "pool clear all backends returns ids and preserves waiters" {
 test "cancel router register lookup and remove" {
     let r = bloodpool.pool.CancelRouter.new()
     assert r.len() == 0
-    assert r.register(100, 200, 300, 400)
+    assert r.register(100, 200, 300, 400, 2, 1)
     assert r.len() == 1
     assert match r.lookup(100, 200) {
-        .Some(e) => e.pid == 100 && e.secret == 200 && e.backend_pid == 300 && e.backend_secret == 400 && !e.discard
+        .Some(e) => e.pid == 100 && e.secret == 200 && e.backend_pid == 300 && e.backend_secret == 400 && e.route_id == 2 && e.addr_index == 1 && !e.discard
         .None => false
     }
     assert r.lookup(101, 200) is .None
     assert r.lookup(100, 201) is .None
     assert r.lookup(0, 200) is .None
     assert r.lookup(100, 0) is .None
-    assert r.register(101, 201, 301, 401)
+    assert r.register(101, 201, 301, 401, 0, 0)
     assert r.len() == 2
     assert r.remove(100, 200)
     assert !r.remove(100, 200)
     assert r.len() == 1
     assert r.lookup(100, 200) is .None
-    assert match r.lookup(101, 201) { .Some(e) => e.backend_pid == 301, .None => false }
+    assert match r.lookup(101, 201) { .Some(e) => e.backend_pid == 301 && e.route_id == 0 && e.addr_index == 0, .None => false }
 }
 
 test "cancel router rejects zero keys and duplicate pid secret" {
     let r = bloodpool.pool.CancelRouter.new()
-    assert !r.register(0, 1, 2, 3)
-    assert !r.register(1, 0, 2, 3)
-    assert !r.register(0, 0, 2, 3)
+    assert !r.register(0, 1, 2, 3, 0, 0)
+    assert !r.register(1, 0, 2, 3, 0, 0)
+    assert !r.register(0, 0, 2, 3, 0, 0)
     assert r.len() == 0
-    assert r.register(10, 20, 30, 40)
-    assert !r.register(10, 20, 50, 60)
+    assert r.register(10, 20, 30, 40, 0, 0)
+    assert !r.register(10, 20, 50, 60, 0, 0)
     assert r.len() == 1
-    assert r.register(11, 21, 30, 40)
+    assert r.register(11, 21, 30, 40, 0, 0)
     assert r.len() == 2
-    assert r.register(12, 20, 31, 41)
+    assert r.register(12, 20, 31, 41, 1, 0)
     assert r.len() == 3
 }
 
 test "cancel router marks all matching backend entries discard" {
     let r = bloodpool.pool.CancelRouter.new()
-    assert r.register(10, 20, 30, 40)
-    assert r.register(11, 21, 30, 40)
-    assert r.register(12, 22, 31, 41)
+    assert r.register(10, 20, 30, 40, 0, 0)
+    assert r.register(11, 21, 30, 40, 0, 0)
+    assert r.register(12, 22, 31, 41, 1, 2)
     assert r.mark_backend_discard(30, 40)
     assert match r.lookup(10, 20) { .Some(e) => e.discard, .None => false }
     assert match r.lookup(11, 21) { .Some(e) => e.discard, .None => false }

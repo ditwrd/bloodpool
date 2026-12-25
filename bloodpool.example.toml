@@ -82,3 +82,19 @@ log_level = "info"
 [[users]]
 name = "postgres"
 password = "bloodpool_test"
+
+# Optional per-database upstream mappings. Exact names match before "*" wildcard.
+# upstream_database defaults to the client database name (pass through for "*").
+# Omit user/password to authenticate upstream with the client's credentials;
+# set both to use a fixed upstream role. upstream_hosts/port must differ from
+# listen_port. Mapping changes require a restart.
+# [[databases]]
+# name = "app"
+# upstream_database = "postgres"
+# upstream_port = 5432
+# user = "postgres"
+# password = "bloodpool_test"
+# upstream_hosts = ["127.0.0.1:5433", "127.0.0.1:5434"]
+# [[databases]]
+# name = "*"
+# upstream_database = "postgres"
