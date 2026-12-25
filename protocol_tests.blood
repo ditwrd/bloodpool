@@ -126,7 +126,7 @@ test "startup length header accepts bounds and rejects invalid values" {
 test "startup packet parses parameters in any order" {
     let first = parse_startup_packet(t_startup_frame(b"application_name\x00psql\x00user\x00alice\x00database\x00app\x00\x00"))?
     match first {
-        .Startup { user, database, application_name } => {
+        .Startup { user, database, application_name, .. } => {
             assert user == "alice"
             assert t_option_text(database, "app")
             assert t_option_text(application_name, "psql")
@@ -136,7 +136,7 @@ test "startup packet parses parameters in any order" {
 
     let second = parse_startup_packet(t_startup_frame(b"database\x00app\x00application_name\x00psql\x00user\x00alice\x00\x00"))?
     match second {
-        .Startup { user, database, application_name } => {
+        .Startup { user, database, application_name, .. } => {
             assert user == "alice"
             assert t_option_text(database, "app")
             assert t_option_text(application_name, "psql")
@@ -148,7 +148,7 @@ test "startup packet parses parameters in any order" {
 test "startup packet defaults missing and empty parameters" {
     let minimal = parse_startup_packet(t_startup_frame(b"user\x00bob\x00\x00"))?
     match minimal {
-        .Startup { user, database, application_name } => {
+        .Startup { user, database, application_name, .. } => {
             assert user == "bob"
             assert database.is_none()
             assert application_name.is_none()
@@ -158,7 +158,7 @@ test "startup packet defaults missing and empty parameters" {
 
     let empty_app = parse_startup_packet(t_startup_frame(b"user\x00bob\x00application_name\x00\x00\x00"))?
     match empty_app {
-        .Startup { user, database, application_name } => {
+        .Startup { user, database, application_name, .. } => {
             assert user == "bob"
             assert database.is_none()
             assert t_option_text(application_name, "")
@@ -200,7 +200,7 @@ test "startup rejects missing, empty, overlong, and invalid user values" {
 
     let boundary = parse_startup_packet(t_startup_frame(t_user_only_body(63)))?
     match boundary {
-        .Startup { user, database, application_name } => {
+        .Startup { user, database, application_name, .. } => {
             assert user.len() == 63
             assert database.is_none()
             assert application_name.is_none()
@@ -217,9 +217,36 @@ test "startup rejects duplicate, malformed, trailing, and disallowed parameters"
     assert t_startup_err(t_startup_frame(b"user\x00a\x00database\x00x\x00database\x00y\x00\x00")) == "08P01"
     assert t_startup_err(t_startup_frame(b"user\x00a\x00application_name\x00x\x00application_name\x00y\x00\x00")) == "08P01"
 
-    assert t_startup_err(t_startup_frame(b"user\x00a\x00options\x00-x\x00\x00")) == "0A000"
-    assert t_startup_err(t_startup_frame(b"user\x00a\x00_pq_.foo\x00bar\x00\x00")) == "0A000"
-    assert t_startup_err(t_startup_frame(b"user\x00a\x00client_encoding\x00UTF8\x00\x00")) == "0A000"
+    let with_options = parse_startup_packet(t_startup_frame(b"user\x00a\x00options\x00-x\x00\x00"))?
+    match with_options {
+        .Startup { extra, .. } => {
+            assert extra.len() == 1
+            assert extra[0].key == "options"
+            assert extra[0].value == "-x"
+        },
+        _ => assert false,
+    }
+    let with_internal = parse_startup_packet(t_startup_frame(b"user\x00a\x00_pq_.foo\x00bar\x00\x00"))?
+    match with_internal {
+        .Startup { extra, .. } => {
+            assert extra.len() == 1
+            assert extra[0].key == "_pq_.foo"
+            assert extra[0].value == "bar"
+        },
+        _ => assert false,
+    }
+    let with_encoding = parse_startup_packet(t_startup_frame(b"user\x00a\x00client_encoding\x00UTF8\x00\x00"))?
+    match with_encoding {
+        .Startup { client_encoding, .. } => {
+            match client_encoding {
+                .Some(value) => assert value == "UTF8",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00options\x00-x\x00options\x00-y\x00\x00")) == "08P01"
+    assert t_startup_err(t_startup_frame(b"user\x00a\x00client_encoding\x00UTF8\x00client_encoding\x00UTF8\x00\x00")) == "08P01"
     assert t_startup_err(t_startup_frame(b"user\x00a\x00replication\x00database\x00\x00")) == "0A000"
 
     assert t_startup_err(t_startup_frame(b"user\x00a\x00options\x00")) == "08P01"
@@ -261,7 +288,7 @@ test "startup enforces database and application_name length limits" {
 
     let db_ok = parse_startup_packet(t_startup_frame(t_param_body("database", 63, 'd')))?
     match db_ok {
-        .Startup { user: _, database, application_name } => {
+        .Startup { user: _, database, application_name, .. } => {
             assert database.is_some()
             match database {
                 .Some(value) => assert value.len() == 63,
@@ -276,7 +303,7 @@ test "startup enforces database and application_name length limits" {
 
     let app_ok = parse_startup_packet(t_startup_frame(t_param_body("application_name", 64, 'a')))?
     match app_ok {
-        .Startup { user: _, database: _, application_name } => {
+        .Startup { user: _, database: _, application_name, .. } => {
             assert application_name.is_some()
             match application_name {
                 .Some(value) => assert value.len() == 64,
@@ -390,5 +417,5 @@ test "session and query builders match wire bytes" {
     assert t_bytes_eq(query_message("SELECT 1"), b"Q\x00\x00\x00\x0dSELECT 1\x00")
     assert t_bytes_eq(password_message("secret"), b"p\x00\x00\x00\x0bsecret\x00")
     assert t_bytes_eq(cancel_request(7, 9), b"\x00\x00\x00\x10\x04\xd2\x16\x2e\x00\x00\x00\x07\x00\x00\x00\x09")
-    assert t_bytes_eq(startup_message("alice", "app"), b"\x00\x00\x00\x3c\x00\x03\x00\x00user\x00alice\x00database\x00app\x00application_name\x00bloodpool\x00\x00")
+    assert t_bytes_eq(startup_message("alice", "app", "bloodpool", Option<str>.None), b"\x00\x00\x00\x3c\x00\x03\x00\x00user\x00alice\x00database\x00app\x00application_name\x00bloodpool\x00\x00")
 }

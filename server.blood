@@ -46,6 +46,9 @@ pub struct Client {
     pub refusals: u64,
     pub user_name: str,
     pub database: str,
+    pub application_name: str,
+    pub client_encoding: Option<str>,
+    pub last_activity_ms: u64,
     pub expected_password: str,
     pub user_password: str,
     pub md5_salt: [u8; 4],
@@ -163,6 +166,9 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64) -> Client {
         refusals: 0,
         user_name: "",
         database: "",
+        application_name: "bloodpool",
+        client_encoding: Option<str>.None,
+        last_activity_ms: now,
         expected_password: DUMMY_PASSWORD,
         user_password: "",
         md5_salt: [0u8; 4],
@@ -735,6 +741,8 @@ fn start_connect_new(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Wait
     let password = s.clients[c_idx].user_password.clone()
     let user = s.clients[c_idx].user_name.clone()
     let database = s.clients[c_idx].database.clone()
+    let application_name = s.clients[c_idx].application_name.clone()
+    let client_encoding = s.clients[c_idx].client_encoding.clone()
     let started: Option<std.os.TcpConnectStart> = try {
         .Some(std.sys.Net.connect_start(s.upstream_addr)?)
     } catch {
@@ -763,7 +771,7 @@ fn start_connect_new(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Wait
                         drop_client(mut s, c_idx, true, "08006", "could not configure upstream socket", true, now)
                         return
                     }
-                    let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, password, now, s.cfg.connect_timeout_ms)
+                    let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, application_name, client_encoding, password, now, s.cfg.connect_timeout_ms)
                     u.fd = raw
                     u.begin_startup(now)
                     let b = BackendConn.new(backend_id, raw, move u)
@@ -790,7 +798,7 @@ fn start_connect_new(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Wait
                         drop_client(mut s, c_idx, true, "08006", "could not configure upstream socket", true, now)
                         return
                     }
-                    let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, password, now, s.cfg.connect_timeout_ms)
+                    let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, application_name, client_encoding, password, now, s.cfg.connect_timeout_ms)
                     u.fd = raw
                     u.phase = bloodpool.upstream.Phase.Connecting
                     let b = BackendConn.new(backend_id, raw, move u)
@@ -1125,6 +1133,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                 let new_bi = s.backends.len() - 1
                 let new_ci = s.clients.len() - 1
                 let _ = flush_client(mut s, new_ci)
+                s.clients[new_ci].last_activity_ms = now
                 let released = false
                 if s.cfg.pool_mode != "session" && bloodpool.pool.RelayState.is_clean(s.clients[new_ci].relay_state) {
                     s.clients[new_ci].backend_id = .None
@@ -1323,7 +1332,18 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                         close_client_on_disconnect(mut s, ci, now)
                         return
                     },
-                    .Startup { user: user, database: db_opt, application_name: _ } => {
+                    .Startup { user: user, database: db_opt, application_name: app_opt, client_encoding: enc_opt, extra: extra_params } => {
+                        let extra_ok = true
+                        for j in 0..extra_params.len() {
+                            if !bloodpool.config.ignores_startup_parameter(s.cfg, extra_params[j].key) {
+                                extra_ok = false
+                                break
+                            }
+                        }
+                        if !extra_ok {
+                            drop_client(mut s, ci, true, "0A000", "unsupported startup parameter", true, now)
+                            return
+                        }
                         let found = bloodpool.config.find_user(s.cfg, user)
                         match found {
                             .None => {
@@ -1335,8 +1355,14 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                     .Some(name) => name,
                                     .None => u.name.clone(),
                                 }
+                                let app_name: str = match app_opt {
+                                    .Some(name) => name,
+                                    .None => "bloodpool",
+                                }
                                 s.clients[ci].user_name = u.name
                                 s.clients[ci].database = db
+                                s.clients[ci].application_name = app_name
+                                s.clients[ci].client_encoding = enc_opt
                                 s.clients[ci].expected_password = u.password.clone()
                                 s.clients[ci].user_password = u.password
                                 s.clients[ci].scram_active = false
@@ -1680,6 +1706,9 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
     if ci >= s.clients.len() {
         return
     }
+    if readable || writable {
+        s.clients[ci].last_activity_ms = now
+    }
     let phase = s.clients[ci].phase
     if phase == ClientPhase.Active {
         if writable {
@@ -1870,6 +1899,45 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, s
                 drop_client(mut s, ci, true, "53300", "too many clients and wait queue timeout expired", true, now)
             },
             .None => {},
+        }
+    }
+    // Idle transaction deadlines.
+    if s.cfg.idle_transaction_timeout_ms > 0 {
+        loop {
+            let found: Option<u64> = .None
+            for i in 0..s.clients.len() {
+                let c = s.clients[i]
+                let in_txn = c.relay_state.last_ready_status == 'T' || c.relay_state.last_ready_status == 'E'
+                if c.phase == ClientPhase.Active && c.backend_id is .Some(_) && c.relay_state.pending == 0 && !bloodpool.pool.RelayState.is_clean(c.relay_state) && in_txn && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.idle_transaction_timeout_ms {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let idx_opt = found
+            let .Some(idx) = idx_opt else {
+                break
+            }
+            drop_client(mut s, idx, true, "25P03", "terminating connection due to idle transaction timeout", true, now)
+        }
+    }
+    // Client idle deadlines.
+    if s.cfg.client_idle_timeout_ms > 0 {
+        loop {
+            let found: Option<u64> = .None
+            for i in 0..s.clients.len() {
+                let c = s.clients[i]
+                let idle_no_backend = c.backend_id is .None && c.relay_state.pending == 0 && c.input_buf.len() == 0
+                let idle_clean = bloodpool.pool.RelayState.is_clean(c.relay_state)
+                if c.phase == ClientPhase.Active && (idle_clean || idle_no_backend) && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.client_idle_timeout_ms {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let idx_opt = found
+            let .Some(idx) = idx_opt else {
+                break
+            }
+            close_client_on_disconnect(mut s, idx, now)
         }
     }
     // Upstream control phase deadlines.

@@ -170,6 +170,8 @@ pub struct Upstream {
     pub database_id: u64,
     pub user: str,
     pub database: str,
+    pub application_name: str,
+    pub client_encoding: Option<str>,
     priv password: str,
     pub phase: Phase,
     pub auth_step: AuthStep,
@@ -193,6 +195,8 @@ pub fn Upstream.new(
     database_id: u64,
     user: str,
     database: str,
+    application_name: str,
+    client_encoding: Option<str>,
     password: str,
     now_ms: u64,
     timeout_ms: u64,
@@ -205,6 +209,8 @@ pub fn Upstream.new(
         database_id,
         user: user.clone(),
         database: database.clone(),
+        application_name: application_name.clone(),
+        client_encoding: client_encoding.clone(),
         password: password.clone(),
         phase: Phase.Connecting,
         auth_step: AuthStep.WaitInitial,
@@ -235,7 +241,7 @@ pub fn Upstream.begin_startup(mut u: Upstream, now_ms: u64) {
     u.inbox.clear()
     u.outbox.clear()
     u.deadline_ms = now_ms + u.timeout_ms
-    let msg = bloodpool.protocol.startup_message(u.user, u.database)
+    let msg = bloodpool.protocol.startup_message(u.user, u.database, u.application_name, u.client_encoding.clone())
     u.outbox.push_bytes(msg)
 }
 

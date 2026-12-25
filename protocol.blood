@@ -14,11 +14,23 @@ pub const FRAME_HEADER_LEN: u64 = 5
 pub struct ProtoError { pub sqlstate: str, pub msg: str }
 
 @derive(Show)
+pub struct StartupParam {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(Show)
 pub enum StartupPacket {
     SslRequest,
     GssencRequest,
     CancelRequest { pub pid: u32, pub secret: u32 },
-    Startup { pub user: str, pub database: Option<str>, pub application_name: Option<str> }
+    Startup {
+        pub user: str,
+        pub database: Option<str>,
+        pub application_name: Option<str>,
+        pub client_encoding: Option<str>,
+        pub extra: Vec<StartupParam>,
+    }
 }
 
 priv fn typed_payload_len(len: u32) -> u64 fails { ProtoError } {
@@ -83,6 +95,8 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
     let seen_user = false
     let database: Option<str> = Option<str>.None
     let application_name: Option<str> = Option<str>.None
+    let client_encoding: Option<str> = Option<str>.None
+    let extra: Vec<StartupParam> = []
     let at: u64 = 8
     let end = bytes.len()
     let done = false
@@ -145,17 +159,42 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
                     fail ProtoError { sqlstate: "08P01", msg: "application_name too long" }
                 }
                 application_name = Option<str>.Some(decode_utf8(value_bytes)?)
+            } else if key == "client_encoding" {
+                if client_encoding.is_some() {
+                    fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
+                }
+                if value_bytes.len() == 0 || value_bytes.len() > 64 {
+                    fail ProtoError { sqlstate: "08P01", msg: "invalid client_encoding length" }
+                }
+                client_encoding = Option<str>.Some(decode_utf8(value_bytes)?)
             } else if key == "replication" {
                 fail ProtoError { sqlstate: "0A000", msg: "replication startup parameter is not supported" }
             } else {
-                fail ProtoError { sqlstate: "0A000", msg: "unsupported startup parameter" }
+                if key.len() > 64 || value_bytes.len() > 1024 {
+                    fail ProtoError { sqlstate: "08P01", msg: "startup parameter is too long" }
+                }
+                if extra.len() >= 32 {
+                    fail ProtoError { sqlstate: "08P01", msg: "too many startup parameters" }
+                }
+                for j in 0..extra.len() {
+                    if extra[j].key == key {
+                        fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
+                    }
+                }
+                extra.push(StartupParam { key: key.clone(), value: decode_utf8(value_bytes)? })
             }
         }
     }
     if !seen_user {
         fail ProtoError { sqlstate: "28P01", msg: "missing user" }
     }
-    .Startup { user: user, database: database, application_name: application_name }
+    .Startup {
+        user: user,
+        database: database,
+        application_name: application_name,
+        client_encoding: client_encoding,
+        extra: extra,
+    }
 }
 
 @derive(Eq, Copy, Show)
@@ -406,8 +445,8 @@ pub fn cancel_request(pid: u32, secret: u32) -> Vec<u8> {
     out.into_vec()
 }
 
-pub fn startup_message(user: str, database: str) -> Vec<u8> {
-    let params = std.bytes.Bytes.with_capacity(64 + user.len() + database.len())
+pub fn startup_message(user: str, database: str, application_name: str, client_encoding: Option<str>) -> Vec<u8> {
+    let params = std.bytes.Bytes.with_capacity(64 + user.len() + database.len() + application_name.len())
     params.push_u32_be(PROTOCOL_V3)
     params.push_str("user")
     params.push_byte(0)
@@ -419,8 +458,14 @@ pub fn startup_message(user: str, database: str) -> Vec<u8> {
     params.push_byte(0)
     params.push_str("application_name")
     params.push_byte(0)
-    params.push_str("bloodpool")
+    params.push_str(application_name)
     params.push_byte(0)
+    if client_encoding is .Some(encoding) {
+        params.push_str("client_encoding")
+        params.push_byte(0)
+        params.push_str(encoding)
+        params.push_byte(0)
+    }
     params.push_byte(0)
     let out = std.bytes.Bytes.with_capacity(params.len() + 4)
     out.push_u32_be((params.len() + 4).to_u32())

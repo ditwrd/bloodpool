@@ -28,6 +28,9 @@ pub struct Config {
     pub max_server_conns: u64,
     pub wait_timeout_ms: u64,
     pub idle_timeout_ms: u64,
+    pub client_idle_timeout_ms: u64,
+    pub idle_transaction_timeout_ms: u64,
+    pub ignore_startup_parameters: Vec<str>,
     pub connect_timeout_ms: u64,
     pub shutdown_timeout_ms: u64,
     pub log_level: LogLevel,
@@ -118,10 +121,40 @@ priv fn is_allowed_top_key(key: str) -> bool {
         || key == "max_server_conns"
         || key == "wait_timeout_ms"
         || key == "idle_timeout_ms"
+        || key == "client_idle_timeout_ms"
+        || key == "idle_transaction_timeout_ms"
+        || key == "ignore_startup_parameters"
         || key == "connect_timeout_ms"
         || key == "shutdown_timeout_ms"
         || key == "log_level"
         || key == "users"
+}
+
+priv fn optional_string_array(entries: Vec<toml.Entry>, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let found = lookup_index(entries, key)
+    let .Some(i) = found else {
+        return out
+    }
+    if entries[i].value is toml.Value.Array { items } {
+        for j in 0..items.len() {
+            match items[j] {
+                toml.Value.Str { v: s } => {
+                    if s.len() == 0 || s.len() > 64 {
+                        fail ConfigError { msg: "${key} entries must be 1 to 64 bytes" }
+                    }
+                    let bytes: [u8] = s
+                    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
+                        fail ConfigError { msg: "${key} entries must not contain a NUL byte" }
+                    }
+                    out.push(s.clone())
+                },
+                _ => fail ConfigError { msg: "${key} must be an array of strings" },
+            }
+        }
+        return out
+    }
+    fail ConfigError { msg: "${key} must be an array of strings" }
 }
 
 priv fn name_in_list(names: Vec<str>, name: str) -> bool {
@@ -275,6 +308,15 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     if idle_timeout_i < 0 {
         fail ConfigError { msg: "idle_timeout_ms must be at least 0" }
     }
+    let client_idle_timeout_i: i64 = optional_int(entries, "client_idle_timeout_ms", 0)?
+    if client_idle_timeout_i < 0 {
+        fail ConfigError { msg: "client_idle_timeout_ms must be at least 0" }
+    }
+    let idle_transaction_timeout_i: i64 = optional_int(entries, "idle_transaction_timeout_ms", 0)?
+    if idle_transaction_timeout_i < 0 {
+        fail ConfigError { msg: "idle_transaction_timeout_ms must be at least 0" }
+    }
+    let ignore_startup_parameters: Vec<str> = optional_string_array(entries, "ignore_startup_parameters")?
     let connect_timeout_i: i64 = optional_int(entries, "connect_timeout_ms", 5000)?
     if connect_timeout_i <= 0 {
         fail ConfigError { msg: "connect_timeout_ms must be greater than 0" }
@@ -285,6 +327,8 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     }
     let wait_timeout_ms: u64 = wait_timeout_i.to_u64()
     let idle_timeout_ms: u64 = idle_timeout_i.to_u64()
+    let client_idle_timeout_ms: u64 = client_idle_timeout_i.to_u64()
+    let idle_transaction_timeout_ms: u64 = idle_transaction_timeout_i.to_u64()
     let connect_timeout_ms: u64 = connect_timeout_i.to_u64()
     let shutdown_timeout_ms: u64 = shutdown_timeout_i.to_u64()
 
@@ -318,11 +362,23 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         max_server_conns,
         wait_timeout_ms,
         idle_timeout_ms,
+        client_idle_timeout_ms,
+        idle_transaction_timeout_ms,
+        ignore_startup_parameters,
         connect_timeout_ms,
         shutdown_timeout_ms,
         log_level,
         users,
     }
+}
+
+pub fn ignores_startup_parameter(cfg: Config, key: str) -> bool {
+    for name in cfg.ignore_startup_parameters {
+        if name == key {
+            return true
+        }
+    }
+    false
 }
 
 pub fn find_user(cfg: Config, name: str) -> Option<UserConfig> {

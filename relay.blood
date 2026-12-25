@@ -147,7 +147,7 @@ pub fn RelayParser.feed_frontend(
 ) -> RelayResult {
     let n = data.len()
     let pos: u64 = 0
-    let dummy = bloodpool.upstream.Upstream.new(0, 0, 0, "", "", "", 0, 1)
+    let dummy = bloodpool.upstream.Upstream.new(0, 0, 0, "", "", "bloodpool", Option<str>.None, "", 0, 1)
     while pos < n {
         if p.payload_rem > 0 {
             let available = n - pos
