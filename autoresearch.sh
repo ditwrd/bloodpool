@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+# Canonical benchmark harness for the feature-parity phase.
+# Primary metric: weighted feature_score from scripts/parity_probe.py.
+# Secondary metrics: steady/churn TPS ratios against PgBouncer/PgCat.
+# Deterministic workload: fixed pgbench parameters, fresh PostgreSQL data dir,
+# local Docker images only, no network/time-of-day inputs.
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$REPO_ROOT"
+
+POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodpool-autoresearch.XXXXXX")"
+PG_CONTAINER="autoresearch-pg-$$"
+CERT_DIR="${WORK_DIR}/certs"
+PG_PORT=""
+POOLER_BIN="${WORK_DIR}/bloodpool"
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  set +e
+  if [[ -n "$PG_CONTAINER" ]]; then
+    # The container chowns the mounted cert directory to postgres; reclaim it
+    # before removing the work directory.
+    if [[ -n "${CERT_DIR:-}" ]] && [[ -d "$CERT_DIR" ]]; then
+      docker exec "$PG_CONTAINER" chown -R "$(id -u):$(id -g)" /certs >/dev/null 2>&1
+    fi
+    docker rm --force "$PG_CONTAINER" >/dev/null 2>&1
+  fi
+  rm -rf -- "$WORK_DIR"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+die() {
+  printf '[autoresearch] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+find_free_port() {
+  python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+make_certs() {
+  mkdir -p "$CERT_DIR"
+  chmod 755 "$CERT_DIR"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+    -subj "/CN=bloodpool-test-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "${CERT_DIR}/ca.key" -out "${CERT_DIR}/ca.crt" >/dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes -days 2 \
+    -subj "/CN=localhost" \
+    -keyout "${CERT_DIR}/server.key" -out "${CERT_DIR}/server.csr" >/dev/null 2>&1
+  cat >"${CERT_DIR}/ext.cnf" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,IP:127.0.0.1
+EOF
+  openssl x509 -req -in "${CERT_DIR}/server.csr" \
+    -CA "${CERT_DIR}/ca.crt" -CAkey "${CERT_DIR}/ca.key" -CAcreateserial \
+    -out "${CERT_DIR}/server.crt" -days 2 -sha256 \
+    -extfile "${CERT_DIR}/ext.cnf" >/dev/null 2>&1
+  chmod 644 "${CERT_DIR}/ca.crt" "${CERT_DIR}/server.crt"
+  chmod 600 "${CERT_DIR}/server.key" "${CERT_DIR}/ca.key"
+}
+
+run_blood() {
+  if command -v blood >/dev/null 2>&1; then
+    blood "$@"
+  else
+    mise exec -- blood "$@"
+  fi
+}
+
+build_pooler() {
+  mkdir -p "$WORK_DIR/bin" "$WORK_DIR/logs"
+  if ! run_blood build bloodpool.main -o "$POOLER_BIN" >"${WORK_DIR}/logs/build.log" 2>&1; then
+    cat "${WORK_DIR}/logs/build.log" >&2
+    die "bloodpool build failed"
+  fi
+}
+
+run_unit_tests() {
+  if ! run_blood test >"${WORK_DIR}/logs/test.log" 2>&1; then
+    cat "${WORK_DIR}/logs/test.log" >&2
+    die "unit tests failed"
+  fi
+  printf '[autoresearch] unit tests passed\n' >&2
+}
+
+start_postgres() {
+  local attempt
+  PG_PORT="$(find_free_port)"
+  make_certs
+  docker rm --force "$PG_CONTAINER" >/dev/null 2>&1 || true
+  if ! docker run --detach --name "$PG_CONTAINER" \
+    --env POSTGRES_PASSWORD=bloodpool_test \
+    --env POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+    --env POSTGRES_DB=postgres \
+    --publish "127.0.0.1:${PG_PORT}:5432" \
+    --volume "${CERT_DIR}:/certs:rw" \
+    --entrypoint bash \
+    "$POSTGRES_IMAGE" -c \
+    "chown postgres:postgres /certs /certs/*; chmod 600 /certs/server.key; chmod 644 /certs/server.crt /certs/ca.crt; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key" \
+    >"${WORK_DIR}/logs/postgres-run.log" 2>&1; then
+    cat "${WORK_DIR}/logs/postgres-run.log" >&2
+    die "failed to start PostgreSQL container"
+  fi
+  for ((attempt = 0; attempt < 150; attempt++)); do
+    if docker exec --env PGPASSWORD=bloodpool_test "$PG_CONTAINER" \
+      psql --host 127.0.0.1 --port 5432 --username postgres --dbname postgres \
+      --no-psqlrc --tuples-only --no-align --command 'SELECT 1' \
+      >/dev/null 2>&1; then
+      printf '[autoresearch] PostgreSQL ready on 127.0.0.1:%s (container %s)\n' \
+        "$PG_PORT" "$PG_CONTAINER" >&2
+      return 0
+    fi
+    if ! docker inspect "$PG_CONTAINER" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+  done
+  docker logs "$PG_CONTAINER" >&2 2>&1 || true
+  die "PostgreSQL container did not become ready"
+}
+
+run_feature_probes() {
+  python3 scripts/parity_probe.py \
+    --binary "$POOLER_BIN" \
+    --pg-container "$PG_CONTAINER" \
+    --pg-port "$PG_PORT" \
+    --pg-password bloodpool_test \
+    --ca-cert "${CERT_DIR}/ca.crt" \
+    --server-cert "${CERT_DIR}/server.crt" \
+    --server-key "${CERT_DIR}/server.key" \
+    --work-dir "${WORK_DIR}/probe" \
+    | tee "${WORK_DIR}/probe.out"
+  grep -q '^METRIC feature_score=' "${WORK_DIR}/probe.out" \
+    || die "feature probe did not emit feature_score"
+}
+
+run_performance_benchmark() {
+  POSTGRES_IMAGE="$POSTGRES_IMAGE" \
+  POOLER_BIN="$POOLER_BIN" \
+  scripts/compare-poolers.sh \
+    --poolers bloodpool,pgbouncer,pgcat \
+    --runs 1 \
+    --duration 2 \
+    --warmup 1 \
+    --scale 1 \
+    --clients 5 \
+    --jobs 5 \
+    --results-out "${WORK_DIR}/bench-results.tsv" \
+    --markdown-out "${WORK_DIR}/bench-report.md" \
+    >"${WORK_DIR}/bench.stdout" 2>"${WORK_DIR}/bench.stderr" \
+    || {
+      cat "${WORK_DIR}/bench.stderr" >&2
+      die "performance benchmark failed"
+    }
+}
+
+emit_perf_metrics() {
+  local results="${WORK_DIR}/bench-results.tsv"
+  [[ -f "$results" ]] || die "benchmark results file missing"
+  awk -F '\t' '
+    BEGIN {
+      b_steady = 0; pgb_steady = 0; pgc_steady = 0
+      b_churn = 0; pgb_churn = 0; pgc_churn = 0
+    }
+    /^#/ || $1 == "target" || NF == 0 { next }
+    $2 == "steady" {
+      if ($1 == "bloodpool") b_steady = $4 + 0
+      else if ($1 == "pgbouncer") pgb_steady = $4 + 0
+      else if ($1 == "pgcat") pgc_steady = $4 + 0
+    }
+    $2 == "churn" {
+      if ($1 == "bloodpool") b_churn = $4 + 0
+      else if ($1 == "pgbouncer") pgb_churn = $4 + 0
+      else if ($1 == "pgcat") pgc_churn = $4 + 0
+    }
+    END {
+      best_steady = (pgb_steady > pgc_steady ? pgb_steady : pgc_steady)
+      best_churn = (pgb_churn > pgc_churn ? pgb_churn : pgc_churn)
+      steady_ratio = (best_steady > 0 ? b_steady / best_steady : 0)
+      churn_ratio = (best_churn > 0 ? b_churn / best_churn : 0)
+      perf_ratio = (steady_ratio < churn_ratio ? steady_ratio : churn_ratio)
+      printf "METRIC bloodpool_steady_tps=%.3f\n", b_steady
+      printf "METRIC pgbouncer_steady_tps=%.3f\n", pgb_steady
+      printf "METRIC pgcat_steady_tps=%.3f\n", pgc_steady
+      printf "METRIC perf_steady_ratio=%.4f\n", steady_ratio
+      printf "METRIC bloodpool_churn_tps=%.3f\n", b_churn
+      printf "METRIC pgbouncer_churn_tps=%.3f\n", pgb_churn
+      printf "METRIC pgcat_churn_tps=%.3f\n", pgc_churn
+      printf "METRIC perf_churn_ratio=%.4f\n", churn_ratio
+      printf "METRIC perf_ratio=%.4f\n", perf_ratio
+    }
+  ' "$results"
+}
+
+build_pooler
+run_unit_tests
+start_postgres
+run_feature_probes
+run_performance_benchmark
+emit_perf_metrics
+
+printf '[autoresearch] harness complete\n' >&2
