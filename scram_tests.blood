@@ -1,0 +1,171 @@
+namespace bloodpool.scram
+
+priv fn decodes_strict(s: str) -> bool {
+    try {
+        let _ = base64_decode_strict(s)?
+        true
+    } catch {
+        ScramError { .. } => false
+    }
+}
+
+priv fn server_first_rejected(server_first: str) -> bool {
+    let client = ScramClient.with_nonce("pencil", "rOprNGfwEbeRWgbNEkqO")
+    try {
+        let _ = client.handle_server_first(server_first)?
+        false
+    } catch {
+        ScramError { .. } => true
+    }
+}
+
+priv fn server_final_rejected(c: ScramClient, server_final: str) -> bool {
+    try {
+        c.verify_server_final(server_final)?
+        false
+    } catch {
+        ScramError { .. } => true
+    }
+}
+
+priv fn nonce_chars_valid(s: str) -> bool {
+    if s.len() != 24 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c: u8 = std.text.byte(s, i)
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/') {
+            return false
+        }
+    }
+    true
+}
+
+test "base64 standard encodes and decodes with padding" {
+    let raw: [u8; 3] = b"Man"
+    assert base64_encode(raw) == "TWFu"
+    let two: [u8; 2] = b"Ma"
+    assert base64_encode(two) == "TWE="
+    let one: [u8; 1] = b"M"
+    assert base64_encode(one) == "TQ=="
+
+    let decoded: Vec<u8> = base64_decode_strict("TWFu")?
+    assert decoded.len() == 3
+    assert decoded[0] == 'M' && decoded[1] == 'a' && decoded[2] == 'n'
+    let padded: Vec<u8> = base64_decode_strict("TQ==")?
+    assert padded.len() == 1 && padded[0] == 'M'
+    let roundtrip: Vec<u8> = base64_decode_strict(base64_encode(b"hello world"))?
+    assert roundtrip.len() == 11 && roundtrip[0] == 'h' && roundtrip[10] == 'd'
+}
+
+test "base64 strict rejects malformed input" {
+    assert !decodes_strict("TWE")
+    assert !decodes_strict("TQ=")
+    assert !decodes_strict("TWF*")
+    assert !decodes_strict("TW Fu")
+    assert !decodes_strict("T===")
+    assert !decodes_strict("A")
+    assert !decodes_strict("TR==")
+}
+
+test "rfc 7677 vector with username user" {
+    let client = ScramClient.with_username_nonce("pencil", "user", "rOprNGfwEbeRWgbNEkqO")
+    assert ScramClient.client_first(client) == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let client_final: str = client.handle_server_first(server_first)?
+    assert client_final == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    client.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")?
+}
+
+test "empty username client uses n= and matches its own vector" {
+    let client = ScramClient.with_nonce("pencil", "rOprNGfwEbeRWgbNEkqO")
+    assert ScramClient.client_first(client) == "n,,n=,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let client_final: str = client.handle_server_first(server_first)?
+    assert client_final == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=qvT2SWdEH5Q06albL+hjSYuUhCG7VndFyzIb7CK4n9k="
+    client.verify_server_final("v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=")?
+}
+
+test "username escapes equals and comma" {
+    let client = ScramClient.with_username_nonce("p", "a=b,c", "fixednonce")
+    assert ScramClient.client_first(client) == "n,,n=a=3Db=2Cc,r=fixednonce"
+}
+
+test "server-first rejects malformed attributes" {
+    let valid_nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0"
+    let valid_salt = "W22ZaJ0SNY7soEsUEjb6gQ=="
+    assert server_first_rejected("")
+    assert server_first_rejected("r=${valid_nonce},s=${valid_salt}")
+    assert server_first_rejected("r=${valid_nonce},i=4096")
+    assert server_first_rejected("s=${valid_salt},i=4096")
+    assert server_first_rejected("m=ext,r=${valid_nonce},s=${valid_salt},i=4096")
+    assert server_first_rejected("x=1,r=${valid_nonce},s=${valid_salt},i=4096")
+    assert server_first_rejected("r=${valid_nonce},r=${valid_nonce},s=${valid_salt},i=4096")
+    assert server_first_rejected("r=${valid_nonce},s=${valid_salt},s=${valid_salt},i=4096")
+    assert server_first_rejected("r=${valid_nonce},s=${valid_salt},i=4096,i=4096")
+    assert server_first_rejected("r=${valid_nonce},s=${valid_salt},i=4096,")
+    assert server_first_rejected("r=${valid_nonce},,s=${valid_salt},i=4096")
+    assert server_first_rejected("rrOprNGfwEbeRWgbNEkqO,s=${valid_salt},i=4096")
+    assert server_first_rejected("r=,s=${valid_salt},i=4096")
+    assert server_first_rejected("r=${valid_nonce},s=,i=4096")
+    assert server_first_rejected("r=${valid_nonce},s=${valid_salt},i=")
+    assert server_first_rejected("r=${valid_nonce},s=@@@,i=4096")
+    assert server_first_rejected("r=${valid_nonce},s=W22ZaJ0SNY7soEsUEjb6gQ=,i=4096")
+}
+
+test "server-first rejects bad nonce and iteration counts" {
+    let valid_salt = "W22ZaJ0SNY7soEsUEjb6gQ=="
+    assert server_first_rejected("r=xprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=4096")
+    assert server_first_rejected("r=RoprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=4096")
+    assert server_first_rejected("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=0")
+    assert server_first_rejected("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=-1")
+    assert server_first_rejected("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=abc")
+    assert server_first_rejected("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=4096.0")
+    assert server_first_rejected("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=1000001")
+    assert server_first_rejected("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=${valid_salt},i=99999999999999999999")
+    let padding: str = std.text.repeat("a", 300)
+    assert server_first_rejected("r=rOprNGfwEbeRWgbNEkqO${padding},s=${valid_salt},i=4096")
+}
+
+test "server-final requires exact signature and rejects malformed values" {
+    let client = ScramClient.with_nonce("pencil", "rOprNGfwEbeRWgbNEkqO")
+    assert server_final_rejected(client, "v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=")
+
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let _ = client.handle_server_first(server_first)?
+    assert !server_final_rejected(client, "v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=")
+
+    let zeros: [u8; 32] = [0u8; 32]
+    let wrong_signature: str = "v=${base64_encode(zeros)}"
+    assert server_final_rejected(client, wrong_signature)
+    assert server_final_rejected(client, "v=")
+    assert server_final_rejected(client, "x=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=")
+    assert server_final_rejected(client, "v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=,v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=")
+    assert server_final_rejected(client, "v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=,x=1")
+    assert server_final_rejected(client, "v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg")
+    assert server_final_rejected(client, "v=not-base64!")
+    assert server_final_rejected(client, "3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=")
+    assert server_final_rejected(client, "v=c2hvcnQ=")
+}
+
+test "constant-time byte comparison" {
+    let a: [u8; 4] = b"abcd"
+    let b: [u8; 4] = b"abcd"
+    let c: [u8; 4] = b"abce"
+    let d: [u8; 3] = b"abc"
+    assert ct_equal_bytes(a, b)
+    assert !ct_equal_bytes(a, c)
+    assert !ct_equal_bytes(a, d)
+    assert !ct_equal_bytes(d, a)
+}
+
+test "random_nonce produces 24 base64 characters" {
+    provide { std.sys.Random.Live } {
+        let first: str = random_nonce()?
+        let second: str = random_nonce()?
+        assert first.len() == 24
+        assert second.len() == 24
+        assert nonce_chars_valid(first)
+        assert nonce_chars_valid(second)
+    }
+}

@@ -1,0 +1,240 @@
+namespace bloodpool.scram
+
+const MAX_SERVER_FIRST_LEN: u64 = 8192
+const MAX_SERVER_FINAL_LEN: u64 = 1024
+const MAX_NONCE_LEN: u64 = 256
+const MAX_ITERATIONS: u64 = 1_000_000
+const HASH_LEN: u64 = 32
+
+/// A SCRAM-SHA-256 protocol or parameter failure.
+@derive(Show)
+pub struct ScramError {
+    pub msg: str,
+}
+
+/// SCRAM-SHA-256 client state for one authentication exchange.
+///
+/// The client uses an empty SCRAM username because PostgreSQL carries the startup user
+/// separately and RFC 5802 allows the server to ignore the SCRAM username.
+pub struct ScramClient {
+    priv username: str,
+    priv password: str,
+    priv client_nonce: str,
+    priv expected_server_signature: [u8; 32],
+    priv has_server_signature: bool,
+}
+
+/// Build a client for `password` and a caller-chosen `client_nonce`, with an empty SCRAM username.
+pub fn ScramClient.with_nonce(password: str, client_nonce: str) -> ScramClient {
+    ScramClient {
+        username: "",
+        password: password.clone(),
+        client_nonce: client_nonce.clone(),
+        expected_server_signature: [0u8; 32],
+        has_server_signature: false,
+    }
+}
+
+/// Build a client that sends `username` in the SCRAM client-first-message.
+///
+/// SCRAM escapes `=` as `=3D` and `,` as `=2C` in the username.
+pub fn ScramClient.with_username_nonce(password: str, username: str, client_nonce: str) -> ScramClient {
+    let escaped_equals: str = std.text.replace(username, "=", "=3D")
+    let escaped: str = std.text.replace(escaped_equals, ",", "=2C")
+    ScramClient {
+        username: escaped,
+        password: password.clone(),
+        client_nonce: client_nonce.clone(),
+        expected_server_signature: [0u8; 32],
+        has_server_signature: false,
+    }
+}
+
+/// The client-first-message, `n,,n=<username>,r=<client_nonce>`.
+pub fn ScramClient.client_first(c: ScramClient) -> str {
+    "n,,n=${c.username},r=${c.client_nonce}"
+}
+
+/// Parse the server-first-message and return the matching client-final-message.
+pub fn ScramClient.handle_server_first(mut c: ScramClient, server_first: str) -> str fails { ScramError } {
+    c.has_server_signature = false
+    let fields: ServerFirstFields = parse_server_first(server_first, c.client_nonce)?
+
+    let salted_password: Vec<u8> = try {
+        std.crypto.pbkdf2_hmac_sha256(c.password, fields.salt, fields.iterations, HASH_LEN)?
+    } catch {
+        _ => fail ScramError { msg: "PBKDF2 derivation failed" }
+    }
+
+    let client_first_bare: str = "n=${c.username},r=${c.client_nonce}"
+    let client_final_without_proof: str = "c=biws,r=${fields.nonce}"
+    let auth_message: str = "${client_first_bare},${server_first},${client_final_without_proof}"
+
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted_password, "Client Key")
+    let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    let client_signature: [u8; 32] = std.crypto.hmac_sha256(stored_key, auth_message)
+
+    let client_proof: [u8; 32] = [0u8; 32]
+    for i in 0..HASH_LEN {
+        client_proof[i] = client_key[i] ^ client_signature[i]
+    }
+
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted_password, "Server Key")
+    let server_signature: [u8; 32] = std.crypto.hmac_sha256(server_key, auth_message)
+
+    c.expected_server_signature = server_signature
+    c.has_server_signature = true
+
+    let proof_b64: str = base64_encode(client_proof)
+    "c=biws,r=${fields.nonce},p=${proof_b64}"
+}
+
+/// Verify a server-final-message, `v=<base64(ServerSignature)>`, in constant time.
+pub fn ScramClient.verify_server_final(c: ScramClient, server_final: str) -> () fails { ScramError } {
+    if !c.has_server_signature {
+        fail ScramError { msg: "server-final received before server-first" }
+    }
+    if server_final.len() == 0 || server_final.len() > MAX_SERVER_FINAL_LEN {
+        fail ScramError { msg: "server-final message length is invalid" }
+    }
+
+    let pair: std.text.Pair = try {
+        std.text.split_once(server_final, "=")?
+    } catch {
+        std.NotFound { .. } => fail ScramError { msg: "malformed server-final message" }
+    }
+    if pair.before != "v" {
+        fail ScramError { msg: "server-final must contain only the v attribute" }
+    }
+    if pair.after.len() == 0 {
+        fail ScramError { msg: "server-final signature is empty" }
+    }
+    if std.text.contains(pair.after, ",") {
+        fail ScramError { msg: "server-final has extra data" }
+    }
+
+    let signature: Vec<u8> = base64_decode_strict(pair.after)?
+    if signature.len() != HASH_LEN {
+        fail ScramError { msg: "server signature has wrong length" }
+    }
+    if !ct_equal_bytes(signature, c.expected_server_signature) {
+        fail ScramError { msg: "server signature mismatch" }
+    }
+    ()
+}
+
+/// A fresh 18-byte random nonce encoded as 24 unpadded standard base64 characters.
+pub fn random_nonce() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(18)?
+    std.enc.base64_str(raw, std.enc.Base64.StandardNoPad)
+}
+
+/// Encode `bytes` as padded standard base64.
+pub fn base64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+/// Decode strict standard base64, requiring canonical padding and rejecting malformed input.
+pub fn base64_decode_strict(s: str) -> Vec<u8> fails { ScramError } {
+    try {
+        std.enc.base64_decode_vec_with(s, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => fail ScramError { msg: "invalid base64" }
+    }
+}
+
+/// Constant-time byte equality; different lengths return `false`.
+pub fn ct_equal_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.crypto.ct_eq(a, b)
+}
+
+priv struct ServerFirstFields {
+    nonce: str,
+    salt: Vec<u8>,
+    iterations: u32,
+}
+
+priv fn parse_iterations(text: str) -> u32 fails { ScramError } {
+    if text.len() == 0 {
+        fail ScramError { msg: "iteration count is not a valid integer" }
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte: u8 = std.text.byte(text, i)
+        if byte < '0' || byte > '9' {
+            fail ScramError { msg: "iteration count is not numeric" }
+        }
+        value = value * 10 + (byte - '0').to_u64()
+        if value > MAX_ITERATIONS {
+            fail ScramError { msg: "iteration count exceeds maximum" }
+        }
+    }
+    if value == 0 {
+        fail ScramError { msg: "iteration count must be positive" }
+    }
+    value.to_u32()
+}
+
+priv fn parse_server_first(server_first: str, client_nonce: str) -> ServerFirstFields fails { ScramError } {
+    if server_first.len() > MAX_SERVER_FIRST_LEN {
+        fail ScramError { msg: "server-first message is too long" }
+    }
+    let have_nonce: bool = false
+    let have_salt: bool = false
+    let have_iterations: bool = false
+    let nonce: str = ""
+    let salt: Vec<u8> = []
+    let iterations: u32 = 0
+
+    let parts: Vec<str> = std.text.split(server_first, ",")
+    for part in parts {
+        if part.len() == 0 {
+            fail ScramError { msg: "server-first contains an empty attribute" }
+        }
+        let pair: std.text.Pair = try {
+            std.text.split_once(part, "=")?
+        } catch {
+            std.NotFound { .. } => fail ScramError { msg: "server-first attribute is missing '='" }
+        }
+        if pair.before.len() == 0 || pair.after.len() == 0 {
+            fail ScramError { msg: "server-first attribute has an empty key or value" }
+        }
+        if pair.before == "r" {
+            if have_nonce {
+                fail ScramError { msg: "duplicate server nonce attribute" }
+            }
+            have_nonce = true
+            if pair.after.len() > MAX_NONCE_LEN {
+                fail ScramError { msg: "server nonce is too long" }
+            }
+            if !std.text.starts_with(pair.after, client_nonce) {
+                fail ScramError { msg: "server nonce does not start with the client nonce" }
+            }
+            nonce = pair.after.clone()
+        } else if pair.before == "s" {
+            if have_salt {
+                fail ScramError { msg: "duplicate salt attribute" }
+            }
+            have_salt = true
+            salt = base64_decode_strict(pair.after)?
+        } else if pair.before == "i" {
+            if have_iterations {
+                fail ScramError { msg: "duplicate iteration attribute" }
+            }
+            have_iterations = true
+            iterations = parse_iterations(pair.after)?
+        } else if pair.before == "m" {
+            fail ScramError { msg: "unsupported mandatory SCRAM extension" }
+        } else {
+            fail ScramError { msg: "unknown server-first attribute" }
+        }
+    }
+
+    if !have_nonce || !have_salt || !have_iterations {
+        fail ScramError { msg: "server-first is missing a required attribute" }
+    }
+    ServerFirstFields { nonce, salt, iterations }
+}
