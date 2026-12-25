@@ -1,0 +1,315 @@
+namespace bloodpool.config
+
+@derive(Copy, Eq, Ord, Show)
+pub enum LogLevel { Error, Warn, Info, Debug }
+
+@derive(Show)
+pub struct ConfigError {
+    pub msg: str,
+}
+
+pub struct UserConfig {
+    pub name: str,
+    pub password: str,
+}
+
+pub struct Config {
+    pub listen_host: str,
+    pub listen_port: u16,
+    pub upstream_host: str,
+    pub upstream_port: u16,
+    pub pool_mode: str,
+    pub pool_size: u64,
+    pub max_client_conn: u64,
+    pub max_server_conns: u64,
+    pub wait_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub connect_timeout_ms: u64,
+    pub shutdown_timeout_ms: u64,
+    pub log_level: LogLevel,
+    pub users: Vec<UserConfig>,
+}
+
+priv fn parse_toml(text: str) -> toml.Value fails { ConfigError } {
+    try {
+        toml.parse(text)?
+    } catch {
+        e => {
+            let msg: str = "invalid TOML syntax at line "
+            msg.push_u64(e.line)
+            msg.push(", column ")
+            msg.push_u64(e.col)
+            fail ConfigError { msg }
+        },
+    }
+}
+
+priv fn lookup_index(entries: Vec<toml.Entry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn string_at(entries: Vec<toml.Entry>, i: u64, key: str) -> str fails { ConfigError } {
+    if entries[i].value is toml.Value.Str { v: s } {
+        return s.clone()
+    }
+    fail ConfigError { msg: "${key} must be a string" }
+}
+
+priv fn int_at(entries: Vec<toml.Entry>, i: u64, key: str) -> i64 fails { ConfigError } {
+    if entries[i].value is toml.Value.Int { v: n } {
+        return n
+    }
+    fail ConfigError { msg: "${key} must be an integer" }
+}
+
+priv fn required_string(entries: Vec<toml.Entry>, key: str) -> str fails { ConfigError } {
+    let found = lookup_index(entries, key)
+    let Option.Some(i) = found else {
+        fail ConfigError { msg: "missing required key: ${key}" }
+    }
+    string_at(entries, i, key)?
+}
+
+priv fn optional_string(entries: Vec<toml.Entry>, key: str, default: str) -> str fails { ConfigError } {
+    let found = lookup_index(entries, key)
+    if found is .Some(i) {
+        return string_at(entries, i, key)?
+    }
+    default.clone()
+}
+
+priv fn required_int(entries: Vec<toml.Entry>, key: str) -> i64 fails { ConfigError } {
+    let found = lookup_index(entries, key)
+    let Option.Some(i) = found else {
+        fail ConfigError { msg: "missing required key: ${key}" }
+    }
+    int_at(entries, i, key)?
+}
+
+priv fn optional_int(entries: Vec<toml.Entry>, key: str, default: i64) -> i64 fails { ConfigError } {
+    let found = lookup_index(entries, key)
+    if found is .Some(i) {
+        return int_at(entries, i, key)?
+    }
+    default
+}
+
+priv fn is_allowed_top_key(key: str) -> bool {
+    key == "listen_host"
+        || key == "listen_port"
+        || key == "upstream_host"
+        || key == "upstream_port"
+        || key == "pool_mode"
+        || key == "pool_size"
+        || key == "max_client_conn"
+        || key == "max_server_conns"
+        || key == "wait_timeout_ms"
+        || key == "idle_timeout_ms"
+        || key == "connect_timeout_ms"
+        || key == "shutdown_timeout_ms"
+        || key == "log_level"
+        || key == "users"
+}
+
+priv fn name_in_list(names: Vec<str>, name: str) -> bool {
+    for existing in names {
+        if existing == name {
+            return true
+        }
+    }
+    false
+}
+
+// Blood `str` values are valid UTF-8 by construction, including TOML-decoded strings.
+// These checks enforce the remaining user constraints and never echo the password value.
+priv fn validate_user_name(name: str) fails { ConfigError } {
+    let bytes: [u8] = name
+    if bytes.len == 0 {
+        fail ConfigError { msg: "user name must not be empty" }
+    }
+    if bytes.len > 63 {
+        fail ConfigError { msg: "user name must be at most 63 bytes" }
+    }
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
+        fail ConfigError { msg: "user name must not contain a NUL byte" }
+    }
+}
+
+priv fn validate_user_password(password: str) fails { ConfigError } {
+    let bytes: [u8] = password
+    if bytes.len == 0 {
+        fail ConfigError { msg: "user password must not be empty" }
+    }
+    if bytes.len > 1024 {
+        fail ConfigError { msg: "user password must be at most 1024 bytes" }
+    }
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
+        fail ConfigError { msg: "user password must not contain a NUL byte" }
+    }
+}
+
+priv fn parse_users(entries: Vec<toml.Entry>) -> Vec<UserConfig> fails { ConfigError } {
+    let found = lookup_index(entries, "users")
+    let Option.Some(ui) = found else {
+        fail ConfigError { msg: "missing required key: users" }
+    }
+    if entries[ui].value is toml.Value.Array { items } {
+        if items.len() == 0 {
+            fail ConfigError { msg: "users must not be empty" }
+        }
+        let users: Vec<UserConfig> = []
+        let names: Vec<str> = []
+        for idx in 0..items.len() {
+            match items[idx] {
+                toml.Value.Table { entries: ue } => {
+                    for k in 0..ue.len() {
+                        let key = ue[k].key
+                        if !(key == "name" || key == "password") {
+                            fail ConfigError { msg: "unknown user key: ${key}" }
+                        }
+                    }
+                    let name: str = required_string(ue, "name")?
+                    let password: str = required_string(ue, "password")?
+                    validate_user_name(name)?
+                    validate_user_password(password)?
+                    if name_in_list(names, name) {
+                        fail ConfigError { msg: "duplicate user name" }
+                    }
+                    names.push(name.clone())
+                    users.push(UserConfig { name, password })
+                },
+                _ => fail ConfigError { msg: "users must be an array of tables" },
+            }
+        }
+        return users
+    }
+    fail ConfigError { msg: "users must be an array of tables" }
+}
+
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let root: toml.Value = parse_toml(text)?
+    let toml.Value.Table { entries } = root else {
+        fail ConfigError { msg: "configuration must be a TOML table" }
+    }
+    for e in entries {
+        if !is_allowed_top_key(e.key) {
+            fail ConfigError { msg: "unknown configuration key: ${e.key}" }
+        }
+    }
+
+    let listen_host: str = optional_string(entries, "listen_host", "127.0.0.1")?
+    if listen_host != "127.0.0.1" {
+        fail ConfigError { msg: "listen_host must be 127.0.0.1" }
+    }
+    let upstream_host: str = optional_string(entries, "upstream_host", "127.0.0.1")?
+    if upstream_host != "127.0.0.1" {
+        fail ConfigError { msg: "upstream_host must be 127.0.0.1" }
+    }
+    let pool_mode: str = optional_string(entries, "pool_mode", "session")?
+    if pool_mode != "session" {
+        fail ConfigError { msg: "pool_mode must be session" }
+    }
+
+    let listen_port_i: i64 = required_int(entries, "listen_port")?
+    let upstream_port_i: i64 = required_int(entries, "upstream_port")?
+    if listen_port_i < 1 || listen_port_i > 65535 {
+        fail ConfigError { msg: "listen_port must be between 1 and 65535" }
+    }
+    if upstream_port_i < 1 || upstream_port_i > 65535 {
+        fail ConfigError { msg: "upstream_port must be between 1 and 65535" }
+    }
+    if listen_port_i == upstream_port_i {
+        fail ConfigError { msg: "listen_port must differ from upstream_port" }
+    }
+    let listen_port: u16 = listen_port_i.to_u16()
+    let upstream_port: u16 = upstream_port_i.to_u16()
+
+    let pool_size_i: i64 = optional_int(entries, "pool_size", 10)?
+    let max_client_conn_i: i64 = optional_int(entries, "max_client_conn", 100)?
+    let max_server_conns_i: i64 = optional_int(entries, "max_server_conns", 50)?
+    if pool_size_i < 1 {
+        fail ConfigError { msg: "pool_size must be at least 1" }
+    }
+    if max_client_conn_i < 1 {
+        fail ConfigError { msg: "max_client_conn must be at least 1" }
+    }
+    if max_server_conns_i < 1 {
+        fail ConfigError { msg: "max_server_conns must be at least 1" }
+    }
+    if pool_size_i > max_server_conns_i {
+        fail ConfigError { msg: "pool_size must not exceed max_server_conns" }
+    }
+    let pool_size: u64 = pool_size_i.to_u64()
+    let max_client_conn: u64 = max_client_conn_i.to_u64()
+    let max_server_conns: u64 = max_server_conns_i.to_u64()
+
+    let wait_timeout_i: i64 = optional_int(entries, "wait_timeout_ms", 5000)?
+    if wait_timeout_i <= 0 {
+        fail ConfigError { msg: "wait_timeout_ms must be greater than 0" }
+    }
+    let idle_timeout_i: i64 = optional_int(entries, "idle_timeout_ms", 300000)?
+    if idle_timeout_i < 0 {
+        fail ConfigError { msg: "idle_timeout_ms must be at least 0" }
+    }
+    let connect_timeout_i: i64 = optional_int(entries, "connect_timeout_ms", 5000)?
+    if connect_timeout_i <= 0 {
+        fail ConfigError { msg: "connect_timeout_ms must be greater than 0" }
+    }
+    let shutdown_timeout_i: i64 = optional_int(entries, "shutdown_timeout_ms", 10000)?
+    if shutdown_timeout_i <= 0 {
+        fail ConfigError { msg: "shutdown_timeout_ms must be greater than 0" }
+    }
+    let wait_timeout_ms: u64 = wait_timeout_i.to_u64()
+    let idle_timeout_ms: u64 = idle_timeout_i.to_u64()
+    let connect_timeout_ms: u64 = connect_timeout_i.to_u64()
+    let shutdown_timeout_ms: u64 = shutdown_timeout_i.to_u64()
+
+    let log_level_raw: str = optional_string(entries, "log_level", "info")?
+    let log_level: LogLevel = if log_level_raw == "error" {
+        LogLevel.Error
+    } else if log_level_raw == "warn" {
+        LogLevel.Warn
+    } else if log_level_raw == "info" {
+        LogLevel.Info
+    } else if log_level_raw == "debug" {
+        LogLevel.Debug
+    } else {
+        fail ConfigError { msg: "log_level must be one of error, warn, info, debug" }
+    }
+
+    let users: Vec<UserConfig> = parse_users(entries)?
+
+    Config {
+        listen_host,
+        listen_port,
+        upstream_host,
+        upstream_port,
+        pool_mode,
+        pool_size,
+        max_client_conn,
+        max_server_conns,
+        wait_timeout_ms,
+        idle_timeout_ms,
+        connect_timeout_ms,
+        shutdown_timeout_ms,
+        log_level,
+        users,
+    }
+}
+
+pub fn find_user(cfg: Config, name: str) -> Option<UserConfig> {
+    for user in cfg.users {
+        if user.name == name {
+            return .Some(UserConfig {
+                name: user.name.clone(),
+                password: user.password.clone(),
+            })
+        }
+    }
+    .None
+}

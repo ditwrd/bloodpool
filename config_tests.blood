@@ -1,0 +1,310 @@
+namespace bloodpool.config;
+
+priv fn error_msg_of(text: str) -> Option<str> {
+    try {
+        let _ = parse_config(text)?
+        Option.None
+    } catch {
+        e => Option.Some(e.msg.clone()),
+    }
+}
+
+priv fn expect_error(text: str) -> str {
+    match error_msg_of(text) {
+        .Some(m) => m,
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn error_contains(text: str, needle: str) -> bool {
+    std.text.contains(expect_error(text), needle)
+}
+
+priv fn base_config() -> str {
+    "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+}
+
+priv fn config_with_extra(extra: str) -> str {
+    "listen_port = 6432\nupstream_port = 5432\n$extra\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+}
+
+priv fn config_with_ports(listen: str, upstream: str) -> str {
+    "listen_port = $listen\nupstream_port = $upstream\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+}
+
+priv fn config_with_users(users_toml: str) -> str {
+    "listen_port = 6432\nupstream_port = 5432\n$users_toml"
+}
+
+test "defaults apply to optional keys and required keys parse" {
+    let cfg = parse_config(base_config())?
+    assert cfg.listen_host == "127.0.0.1"
+    assert cfg.listen_port == 6432
+    assert cfg.upstream_host == "127.0.0.1"
+    assert cfg.upstream_port == 5432
+    assert cfg.pool_mode == "session"
+    assert cfg.pool_size == 10
+    assert cfg.max_client_conn == 100
+    assert cfg.max_server_conns == 50
+    assert cfg.wait_timeout_ms == 5000
+    assert cfg.idle_timeout_ms == 300000
+    assert cfg.connect_timeout_ms == 5000
+    assert cfg.shutdown_timeout_ms == 10000
+    assert cfg.log_level == LogLevel.Info
+    assert cfg.users.len() == 1
+    assert cfg.users[0].name == "postgres"
+    assert cfg.users[0].password == "secret"
+}
+
+test "full config accepts every key explicitly" {
+    let text = "listen_host = \"127.0.0.1\"\nlisten_port = 6432\nupstream_host = \"127.0.0.1\"\nupstream_port = 5432\npool_mode = \"session\"\npool_size = 8\nmax_client_conn = 80\nmax_server_conns = 40\nwait_timeout_ms = 1500\nidle_timeout_ms = 0\nconnect_timeout_ms = 2000\nshutdown_timeout_ms = 3000\nlog_level = \"debug\"\n[[users]]\nname = \"postgres\"\npassword = \"bloodpool_test\"\n[[users]]\nname = \"alice\"\npassword = \"s3cr3t\"\n"
+    let cfg = parse_config(text)?
+    assert cfg.listen_host == "127.0.0.1"
+    assert cfg.listen_port == 6432
+    assert cfg.upstream_host == "127.0.0.1"
+    assert cfg.upstream_port == 5432
+    assert cfg.pool_mode == "session"
+    assert cfg.pool_size == 8
+    assert cfg.max_client_conn == 80
+    assert cfg.max_server_conns == 40
+    assert cfg.wait_timeout_ms == 1500
+    assert cfg.idle_timeout_ms == 0
+    assert cfg.connect_timeout_ms == 2000
+    assert cfg.shutdown_timeout_ms == 3000
+    assert cfg.log_level == LogLevel.Debug
+    assert cfg.users.len() == 2
+    assert cfg.users[1].name == "alice"
+    assert cfg.users[1].password == "s3cr3t"
+    match find_user(cfg, "alice") {
+        .Some(u) => assert u.name == "alice" && u.password == "s3cr3t",
+        .None => assert false,
+    }
+}
+
+test "all configured log levels are accepted" {
+    let c0 = parse_config(config_with_extra("log_level = \"error\""))?
+    assert c0.log_level == LogLevel.Error
+    let c1 = parse_config(config_with_extra("log_level = \"warn\""))?
+    assert c1.log_level == LogLevel.Warn
+    let c2 = parse_config(config_with_extra("log_level = \"info\""))?
+    assert c2.log_level == LogLevel.Info
+    let c3 = parse_config(config_with_extra("log_level = \"debug\""))?
+    assert c3.log_level == LogLevel.Debug
+}
+
+test "find_user matches exact names and clones the user" {
+    let text = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n[[users]]\nname = \"Postgres\"\npassword = \"other\"\n"
+    let cfg = parse_config(text)?
+    match find_user(cfg, "postgres") {
+        .Some(u) => {
+            assert u.name == "postgres"
+            assert u.password == "secret"
+        },
+        .None => assert false,
+    }
+    match find_user(cfg, "Postgres") {
+        .Some(u) => assert u.password == "other",
+        .None => assert false,
+    }
+    assert find_user(cfg, "missing") is .None
+    assert find_user(cfg, "POSTGRES") is .None
+}
+
+test "missing required keys are rejected" {
+    let no_listen = "upstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+    assert error_contains(no_listen, "listen_port")
+    let no_upstream = "listen_port = 6432\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+    assert error_contains(no_upstream, "upstream_port")
+    let no_users = "listen_port = 6432\nupstream_port = 5432\n"
+    assert error_contains(no_users, "users")
+}
+
+test "unknown top-level and user keys are rejected" {
+    let m1 = expect_error(config_with_extra("mystery = 42"))
+    assert m1.contains("unknown") && m1.contains("mystery")
+    let m2 = expect_error(config_with_extra("[mystery]\nx = 1"))
+    assert m2.contains("unknown") && m2.contains("mystery")
+    let m3 = expect_error(config_with_users("[[users]]\nname = \"a\"\npassword = \"p\"\nextra = 1\n"))
+    assert m3.contains("unknown") && m3.contains("extra")
+}
+
+test "hosts, pool mode, and log level are validated" {
+    assert error_contains(config_with_extra("listen_host = \"0.0.0.0\""), "listen_host")
+    assert error_contains(config_with_extra("listen_host = \"localhost\""), "listen_host")
+    assert error_contains(config_with_extra("listen_host = \"\""), "listen_host")
+    assert error_contains(config_with_extra("upstream_host = \"0.0.0.0\""), "upstream_host")
+    assert error_contains(config_with_extra("upstream_host = \"127.0.0.2\""), "upstream_host")
+    assert error_contains(config_with_extra("upstream_host = \"example.com\""), "upstream_host")
+    assert error_contains(config_with_extra("pool_mode = \"transaction\""), "pool_mode")
+    assert error_contains(config_with_extra("pool_mode = \"statement\""), "pool_mode")
+    assert error_contains(config_with_extra("pool_mode = \"Session\""), "pool_mode")
+    assert error_contains(config_with_extra("log_level = \"trace\""), "log_level")
+    assert error_contains(config_with_extra("log_level = \"INFO\""), "log_level")
+    assert error_contains(config_with_extra("log_level = \"\""), "log_level")
+    assert error_contains(config_with_extra("listen_host = 1"), "listen_host")
+    assert error_contains(config_with_extra("upstream_host = true"), "upstream_host")
+    assert error_contains(config_with_extra("pool_mode = true"), "pool_mode")
+    assert error_contains(config_with_extra("log_level = 2"), "log_level")
+}
+
+test "ports are required, ranged, distinct, and typed" {
+    assert error_contains(config_with_ports("0", "5432"), "listen_port")
+    assert error_contains(config_with_ports("65536", "5432"), "listen_port")
+    assert error_contains(config_with_ports("-1", "5432"), "listen_port")
+    assert error_contains(config_with_ports("6432", "0"), "upstream_port")
+    assert error_contains(config_with_ports("6432", "65536"), "upstream_port")
+    assert error_contains(config_with_ports("6432", "-1"), "upstream_port")
+    assert error_contains(config_with_ports("6432", "6432"), "differ")
+    assert error_contains(config_with_ports("\"6432\"", "5432"), "listen_port")
+    assert error_contains(config_with_ports("6432.0", "5432"), "listen_port")
+    assert error_contains(config_with_ports("6432", "5432.0"), "upstream_port")
+
+    let low = parse_config(config_with_ports("1", "65535"))?
+    assert low.listen_port == 1 && low.upstream_port == 65535
+    let high = parse_config(config_with_ports("65535", "1"))?
+    assert high.listen_port == 65535 && high.upstream_port == 1
+}
+
+test "limits and timeouts are validated" {
+    assert error_contains(config_with_extra("pool_size = 0"), "pool_size")
+    assert error_contains(config_with_extra("pool_size = -1"), "pool_size")
+    assert error_contains(config_with_extra("max_client_conn = 0"), "max_client_conn")
+    assert error_contains(config_with_extra("max_client_conn = -1"), "max_client_conn")
+    assert error_contains(config_with_extra("max_server_conns = 0"), "max_server_conns")
+    assert error_contains(config_with_extra("max_server_conns = -1"), "max_server_conns")
+    assert error_contains(config_with_extra("wait_timeout_ms = 0"), "wait_timeout_ms")
+    assert error_contains(config_with_extra("wait_timeout_ms = -1"), "wait_timeout_ms")
+    assert error_contains(config_with_extra("idle_timeout_ms = -1"), "idle_timeout_ms")
+    assert error_contains(config_with_extra("connect_timeout_ms = 0"), "connect_timeout_ms")
+    assert error_contains(config_with_extra("connect_timeout_ms = -1"), "connect_timeout_ms")
+    assert error_contains(config_with_extra("shutdown_timeout_ms = 0"), "shutdown_timeout_ms")
+    assert error_contains(config_with_extra("shutdown_timeout_ms = -1"), "shutdown_timeout_ms")
+    assert error_contains(config_with_extra("pool_size = 51"), "pool_size")
+    assert error_contains(config_with_extra("pool_size = 20\nmax_server_conns = 10"), "pool_size")
+    assert error_contains(config_with_extra("pool_size = 10.5"), "pool_size")
+    assert error_contains(config_with_extra("pool_size = true"), "pool_size")
+    assert error_contains(config_with_extra("max_client_conn = \"100\""), "max_client_conn")
+    assert error_contains(config_with_extra("wait_timeout_ms = 5000.0"), "wait_timeout_ms")
+}
+
+test "integer edge values are accepted at their bounds" {
+    let text = "listen_port = 6432\nupstream_port = 5432\npool_size = 1\nmax_client_conn = 1\nmax_server_conns = 1\nwait_timeout_ms = 1\nidle_timeout_ms = 0\nconnect_timeout_ms = 1\nshutdown_timeout_ms = 1\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+    let edge = parse_config(text)?
+    assert edge.pool_size == 1
+    assert edge.max_client_conn == 1
+    assert edge.max_server_conns == 1
+    assert edge.wait_timeout_ms == 1
+    assert edge.idle_timeout_ms == 0
+    assert edge.connect_timeout_ms == 1
+    assert edge.shutdown_timeout_ms == 1
+
+    let equal = "listen_port = 6432\nupstream_port = 5432\npool_size = 7\nmax_server_conns = 7\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+    let same = parse_config(equal)?
+    assert same.pool_size == 7 && same.max_server_conns == 7
+
+    let large = "listen_port = 6432\nupstream_port = 5432\npool_size = 9223372036854775807\nmax_server_conns = 9223372036854775807\nmax_client_conn = 9223372036854775807\nwait_timeout_ms = 9223372036854775807\nidle_timeout_ms = 9223372036854775807\nconnect_timeout_ms = 9223372036854775807\nshutdown_timeout_ms = 9223372036854775807\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n"
+    let big = parse_config(large)?
+    assert big.pool_size == 9223372036854775807
+    assert big.max_server_conns == 9223372036854775807
+    assert big.max_client_conn == 9223372036854775807
+    assert big.wait_timeout_ms == 9223372036854775807
+    assert big.idle_timeout_ms == 9223372036854775807
+    assert big.connect_timeout_ms == 9223372036854775807
+    assert big.shutdown_timeout_ms == 9223372036854775807
+}
+
+test "user entries are validated" {
+    assert error_contains(config_with_users("users = []\n"), "users")
+    assert error_contains(config_with_users("users = \"nope\"\n"), "users")
+    assert error_contains(config_with_users("users = [1]\n"), "users")
+    assert error_contains(config_with_users("[[users]]\nname = \"a\"\n"), "password")
+    assert error_contains(config_with_users("[[users]]\npassword = \"p\"\n"), "name")
+    assert error_contains(config_with_users("[[users]]\nname = 1\npassword = \"p\"\n"), "name")
+    assert error_contains(config_with_users("[[users]]\nname = \"a\"\npassword = true\n"), "password")
+    assert error_contains(config_with_users("[[users]]\nname = \"\"\npassword = \"p\"\n"), "name")
+    assert error_contains(config_with_users("[[users]]\nname = \"a\"\npassword = \"\"\n"), "password")
+    assert error_contains(config_with_users("[[users]]\nname = \"a\"\npassword = \"p\"\nrole = \"admin\"\n"), "role")
+
+    let dup = "[[users]]\nname = \"a\"\npassword = \"p1\"\n[[users]]\nname = \"a\"\npassword = \"p2\"\n"
+    assert error_contains(config_with_users(dup), "duplicate")
+
+    assert error_contains(config_with_users("[[users]]\nname = \"a\\u0000b\"\npassword = \"p\"\n"), "NUL")
+    assert error_contains(config_with_users("[[users]]\nname = \"a\"\npassword = \"p\\u0000q\"\n"), "NUL")
+
+    let long_name: str = std.text.repeat("n", 64)
+    assert error_contains(config_with_users("[[users]]\nname = \"$long_name\"\npassword = \"p\"\n"), "63")
+    let long_pw: str = std.text.repeat("p", 1025)
+    assert error_contains(config_with_users("[[users]]\nname = \"a\"\npassword = \"$long_pw\"\n"), "1024")
+}
+
+test "user name and password length boundaries are accepted" {
+    let name63: str = std.text.repeat("n", 63)
+    let pw1024: str = std.text.repeat("p", 1024)
+    let text: str = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"$name63\"\npassword = \"$pw1024\"\n"
+    let cfg = parse_config(text)?
+    assert cfg.users.len() == 1
+    assert cfg.users[0].name == name63
+    assert cfg.users[0].password == pw1024
+}
+
+test "malformed TOML is rejected with sanitized line and column coordinates" {
+    let msg = expect_error("listen_port = \n")
+    assert msg.contains("invalid TOML syntax")
+    assert msg.contains("line ")
+    assert msg.contains("column ")
+
+    let msg2 = expect_error("listen_port = 6432\nupstream_port = 5432\nbroken =\n")
+    assert msg2.contains("invalid TOML syntax")
+    assert msg2.contains("line 3")
+    assert msg2.contains("column ")
+
+    assert error_contains("this is not toml\n", "invalid TOML syntax")
+}
+
+test "parse errors never contain password values" {
+    let secret: str = "supersecret_pw_98765"
+
+    let invalid: str = "listen_port = 0\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"$secret\"\n"
+    let msg: str = try {
+        let _ = parse_config(invalid)?
+        ""
+    } catch {
+        e => e.msg.clone(),
+    }
+    assert msg.contains("listen_port")
+    assert !msg.contains(secret)
+
+    let malformed: str = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"$secret\"\nbroken =\n"
+    let msg2: str = try {
+        let _ = parse_config(malformed)?
+        ""
+    } catch {
+        e => e.msg.clone(),
+    }
+    assert msg2.contains("invalid TOML syntax")
+    assert !msg2.contains(secret)
+
+    let dup: str = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"$secret\"\n[[users]]\nname = \"postgres\"\npassword = \"other\"\n"
+    let msg3: str = try {
+        let _ = parse_config(dup)?
+        ""
+    } catch {
+        e => e.msg.clone(),
+    }
+    assert msg3.contains("duplicate")
+    assert !msg3.contains(secret)
+
+    let long_secret: str = std.text.repeat("Z", 1100)
+    let too_long: str = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"$long_secret\"\n"
+    let msg4: str = try {
+        let _ = parse_config(too_long)?
+        ""
+    } catch {
+        e => e.msg.clone(),
+    }
+    assert msg4.contains("1024")
+    assert !msg4.contains(long_secret)
+}
