@@ -48,6 +48,9 @@ pub struct Client {
     pub database: str,
     pub expected_password: str,
     pub user_password: str,
+    pub md5_salt: [u8; 4],
+    pub scram: bloodpool.scram.ScramServer,
+    pub scram_active: bool,
     pub key: bloodpool.pool.PoolKey,
     pub backend_id: Option<u64>,
     pub relay_front: bloodpool.relay.RelayParser,
@@ -162,6 +165,9 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64) -> Client {
         database: "",
         expected_password: DUMMY_PASSWORD,
         user_password: "",
+        md5_salt: [0u8; 4],
+        scram: bloodpool.scram.ScramServer.empty(),
+        scram_active: false,
         key: bloodpool.pool.PoolKey { user_id: 0, database_id: 0 },
         backend_id: .None,
         relay_front: bloodpool.relay.RelayParser.new(false),
@@ -1208,7 +1214,48 @@ pub fn on_backend_event(mut s: Server, bi: u64, readable: bool, writable: bool, 
     }
 }
 
-fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+priv fn random_bytes_count(count: u64) -> Option<Vec<u8>> needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(count)?
+    } catch {
+        _ => return .None,
+    }
+    if raw.len() != count {
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn md5_hex(bytes: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16 {
+        let b = bytes[i].to_u64()
+        let hi = b >> 4
+        let lo = b & 15
+        let hi_byte: u8 = if hi < 10 { '0' + hi.to_u8() } else { 'a' + (hi - 10).to_u8() }
+        let lo_byte: u8 = if lo < 10 { '0' + lo.to_u8() } else { 'a' + (lo - 10).to_u8() }
+        out.push_byte(hi_byte)
+        out.push_byte(lo_byte)
+    }
+    let text: str = try {
+        std.bytes.to_str(out.view_of())?
+    } catch {
+        _ => "",
+    }
+    text
+}
+
+priv fn md5_password_response(password: str, username: str, salt: [u8]) -> str {
+    let inner_input: str = "${password}${username}"
+    let inner_hex = md5_hex(std.crypto.md5(inner_input))
+    let buf = std.bytes.Bytes.with_capacity(inner_hex.len() + 4)
+    buf.push_str(inner_hex)
+    buf.push_bytes(salt)
+    let outer_hex = md5_hex(std.crypto.md5(buf.view_of()))
+    "md5${outer_hex}"
+}
+
+fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
     match read_some(s.clients[ci].fd, mut temp, READ_CHUNK) {
         .Moved { n: _ } => {
@@ -1292,8 +1339,8 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                 s.clients[ci].database = db
                                 s.clients[ci].expected_password = u.password.clone()
                                 s.clients[ci].user_password = u.password
-                                s.clients[ci].phase = ClientPhase.Password
-                                s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                                s.clients[ci].scram_active = false
+                                s.clients[ci].md5_salt = [0u8; 4]
                                 if s.clients[ci].startup_buf.len() > 0 {
                                     let leftover = s.clients[ci].startup_buf.view_of()
                                     for j in 0..leftover.len() {
@@ -1301,11 +1348,31 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                     }
                                     s.clients[ci].startup_buf.clear()
                                 }
-                                let challenge = bloodpool.protocol.auth_cleartext()
+                                if s.cfg.auth_type == "trust" {
+                                    complete_client_auth(mut s, ci, now)
+                                    log_event(s, .Debug, "trust authentication accepted fd=${s.clients[ci].fd}")
+                                    return
+                                }
+                                s.clients[ci].phase = ClientPhase.Password
+                                s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                                let challenge: Vec<u8> = if s.cfg.auth_type == "md5" {
+                                    let salt_opt = random_bytes_count(4)
+                                    let .Some(salt_raw) = salt_opt else {
+                                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                        return
+                                    }
+                                    let salt: [u8; 4] = [salt_raw[0], salt_raw[1], salt_raw[2], salt_raw[3]]
+                                    s.clients[ci].md5_salt = salt
+                                    bloodpool.protocol.auth_md5(salt)
+                                } else if s.cfg.auth_type == "scram-sha-256" {
+                                    bloodpool.protocol.auth_sasl()
+                                } else {
+                                    bloodpool.protocol.auth_cleartext()
+                                }
                                 s.clients[ci].outbox.push_bytes(challenge)
                                 let _ = flush_client(mut s, ci)
                                 update_client_watch(mut s, ci)
-                                log_event(s, .Debug, "client awaiting password fd=${s.clients[ci].fd}")
+                                log_event(s, .Debug, "client awaiting ${s.cfg.auth_type} authentication fd=${s.clients[ci].fd}")
                                 return
                             },
                         }
@@ -1344,7 +1411,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
     }
 }
 
-fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
     match read_some(s.clients[ci].fd, mut temp, READ_CHUNK) {
         .Moved { n: _ } => {
@@ -1371,6 +1438,113 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
             .Frame { tag: tag, payload: payload } => {
                 if tag != 'p' {
                     drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                    return
+                }
+                if s.cfg.auth_type == "md5" {
+                    let supplied: str = try {
+                        bloodpool.protocol.parse_cstring_payload(payload, bloodpool.protocol.MAX_PASSWORD_PAYLOAD)?
+                    } catch {
+                        _ => {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        },
+                    }
+                    let expected = md5_password_response(
+                        s.clients[ci].expected_password,
+                        s.clients[ci].user_name,
+                        s.clients[ci].md5_salt,
+                    )
+                    let user_ok = s.clients[ci].user_name.len() > 0
+                    if !user_ok || !constant_time_eq(supplied, expected) {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    }
+                    complete_client_auth(mut s, ci, now)
+                    return
+                }
+                if s.cfg.auth_type == "scram-sha-256" {
+                    if !s.clients[ci].scram_active {
+                        let parsed_opt = bloodpool.protocol.parse_sasl_initial(payload)
+                        let .Some(parsed) = parsed_opt else {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        if parsed.mechanism != "SCRAM-SHA-256" || parsed.data.len() == 0 || parsed.data.len() > 8192 {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        let client_first: str = try {
+                            std.bytes.to_str(parsed.data.view_of())?
+                        } catch {
+                            _ => {
+                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                return
+                            },
+                        }
+                        let salt_opt = random_bytes_count(16)
+                        let .Some(salt) = salt_opt else {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        let nonce: str = try {
+                            bloodpool.scram.random_nonce()?
+                        } catch {
+                            _ => {
+                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                return
+                            },
+                        }
+                        let server_opt: Option<bloodpool.scram.ScramServer> = try {
+                            .Some(bloodpool.scram.ScramServer.begin(
+                                s.clients[ci].expected_password,
+                                client_first,
+                                nonce,
+                                salt,
+                                4096,
+                            )?)
+                        } catch {
+                            _ => .None,
+                        }
+                        let .Some(server) = server_opt else {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        s.clients[ci].scram = server
+                        s.clients[ci].scram_active = true
+                        let server_first = s.clients[ci].scram.server_first.clone()
+                        let challenge = bloodpool.protocol.auth_sasl_continue(server_first)
+                        s.clients[ci].outbox.push_bytes(challenge)
+                        s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                        let _ = flush_client(mut s, ci)
+                        update_client_watch(mut s, ci)
+                        log_event(s, .Debug, "client scram challenge sent fd=${s.clients[ci].fd}")
+                        return
+                    }
+                    if payload.len() == 0 || payload.len() > 8192 {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    }
+                    let client_final: str = try {
+                        std.bytes.to_str(payload.view_of())?
+                    } catch {
+                        _ => {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        },
+                    }
+                    let server_final_opt: Option<str> = try {
+                        .Some(bloodpool.scram.ScramServer.finish(s.clients[ci].scram, client_final)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    let .Some(server_final) = server_final_opt else {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    }
+                    s.clients[ci].scram_active = false
+                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl_final(server_final))
+                    complete_client_auth(mut s, ci, now)
+                    log_event(s, .Debug, "scram authentication accepted fd=${s.clients[ci].fd}")
                     return
                 }
                 let password: str = try {
@@ -1502,7 +1676,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
     }
 }
 
-pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, hangup: bool, error: bool, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, hangup: bool, error: bool, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if ci >= s.clients.len() {
         return
     }

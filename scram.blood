@@ -151,6 +151,183 @@ pub fn ct_equal_bytes(a: [u8], b: [u8]) -> bool {
     std.crypto.ct_eq(a, b)
 }
 
+/// Server-side SCRAM-SHA-256 exchange state for one client authentication.
+pub struct ScramServer {
+    priv password: str,
+    priv salt: Vec<u8>,
+    priv iterations: u32,
+    priv client_first_bare: str,
+    priv combined_nonce: str,
+    pub server_first: str,
+}
+
+/// An inactive placeholder state; the exchange begins via `ScramServer.begin`.
+pub fn ScramServer.empty() -> ScramServer {
+    ScramServer {
+        password: "",
+        salt: Vec.new<u8>(),
+        iterations: 0,
+        client_first_bare: "",
+        combined_nonce: "",
+        server_first: "",
+    }
+}
+
+/// Validate a client-first-message and build the matching server-first-message.
+pub fn ScramServer.begin(
+    password: str,
+    client_first: str,
+    server_nonce: str,
+    salt: Vec<u8>,
+    iterations: u32,
+) -> ScramServer fails { ScramError } {
+    if client_first.len() > MAX_SERVER_FIRST_LEN {
+        fail ScramError { msg: "client-first message is too long" }
+    }
+    if iterations == 0 || iterations.to_u64() > MAX_ITERATIONS {
+        fail ScramError { msg: "iteration count is out of range" }
+    }
+    if salt.len() == 0 || salt.len() > 128 {
+        fail ScramError { msg: "salt length is invalid" }
+    }
+    if server_nonce.len() == 0 || server_nonce.len() > MAX_NONCE_LEN {
+        fail ScramError { msg: "server nonce is invalid" }
+    }
+    if !std.text.starts_with(client_first, "n,,") {
+        fail ScramError { msg: "unsupported SCRAM channel-binding flag" }
+    }
+    let bare: str = client_first[3..client_first.len()].clone()
+    let have_nonce = false
+    let client_nonce = ""
+    let parts: Vec<str> = std.text.split(bare, ",")
+    for part in parts {
+        if part.len() == 0 {
+            fail ScramError { msg: "client-first contains an empty attribute" }
+        }
+        let pair: std.text.Pair = try {
+            std.text.split_once(part, "=")?
+        } catch {
+            std.NotFound { .. } => fail ScramError { msg: "client-first attribute is missing '='" }
+        }
+        if pair.before.len() == 0 {
+            fail ScramError { msg: "client-first attribute has an empty key" }
+        }
+        if pair.before == "n" {
+            // Startup carries the PostgreSQL user name; SCRAM allows an empty n attribute.
+        } else if pair.before == "r" {
+            if have_nonce {
+                fail ScramError { msg: "duplicate client nonce attribute" }
+            }
+            if pair.after.len() == 0 || pair.after.len() > MAX_NONCE_LEN {
+                fail ScramError { msg: "client nonce is invalid" }
+            }
+            have_nonce = true
+            client_nonce = pair.after.clone()
+        } else if pair.before == "m" {
+            fail ScramError { msg: "unsupported mandatory SCRAM extension" }
+        } else {
+            fail ScramError { msg: "unknown client-first attribute" }
+        }
+    }
+    if !have_nonce {
+        fail ScramError { msg: "client-first is missing the nonce attribute" }
+    }
+    if client_nonce.len() + server_nonce.len() > MAX_NONCE_LEN {
+        fail ScramError { msg: "combined nonce is too long" }
+    }
+    let combined_nonce: str = "${client_nonce}${server_nonce}"
+    let server_first: str = "r=${combined_nonce},s=${base64_encode(salt)},i=${iterations}"
+    ScramServer {
+        password: password.clone(),
+        salt: salt.clone(),
+        iterations,
+        client_first_bare: bare.clone(),
+        combined_nonce,
+        server_first,
+    }
+}
+
+/// Validate a client-final-message and return the matching server-final-message.
+pub fn ScramServer.finish(s: ScramServer, client_final: str) -> str fails { ScramError } {
+    if client_final.len() == 0 || client_final.len() > MAX_SERVER_FIRST_LEN {
+        fail ScramError { msg: "client-final message length is invalid" }
+    }
+    let have_channel = false
+    let have_nonce = false
+    let have_proof = false
+    let channel = ""
+    let nonce = ""
+    let proof_b64 = ""
+    let parts: Vec<str> = std.text.split(client_final, ",")
+    for part in parts {
+        if part.len() == 0 {
+            fail ScramError { msg: "client-final contains an empty attribute" }
+        }
+        let pair: std.text.Pair = try {
+            std.text.split_once(part, "=")?
+        } catch {
+            std.NotFound { .. } => fail ScramError { msg: "client-final attribute is missing '='" }
+        }
+        if pair.before == "c" {
+            if have_channel {
+                fail ScramError { msg: "duplicate channel-binding attribute" }
+            }
+            have_channel = true
+            channel = pair.after.clone()
+        } else if pair.before == "r" {
+            if have_nonce {
+                fail ScramError { msg: "duplicate nonce attribute" }
+            }
+            have_nonce = true
+            nonce = pair.after.clone()
+        } else if pair.before == "p" {
+            if have_proof {
+                fail ScramError { msg: "duplicate proof attribute" }
+            }
+            have_proof = true
+            proof_b64 = pair.after.clone()
+        } else if pair.before == "m" {
+            fail ScramError { msg: "unsupported mandatory SCRAM extension" }
+        } else {
+            fail ScramError { msg: "unknown client-final attribute" }
+        }
+    }
+    if !have_channel || !have_nonce || !have_proof {
+        fail ScramError { msg: "client-final is missing a required attribute" }
+    }
+    if channel != "biws" {
+        fail ScramError { msg: "unsupported channel-binding data" }
+    }
+    if nonce != s.combined_nonce {
+        fail ScramError { msg: "client nonce does not match server nonce" }
+    }
+    let proof: Vec<u8> = base64_decode_strict(proof_b64)?
+    if proof.len() != HASH_LEN {
+        fail ScramError { msg: "client proof has wrong length" }
+    }
+    let client_final_without_proof: str = "c=biws,r=${s.combined_nonce}"
+    let auth_message: str = "${s.client_first_bare},${s.server_first},${client_final_without_proof}"
+    let salted_password: Vec<u8> = try {
+        std.crypto.pbkdf2_hmac_sha256(s.password, s.salt, s.iterations, HASH_LEN)?
+    } catch {
+        _ => fail ScramError { msg: "PBKDF2 derivation failed" }
+    }
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted_password, "Client Key")
+    let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    let client_signature: [u8; 32] = std.crypto.hmac_sha256(stored_key, auth_message)
+    let recovered_key: [u8; 32] = [0u8; 32]
+    for i in 0..HASH_LEN {
+        recovered_key[i] = proof[i] ^ client_signature[i]
+    }
+    let recovered_stored: [u8; 32] = std.crypto.sha256(recovered_key)
+    if !ct_equal_bytes(recovered_stored, stored_key) {
+        fail ScramError { msg: "client proof mismatch" }
+    }
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted_password, "Server Key")
+    let server_signature: [u8; 32] = std.crypto.hmac_sha256(server_key, auth_message)
+    "v=${base64_encode(server_signature)}"
+}
+
 priv struct ServerFirstFields {
     nonce: str,
     salt: Vec<u8>,

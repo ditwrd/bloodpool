@@ -279,6 +279,70 @@ pub fn auth_cleartext() -> Vec<u8> {
     typed_message('R', payload)
 }
 
+pub fn auth_md5(salt: [u8]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u32_be(5)
+    payload.push_bytes(salt)
+    typed_message('R', payload)
+}
+
+pub fn auth_sasl() -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(28)
+    payload.push_u32_be(10)
+    payload.push_str("SCRAM-SHA-256")
+    payload.push_byte(0)
+    payload.push_byte(0)
+    typed_message('R', payload)
+}
+
+pub fn auth_sasl_continue(server_first: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(4 + server_first.len())
+    payload.push_u32_be(11)
+    payload.push_str(server_first)
+    typed_message('R', payload)
+}
+
+pub fn auth_sasl_final(server_final: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(4 + server_final.len())
+    payload.push_u32_be(12)
+    payload.push_str(server_final)
+    typed_message('R', payload)
+}
+
+pub struct SaslInitial {
+    pub mechanism: str,
+    pub data: Vec<u8>,
+}
+
+pub fn parse_sasl_initial(payload: [u8]) -> Option<SaslInitial> {
+    let n = payload.len()
+    if n < 6 {
+        return .None
+    }
+    let end: u64 = 0
+    while end < n && payload[end] != 0 {
+        end += 1
+    }
+    if end == 0 || end + 5 > n {
+        return .None
+    }
+    let mechanism: str = try {
+        decode_utf8(payload[0..end])?
+    } catch {
+        _ => return .None,
+    }
+    let data_len32 = std.bytes.load_u32_be(payload, end + 1)
+    let data_len = data_len32.to_u64()
+    if data_len > MAX_SASL_PAYLOAD || end + 5 + data_len != n {
+        return .None
+    }
+    let data = Vec.with_capacity<u8>(data_len)
+    for i in end + 5..n {
+        data.push(payload[i])
+    }
+    .Some(SaslInitial { mechanism, data })
+}
+
 pub fn error_response(sqlstate: str, message: str) -> Vec<u8> {
     let payload = std.bytes.Bytes.with_capacity(32 + sqlstate.len() + message.len())
     payload.push_byte('S')

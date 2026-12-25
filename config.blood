@@ -19,6 +19,10 @@ pub struct Config {
     pub upstream_host: str,
     pub upstream_port: u16,
     pub pool_mode: str,
+    pub auth_type: str,
+    pub auth_query: str,
+    pub auth_user: str,
+    pub auth_password: str,
     pub pool_size: u64,
     pub max_client_conn: u64,
     pub max_server_conns: u64,
@@ -105,6 +109,10 @@ priv fn is_allowed_top_key(key: str) -> bool {
         || key == "upstream_host"
         || key == "upstream_port"
         || key == "pool_mode"
+        || key == "auth_type"
+        || key == "auth_query"
+        || key == "auth_user"
+        || key == "auth_password"
         || key == "pool_size"
         || key == "max_client_conn"
         || key == "max_server_conns"
@@ -215,6 +223,17 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         fail ConfigError { msg: "pool_mode must be session, transaction, or statement" }
     }
 
+    let auth_type: str = optional_string(entries, "auth_type", "cleartext")?
+    if auth_type != "cleartext" && auth_type != "md5" && auth_type != "scram-sha-256" && auth_type != "trust" {
+        fail ConfigError { msg: "auth_type must be cleartext, md5, scram-sha-256, or trust" }
+    }
+    let auth_query: str = optional_string(entries, "auth_query", "")?
+    let auth_user: str = optional_string(entries, "auth_user", "")?
+    let auth_password: str = optional_string(entries, "auth_password", "")?
+    if auth_query.len() > 0 && (auth_user.len() == 0 || auth_password.len() == 0) {
+        fail ConfigError { msg: "auth_query requires auth_user and auth_password" }
+    }
+
     let listen_port_i: i64 = required_int(entries, "listen_port")?
     let upstream_port_i: i64 = required_int(entries, "upstream_port")?
     if listen_port_i < 1 || listen_port_i > 65535 {
@@ -290,6 +309,10 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         upstream_host,
         upstream_port,
         pool_mode,
+        auth_type,
+        auth_query,
+        auth_user,
+        auth_password,
         pool_size,
         max_client_conn,
         max_server_conns,
