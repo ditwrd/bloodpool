@@ -74,9 +74,12 @@ pub struct Client {
     pub synth_secret: u32,
     pub cancel_registered: bool,
     pub input_buf: std.bytes.Bytes,
-    pub tls_hs: Option<tls.io.Handshake>,
-    pub tls_stream: Option<tls.io.Stream>,
+    pub tls_hs: Vec<Option<tls.io.Handshake>>,
+    pub tls_stream: Vec<Option<tls.io.Stream>>,
     pub tls_pending_write: bool,
+    pub tls_active: bool,
+    pub watch_interest: std.sys.Interest,
+    pub watch_registered: bool,
 }
 
 pub struct BackendConn {
@@ -86,9 +89,12 @@ pub struct BackendConn {
     pub relay_back: bloodpool.relay.RelayParser,
     pub prepared: bloodpool.prepared.BackendPrepared,
     pub addr_index: u64,
-    pub tls_hs: Option<tls.io.Handshake>,
-    pub tls_stream: Option<tls.io.Stream>,
+    pub tls_hs: Vec<Option<tls.io.Handshake>>,
+    pub tls_stream: Vec<Option<tls.io.Stream>>,
     pub tls_pending_write: bool,
+    pub tls_active: bool,
+    pub watch_interest: std.sys.Interest,
+    pub watch_registered: bool,
 }
 
 pub struct Server {
@@ -181,6 +187,24 @@ pub fn backend_token(fd: i32) -> u64 {
     BACKEND_TAG | (fd.to_u64() + 1)
 }
 
+priv fn take_client_at(mut s: Server, i: u64) -> Option<Client> {
+    let c = try {
+        s.clients.swap_remove(i)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(c)
+}
+
+priv fn take_backend_at(mut s: Server, i: u64) -> Option<BackendConn> {
+    let b = try {
+        s.backends.swap_remove(i)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(b)
+}
+
 pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64) -> Client {
     Client {
         id: fd.to_u64(),
@@ -211,10 +235,13 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64) -> Client {
         synth_pid: 0,
         synth_secret: 0,
         cancel_registered: false,
-        input_buf: std.bytes.Bytes.with_capacity(4096),
-        tls_hs: .None,
-        tls_stream: .None,
+        input_buf: std.bytes.Bytes.new(),
+        tls_hs: Vec.new_linear<Option<tls.io.Handshake>>(),
+        tls_stream: Vec.new_linear<Option<tls.io.Stream>>(),
         tls_pending_write: false,
+        tls_active: false,
+        watch_interest: std.sys.Interest.empty(),
+        watch_registered: false,
     }
 }
 
@@ -226,64 +253,110 @@ pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstr
         relay_back: bloodpool.relay.RelayParser.new(true),
         prepared: bloodpool.prepared.BackendPrepared.new(),
         addr_index: addr_index,
-        tls_hs: .None,
-        tls_stream: .None,
+        tls_hs: Vec.new_linear<Option<tls.io.Handshake>>(),
+        tls_stream: Vec.new_linear<Option<tls.io.Stream>>(),
         tls_pending_write: false,
+        tls_active: false,
+        watch_interest: std.sys.Interest.empty(),
+        watch_registered: false,
     }
+}
+
+fn ensure_stream_slot(mut slots: Vec<Option<tls.io.Stream>>) {
+    if slots.len() == 0 {
+        slots.push_linear(Option<tls.io.Stream>.None)
+    }
+}
+
+fn ensure_hs_slot(mut slots: Vec<Option<tls.io.Handshake>>) {
+    if slots.len() == 0 {
+        slots.push_linear(Option<tls.io.Handshake>.None)
+    }
+}
+
+fn close_stream_slots(move slots: Vec<Option<tls.io.Stream>>) -> bool needs { std.sys.Net } {
+    let closed = false
+    std.Vec.drain_with(move slots, { move x =>
+        match x {
+            .Some(st) => {
+                st.close()
+                closed = true
+            },
+            .None => {},
+        }
+    })
+    closed
+}
+
+fn close_hs_slots(move slots: Vec<Option<tls.io.Handshake>>) -> bool needs { std.sys.Net } {
+    let closed = false
+    std.Vec.drain_with(move slots, { move x =>
+        match x {
+            .Some(hs) => {
+                hs.close()
+                closed = true
+            },
+            .None => {},
+        }
+    })
+    closed
 }
 
 fn close_client_transport(mut c: Client) needs { std.sys.Net } {
-    let st_opt = std.mem.replace(mut c.tls_stream, Option<tls.io.Stream>.None)
-    match st_opt {
-        .Some(st) => {
-            st.close()
-            c.fd = -1
-            return
-        },
-        .None => {},
-    }
-    let hs_opt = std.mem.replace(mut c.tls_hs, Option<tls.io.Handshake>.None)
-    match hs_opt {
-        .Some(hs) => {
-            hs.close()
-            c.fd = -1
-            return
-        },
-        .None => {},
-    }
-    if c.fd >= 0 {
+    c.tls_active = false
+    let streams = std.mem.replace(mut c.tls_stream, Vec.new_linear<Option<tls.io.Stream>>())
+    let hss = std.mem.replace(mut c.tls_hs, Vec.new_linear<Option<tls.io.Handshake>>())
+    let sc = close_stream_slots(move streams)
+    let hc = close_hs_slots(move hss)
+    if !sc && !hc && c.fd >= 0 {
         close_fd(c.fd)
-        c.fd = -1
     }
+    c.fd = -1
 }
 
 fn close_backend_transport(mut b: BackendConn) needs { std.sys.Net } {
-    let st_opt = std.mem.replace(mut b.tls_stream, Option<tls.io.Stream>.None)
-    match st_opt {
-        .Some(st) => {
-            st.close()
-            b.fd = -1
-            return
-        },
-        .None => {},
-    }
-    let hs_opt = std.mem.replace(mut b.tls_hs, Option<tls.io.Handshake>.None)
-    match hs_opt {
-        .Some(hs) => {
-            hs.close()
-            b.fd = -1
-            return
-        },
-        .None => {},
-    }
-    if b.fd >= 0 {
+    b.tls_active = false
+    let streams = std.mem.replace(mut b.tls_stream, Vec.new_linear<Option<tls.io.Stream>>())
+    let hss = std.mem.replace(mut b.tls_hs, Vec.new_linear<Option<tls.io.Handshake>>())
+    let sc = close_stream_slots(move streams)
+    let hc = close_hs_slots(move hss)
+    if !sc && !hc && b.fd >= 0 {
         close_fd(b.fd)
-        b.fd = -1
     }
+    b.fd = -1
+}
+
+fn take_client_stream(mut c: Client) -> Option<tls.io.Stream> {
+    if c.tls_stream.len() == 0 {
+        return Option<tls.io.Stream>.None
+    }
+    std.mem.replace(mut c.tls_stream[0], Option<tls.io.Stream>.None)
+}
+
+fn take_client_hs(mut c: Client) -> Option<tls.io.Handshake> {
+    if c.tls_hs.len() == 0 {
+        return Option<tls.io.Handshake>.None
+    }
+    std.mem.replace(mut c.tls_hs[0], Option<tls.io.Handshake>.None)
+}
+
+fn take_backend_stream(mut b: BackendConn) -> Option<tls.io.Stream> {
+    if b.tls_stream.len() == 0 {
+        return Option<tls.io.Stream>.None
+    }
+    std.mem.replace(mut b.tls_stream[0], Option<tls.io.Stream>.None)
+}
+
+fn take_backend_hs(mut b: BackendConn) -> Option<tls.io.Handshake> {
+    if b.tls_hs.len() == 0 {
+        return Option<tls.io.Handshake>.None
+    }
+    std.mem.replace(mut b.tls_hs[0], Option<tls.io.Handshake>.None)
 }
 
 fn put_client_stream(mut c: Client, move v: Option<tls.io.Stream>) needs { std.sys.Net } {
-    let old = std.mem.replace(mut c.tls_stream, move v)
+    ensure_stream_slot(mut c.tls_stream)
+    let old = std.mem.replace(mut c.tls_stream[0], move v)
     match old {
         .Some(st) => st.close(),
         .None => {},
@@ -291,7 +364,8 @@ fn put_client_stream(mut c: Client, move v: Option<tls.io.Stream>) needs { std.s
 }
 
 fn put_client_hs(mut c: Client, move v: Option<tls.io.Handshake>) needs { std.sys.Net } {
-    let old = std.mem.replace(mut c.tls_hs, move v)
+    ensure_hs_slot(mut c.tls_hs)
+    let old = std.mem.replace(mut c.tls_hs[0], move v)
     match old {
         .Some(hs) => hs.close(),
         .None => {},
@@ -299,7 +373,8 @@ fn put_client_hs(mut c: Client, move v: Option<tls.io.Handshake>) needs { std.sy
 }
 
 fn put_backend_stream(mut b: BackendConn, move v: Option<tls.io.Stream>) needs { std.sys.Net } {
-    let old = std.mem.replace(mut b.tls_stream, move v)
+    ensure_stream_slot(mut b.tls_stream)
+    let old = std.mem.replace(mut b.tls_stream[0], move v)
     match old {
         .Some(st) => st.close(),
         .None => {},
@@ -307,7 +382,8 @@ fn put_backend_stream(mut b: BackendConn, move v: Option<tls.io.Stream>) needs {
 }
 
 fn put_backend_hs(mut b: BackendConn, move v: Option<tls.io.Handshake>) needs { std.sys.Net } {
-    let old = std.mem.replace(mut b.tls_hs, move v)
+    ensure_hs_slot(mut b.tls_hs)
+    let old = std.mem.replace(mut b.tls_hs[0], move v)
     match old {
         .Some(hs) => hs.close(),
         .None => {},
@@ -316,30 +392,18 @@ fn put_backend_hs(mut b: BackendConn, move v: Option<tls.io.Handshake>) needs { 
 
 fn consume_client_conn(move c: Client) needs { std.sys.Net } {
     let Client { fd, tls_stream, tls_hs, .. } = move c
-    let stream_closed = match move tls_stream {
-        .Some(st) => { st.close(); true },
-        .None => false,
-    }
-    let hs_closed = match move tls_hs {
-        .Some(hs) => { hs.close(); true },
-        .None => false,
-    }
-    if !stream_closed && !hs_closed && fd >= 0 {
+    let sc = close_stream_slots(move tls_stream)
+    let hc = close_hs_slots(move tls_hs)
+    if !sc && !hc && fd >= 0 {
         close_fd(fd)
     }
 }
 
 fn consume_backend_conn(move b: BackendConn) needs { std.sys.Net } {
     let BackendConn { fd, tls_stream, tls_hs, .. } = move b
-    let stream_closed = match move tls_stream {
-        .Some(st) => { st.close(); true },
-        .None => false,
-    }
-    let hs_closed = match move tls_hs {
-        .Some(hs) => { hs.close(); true },
-        .None => false,
-    }
-    if !stream_closed && !hs_closed && fd >= 0 {
+    let sc = close_stream_slots(move tls_stream)
+    let hc = close_hs_slots(move tls_hs)
+    if !sc && !hc && fd >= 0 {
         close_fd(fd)
     }
 }
@@ -362,9 +426,12 @@ fn random_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
 }
 
 fn read_client_conn_some(mut c: Client, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net } {
+    if !c.tls_active {
+        return read_some(c.fd, mut into, max_bytes)
+    }
     let got: u64 = 0
     loop {
-        let st_opt = std.mem.replace(mut c.tls_stream, Option<tls.io.Stream>.None)
+        let st_opt = take_client_stream(mut c)
         match st_opt {
             .None => {
                 if got > 0 {
@@ -408,9 +475,12 @@ fn read_client_some(mut s: Server, ci: u64, mut into: std.bytes.Bytes, max_bytes
 }
 
 fn read_backend_conn_some(mut b: BackendConn, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net } {
+    if !b.tls_active {
+        return read_some(b.fd, mut into, max_bytes)
+    }
     let got: u64 = 0
     loop {
-        let st_opt = std.mem.replace(mut b.tls_stream, Option<tls.io.Stream>.None)
+        let st_opt = take_backend_stream(mut b)
         match st_opt {
             .None => {
                 if got > 0 {
@@ -478,6 +548,7 @@ fn start_client_tls(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.sys
     let hs = tls.io.Handshake.server_manual(server, move fd_lin, seed)
     server.close()
     let pw = tls.io.Handshake.wants_write(hs)
+    s.clients[ci].tls_active = true
     put_client_hs(mut s.clients[ci], Option.Some(hs))
     s.clients[ci].tls_pending_write = pw
     s.clients[ci].phase = ClientPhase.Tls
@@ -507,6 +578,7 @@ fn start_upstream_tls(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.s
     let fd_lin = std.os.from_raw(s.backends[bi].fd)
     let hs = tls.io.Handshake.client_manual(client_cfg, move fd_lin, seed, now_ts)
     let pw = tls.io.Handshake.wants_write(hs)
+    s.backends[bi].tls_active = true
     put_backend_hs(mut s.backends[bi], Option.Some(hs))
     s.backends[bi].tls_pending_write = pw
     s.backends[bi].upstream.phase = bloodpool.upstream.Phase.TlsHandshake
@@ -514,7 +586,7 @@ fn start_upstream_tls(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.s
 }
 
 fn advance_client_tls_handshake(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
-    let hs_opt = std.mem.replace(mut s.clients[ci].tls_hs, Option<tls.io.Handshake>.None)
+    let hs_opt = take_client_hs(mut s.clients[ci])
     let .Some(hs) = hs_opt else {
         return
     }
@@ -553,7 +625,7 @@ fn advance_client_tls_handshake(mut s: Server, ci: u64, now: u64) needs { std.sy
 }
 
 fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
-    let hs_opt = std.mem.replace(mut s.backends[bi].tls_hs, Option<tls.io.Handshake>.None)
+    let hs_opt = take_backend_hs(mut s.backends[bi])
     let .Some(hs) = hs_opt else {
         return
     }
@@ -702,8 +774,15 @@ fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
     } else {
         true
     }
-    let write_ok = c.outbox.len() > 0 || c.tls_pending_write
+    let write_ok = c.phase != ClientPhase.Waiting && (c.outbox.len() > 0 || c.tls_pending_write)
     Poll.interest(read_ok, write_ok)
+}
+
+fn same_interest(a: std.sys.Interest, b: std.sys.Interest) -> bool {
+    a.is_empty() == b.is_empty()
+        && a.contains(.Readable) == b.contains(.Readable)
+        && a.contains(.Writable) == b.contains(.Writable)
+        && a.contains(.Edge) == b.contains(.Edge)
 }
 
 pub fn update_client_watch(mut s: Server, ci: u64) needs { std.sys.Poll } {
@@ -713,13 +792,23 @@ pub fn update_client_watch(mut s: Server, ci: u64) needs { std.sys.Poll } {
     let fd = s.clients[ci].fd
     let token = client_token(fd)
     let interest = client_watch_interest(s, s.clients[ci])
-    let _ = set_watch(mut s.poll, fd, token, interest)
+    if !s.clients[ci].watch_registered && interest.is_empty() {
+        return
+    }
+    if s.clients[ci].watch_registered && same_interest(s.clients[ci].watch_interest, interest) {
+        return
+    }
+    let ok = set_watch(mut s.poll, fd, token, interest)
+    if ok {
+        s.clients[ci].watch_interest = interest
+        s.clients[ci].watch_registered = !interest.is_empty()
+    }
 }
 
 fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
     match b.upstream.phase {
         .Connecting => Poll.interest(false, true),
-        .Idle => std.sys.Interest.empty(),
+        .Idle => Poll.interest(true, false),
         .Active => {
             let read_ok = match b.upstream.pool_id {
                 0 => false,
@@ -763,14 +852,40 @@ pub fn update_backend_watch(mut s: Server, bi: u64) needs { std.sys.Poll } {
     let fd = s.backends[bi].fd
     let token = backend_token(fd)
     let interest = backend_watch_interest(s, s.backends[bi])
-    let _ = set_watch(mut s.poll, fd, token, interest)
+    if !s.backends[bi].watch_registered && interest.is_empty() {
+        return
+    }
+    if s.backends[bi].watch_registered && same_interest(s.backends[bi].watch_interest, interest) {
+        return
+    }
+    let ok = set_watch(mut s.poll, fd, token, interest)
+    if ok {
+        s.backends[bi].watch_interest = interest
+        s.backends[bi].watch_registered = !interest.is_empty()
+    }
 }
 
 pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net } {
     if ci >= s.clients.len() {
         return false
     }
-    let st_opt = std.mem.replace(mut s.clients[ci].tls_stream, Option<tls.io.Stream>.None)
+    if !s.clients[ci].tls_active {
+        let fd = s.clients[ci].fd
+        loop {
+            let len = s.clients[ci].outbox.len()
+            if len == 0 {
+                return true
+            }
+            match write_some(fd, s.clients[ci].outbox, 0) {
+                .Moved { n: n } => {
+                    s.clients[ci].outbox.consume(n)
+                },
+                .Blocked => return true,
+                _ => return false,
+            }
+        }
+    }
+    let st_opt = take_client_stream(mut s.clients[ci])
     match st_opt {
         .Some(st0) => {
             let st1 = if s.clients[ci].outbox.len() > 0 {
@@ -823,7 +938,23 @@ pub fn flush_backend(mut s: Server, bi: u64) -> bool needs { std.sys.Net } {
     if bi >= s.backends.len() {
         return false
     }
-    let st_opt = std.mem.replace(mut s.backends[bi].tls_stream, Option<tls.io.Stream>.None)
+    if !s.backends[bi].tls_active {
+        let fd = s.backends[bi].fd
+        loop {
+            let len = s.backends[bi].upstream.outbox.len()
+            if len == 0 {
+                return true
+            }
+            match write_some(fd, s.backends[bi].upstream.outbox, 0) {
+                .Moved { n: n } => {
+                    s.backends[bi].upstream.outbox.consume(n)
+                },
+                .Blocked => return true,
+                _ => return false,
+            }
+        }
+    }
+    let st_opt = take_backend_stream(mut s.backends[bi])
     match st_opt {
         .Some(st0) => {
             let st1 = if s.backends[bi].upstream.outbox.len() > 0 {
@@ -895,11 +1026,13 @@ pub fn close_backend_conn(mut s: Server, backend_id: u64) needs { std.sys.Net, s
         let _ = backend_id
         return
     }
-    let .Some(b) = s.backends.try_remove(idx) else {
+    let .Some(b) = take_backend_at(mut s, idx) else {
         return
     }
     consume_backend_conn(move b)
-    log_event(s, .Debug, "backend closed id=${backend_id}")
+    if log_enabled(s, .Debug) {
+        log_event(s, .Debug, "backend closed id=${backend_id}")
+    }
 }
 
 fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
@@ -942,11 +1075,11 @@ fn remove_cancel_if_registered(mut s: Server, c: Client) {
 }
 
 fn send_client_error_best_effort(mut c: Client, msg: Vec<u8>) needs { std.sys.Net } {
-    if c.tls_hs is .Some(_) {
-        return
-    }
-    if c.tls_stream is .Some(_) {
-        let st_opt = std.mem.replace(mut c.tls_stream, Option<tls.io.Stream>.None)
+    if c.tls_active {
+        if c.phase == ClientPhase.Tls {
+            return
+        }
+        let st_opt = take_client_stream(mut c)
         match st_opt {
             .Some(st0) => {
                 let (st1, flow) = st0.write(msg)
@@ -1006,7 +1139,7 @@ pub fn drop_client(
     if ci >= s.clients.len() {
         return
     }
-    let .Some(c) = s.clients.try_remove(ci) else {
+    let .Some(c) = take_client_at(mut s, ci) else {
         return
     }
     close_client_detached(mut s, move c, force_discard, sqlstate, message, send_error, now)
@@ -1034,7 +1167,7 @@ pub fn close_client_on_disconnect(mut s: Server, ci: u64, now: u64) needs { std.
     if ci >= s.clients.len() {
         return
     }
-    let .Some(c) = s.clients.try_remove(ci) else {
+    let .Some(c) = take_client_at(mut s, ci) else {
         return
     }
     close_client_detached(mut s, move c, false, "", "", false, now)
@@ -1168,10 +1301,10 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
         release_backend(mut s, backend_id, true, now)
         return
     }
-    let .Some(c) = s.clients.try_remove(c_idx) else {
+    let .Some(c) = take_client_at(mut s, c_idx) else {
         return
     }
-    let .Some(b) = s.backends.try_remove(b_idx) else {
+    let .Some(b) = take_backend_at(mut s, b_idx) else {
         s.clients.push(c)
         return
     }
@@ -1200,11 +1333,11 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
     c.backend_id = .Some(backend_id)
     if !pooled {
         b.upstream.push_param_messages(mut c.outbox)
-        c.outbox.push_bytes(bloodpool.protocol.backend_key_data(c.synth_pid, c.synth_secret))
+        bloodpool.protocol.push_backend_key_data(mut c.outbox, c.synth_pid, c.synth_secret)
         if deferred_session {
             c.deferred_session = false
         } else {
-            c.outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+            bloodpool.protocol.push_ready_for_query(mut c.outbox, 'I')
         }
     }
     let feed_event = bloodpool.relay.RelayResult.Ok
@@ -1222,7 +1355,7 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
         let _ = s.pool.discard_backend(backend_id)
         close_backend_conn(mut s, backend_id)
         if feed_event == bloodpool.relay.RelayResult.Terminate {
-            let .Some(early_client) = s.clients.try_remove(new_ci) else {
+            let .Some(early_client) = take_client_at(mut s, new_ci) else {
                 return
             }
             consume_client_conn(move early_client)
@@ -1250,7 +1383,9 @@ fn start_probe_idle(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Ne
     s.backends[idx].upstream.begin_probe(now)
     let _ = flush_backend(mut s, idx)
     update_backend_watch(mut s, idx)
-    log_event(s, .Debug, "probe started backend_id=${backend_id}")
+    if log_enabled(s, .Debug) {
+        log_event(s, .Debug, "probe started backend_id=${backend_id}")
+    }
 }
 
 fn configure_upstream_fd(move fd_lin: std.os.Fd) -> Option<i32> needs { std.sys.Net } {
@@ -1387,7 +1522,7 @@ fn retry_connecting_backend(mut s: Server, backend_id: u64, now: u64) needs { st
     }
 }
 
-pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if s.shutting_down || s.paused {
         return
     }
@@ -1402,6 +1537,9 @@ pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Std
         .ProbeIdle { waiter: w, backend_id: bid } => {
             let _ = w
             start_probe_idle(mut s, bid, now)
+        },
+        .AssignIdle { waiter: w, backend_id: bid } => {
+            assign_backend(mut s, bid, w.client_id, now)
         },
         .ConnectNew { waiter: w, backend_id: bid, evicted_id: ev } => {
             match ev {
@@ -1517,7 +1655,9 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
             s.backends[bi].upstream.begin_probe(now)
             let _ = flush_backend(mut s, bi)
             update_backend_watch(mut s, bi)
-            log_event(s, .Debug, "backend startup complete backend_id=${backend_id}")
+            if log_enabled(s, .Debug) {
+                log_event(s, .Debug, "backend startup complete backend_id=${backend_id}")
+            }
         },
         .ProbeOk => {
             let outcome = s.pool.finish_probe(backend_id, true, now)
@@ -1543,7 +1683,9 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                         },
                         .None => {},
                     }
-                    log_event(s, .Info, "backend ready in pool backend_id=${iid}")
+                    if log_enabled(s, .Info) {
+                        log_event(s, .Info, "backend ready in pool backend_id=${iid}")
+                    }
                 },
                 .Assign { backend_id: aid, waiter: w } => {
                     assign_backend(mut s, aid, w.client_id, now)
@@ -1684,10 +1826,10 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
         close_backend_conn(mut s, backend_id)
         return
     };
-    let .Some(b) = s.backends.try_remove(bi) else {
+    let .Some(b) = take_backend_at(mut s, bi) else {
         return
     };
-    let .Some(c) = s.clients.try_remove(owner_idx) else {
+    let .Some(c) = take_client_at(mut s, owner_idx) else {
         s.backends.push(b)
         return
     };
@@ -1865,13 +2007,8 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                 if s.clients[ci].startup_buf.len() < total {
                     break
                 }
-                let raw = Vec.with_capacity<u8>(total)
-                let view = s.clients[ci].startup_buf.view_of()
-                for j in 0..total {
-                    raw.push(view[j])
-                }
-                s.clients[ci].startup_buf.consume(total)
                 let packet: Option<bloodpool.protocol.StartupPacket> = try {
+                    let raw = s.clients[ci].startup_buf.view_of()[0..total]
                     .Some(bloodpool.protocol.parse_startup_packet(raw)?)
                 } catch {
                     e => {
@@ -1879,6 +2016,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                         return
                     },
                 }
+                s.clients[ci].startup_buf.consume(total)
                 let .Some(pkt) = packet else {
                     return
                 }
@@ -1925,7 +2063,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                         return
                     },
                     .Startup { user: user, database: db_opt, application_name: app_opt, client_encoding: enc_opt, extra: extra_params } => {
-                        if s.cfg.client_tls_mode == "require" && s.clients[ci].tls_stream is .None {
+                        if s.cfg.client_tls_mode == "require" && !s.clients[ci].tls_active {
                             drop_client(mut s, ci, true, "28000", "SSL connection is required", true, now)
                             return
                         }
@@ -1992,7 +2130,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                 }
                                 s.clients[ci].phase = ClientPhase.Password
                                 s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
-                                let challenge: Vec<u8> = if s.cfg.auth_type == "md5" {
+                                if s.cfg.auth_type == "md5" {
                                     let salt_opt = random_bytes_count(4)
                                     let .Some(salt_raw) = salt_opt else {
                                         drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
@@ -2000,13 +2138,12 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                     }
                                     let salt: [u8; 4] = [salt_raw[0], salt_raw[1], salt_raw[2], salt_raw[3]]
                                     s.clients[ci].md5_salt = salt
-                                    bloodpool.protocol.auth_md5(salt)
+                                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_md5(salt))
                                 } else if s.cfg.auth_type == "scram-sha-256" {
-                                    bloodpool.protocol.auth_sasl()
+                                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl())
                                 } else {
-                                    bloodpool.protocol.auth_cleartext()
+                                    bloodpool.protocol.push_auth_cleartext(mut s.clients[ci].outbox)
                                 }
-                                s.clients[ci].outbox.push_bytes(challenge)
                                 let _ = flush_client(mut s, ci)
                                 update_client_watch(mut s, ci)
                                 if log_enabled(s, .Debug) {
@@ -2039,17 +2176,18 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         drop_client(mut s, ci, true, "28P01", "not allowed to access admin database", true, now)
         return
     }
-    let ok = bloodpool.protocol.auth_ok()
     if is_admin_db {
         s.clients[ci].is_admin = true
         s.clients[ci].phase = ClientPhase.Active
         s.clients[ci].backend_id = .None
         s.clients[ci].deadline_ms = 0
-        s.clients[ci].outbox.push_bytes(ok)
-        s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+        bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
+        bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
         let _ = flush_client(mut s, ci)
         update_client_watch(mut s, ci)
-        log_event(s, .Info, "admin client authenticated id=${s.clients[ci].id}")
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "admin client authenticated id=${s.clients[ci].id}")
+        }
         return
     }
     if s.cfg.pool_mode == "session" && s.paused {
@@ -2057,24 +2195,25 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         s.clients[ci].phase = ClientPhase.Active
         s.clients[ci].backend_id = .None
         s.clients[ci].deadline_ms = 0
-        s.clients[ci].outbox.push_bytes(ok)
-        s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+        bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
+        bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
         let _ = flush_client(mut s, ci)
         update_client_watch(mut s, ci)
-        log_event(s, .Info, "client authenticated while paused id=${s.clients[ci].id}")
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "client authenticated while paused id=${s.clients[ci].id}")
+        }
         return
     }
     let uid = fnv1a64(s.clients[ci].user_name)
     let did = fnv1a64(s.clients[ci].database)
     let key = bloodpool.pool.PoolKey { user_id: uid, database_id: did }
     s.clients[ci].key = key
-    s.clients[ci].outbox.push_bytes(ok)
+    bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
     if s.cfg.pool_mode == "session" {
         s.clients[ci].phase = ClientPhase.Waiting
         s.clients[ci].deadline_ms = 0
-        let _ = flush_client(mut s, ci)
-        update_client_watch(mut s, ci)
         let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
+        update_client_watch(mut s, ci)
         if log_enabled(s, .Info) {
             log_event(s, .Info, "client authenticated and queued id=${s.clients[ci].id}")
         }
@@ -2082,10 +2221,12 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         s.clients[ci].phase = ClientPhase.Active
         s.clients[ci].backend_id = .None
         s.clients[ci].deadline_ms = 0
-        s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+        bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
         let _ = flush_client(mut s, ci)
         update_client_watch(mut s, ci)
-        log_event(s, .Info, "client authenticated in ${s.cfg.pool_mode} pool id=${s.clients[ci].id}")
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "client authenticated in ${s.cfg.pool_mode} pool id=${s.clients[ci].id}")
+        }
     }
 }
 
@@ -2322,10 +2463,10 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
         drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
         return
     };
-    let .Some(c) = s.clients.try_remove(ci) else {
+    let .Some(c) = take_client_at(mut s, ci) else {
         return
     };
-    let .Some(b) = s.backends.try_remove(bi) else {
+    let .Some(b) = take_backend_at(mut s, bi) else {
         s.clients.push(c)
         return
     };
@@ -2687,7 +2828,7 @@ fn force_shutdown(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, s
         drop_client(mut s, 0, true, "57P01", "terminating connection due to administrator command", true, now)
     }
     while s.backends.len() > 0 {
-        let .Some(b) = s.backends.try_remove(0) else {
+        let .Some(b) = take_backend_at(mut s, 0) else {
             break
         }
         consume_backend_conn(move b)
@@ -2864,7 +3005,7 @@ fn accept_metrics(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 
 fn cleanup_server(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
     while s.clients.len() > 0 {
-        let .Some(c) = s.clients.try_remove(0) else {
+        let .Some(c) = take_client_at(mut s, 0) else {
             break
         }
         if c.cancel_registered {
@@ -2873,7 +3014,7 @@ fn cleanup_server(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
         consume_client_conn(move c)
     }
     while s.backends.len() > 0 {
-        let .Some(b) = s.backends.try_remove(0) else {
+        let .Some(b) = take_backend_at(mut s, 0) else {
             break
         }
         consume_backend_conn(move b)

@@ -306,16 +306,28 @@ priv fn typed_message(tag: u8, payload: std.bytes.Bytes) -> Vec<u8> {
     out.into_vec()
 }
 
+pub fn push_auth_ok(mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be(8)
+    out.push_u32_be(0)
+}
+
 pub fn auth_ok() -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(4)
-    payload.push_u32_be(0)
-    typed_message('R', payload)
+    let out = std.bytes.Bytes.with_capacity(9)
+    push_auth_ok(mut out)
+    out.into_vec()
+}
+
+pub fn push_auth_cleartext(mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be(8)
+    out.push_u32_be(3)
 }
 
 pub fn auth_cleartext() -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(4)
-    payload.push_u32_be(3)
-    typed_message('R', payload)
+    let out = std.bytes.Bytes.with_capacity(9)
+    push_auth_cleartext(mut out)
+    out.into_vec()
 }
 
 pub fn auth_md5(salt: [u8]) -> Vec<u8> {
@@ -451,24 +463,42 @@ pub fn parameter_status(name: str, value: str) -> Vec<u8> {
     typed_message('S', payload)
 }
 
+pub fn push_backend_key_data(mut out: std.bytes.Bytes, pid: u32, secret: u32) {
+    out.push_byte('K')
+    out.push_u32_be(12)
+    out.push_u32_be(pid)
+    out.push_u32_be(secret)
+}
+
 pub fn backend_key_data(pid: u32, secret: u32) -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(8)
-    payload.push_u32_be(pid)
-    payload.push_u32_be(secret)
-    typed_message('K', payload)
+    let out = std.bytes.Bytes.with_capacity(13)
+    push_backend_key_data(mut out, pid, secret)
+    out.into_vec()
+}
+
+pub fn push_ready_for_query(mut out: std.bytes.Bytes, status: u8) {
+    out.push_byte('Z')
+    out.push_u32_be(5)
+    out.push_byte(status)
 }
 
 pub fn ready_for_query(status: u8) -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(1)
-    payload.push_byte(status)
-    typed_message('Z', payload)
+    let out = std.bytes.Bytes.with_capacity(6)
+    push_ready_for_query(mut out, status)
+    out.into_vec()
+}
+
+pub fn push_query_message(mut out: std.bytes.Bytes, sql: str) {
+    out.push_byte('Q')
+    out.push_u32_be((sql.len() + 5).to_u32())
+    out.push_str(sql)
+    out.push_byte(0)
 }
 
 pub fn query_message(sql: str) -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(sql.len() + 1)
-    payload.push_str(sql)
-    payload.push_byte(0)
-    typed_message('Q', payload)
+    let out = std.bytes.Bytes.with_capacity(sql.len() + 6)
+    push_query_message(mut out, sql)
+    out.into_vec()
 }
 
 pub fn extended_query_with_one_param(sql: str, param: str) -> Vec<u8> {

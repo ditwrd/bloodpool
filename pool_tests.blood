@@ -200,12 +200,12 @@ test "relay parameter status and notification do not change pending" {
     assert r.is_clean()
 }
 
-test "relay reset statements are distinct constants" {
-    let one = bloodpool.pool.reset_statement_one()
-    let two = bloodpool.pool.reset_statement_two()
-    assert one == "DISCARD ALL"
-    assert two == "SET application_name = 'bloodpool'"
-    assert one != two
+test "relay reset statement resets session state and brands backend" {
+    let stmt = bloodpool.pool.reset_statement()
+    assert stmt.starts_with("SET SESSION AUTHORIZATION DEFAULT; RESET ALL; DEALLOCATE ALL;")
+    assert stmt.contains("DISCARD TEMP")
+    assert stmt.ends_with("SET application_name = 'bloodpool'")
+    assert !stmt.contains("DISCARD ALL")
 }
 
 test "pool basic accounting and backend lookup" {
@@ -414,7 +414,7 @@ test "pool expire waiters removes expired in fifo order" {
     assert match p3.head_waiter() { .Some(h) => h == c, .None => false }
 }
 
-test "pool reuses matching idle backend with probe idle" {
+test "pool reuses fresh idle backend directly and probes stale idle" {
     let p = new_pool(2, 2, 100, 1000)
     let _ = p.enqueue_waiter(1, k(7, 8), 100)
     let o1 = p.try_prepare_head(100)
@@ -430,20 +430,38 @@ test "pool reuses matching idle backend with probe idle" {
     let w2 = p.enqueue_waiter(2, k(7, 8), 500)
     let o2 = p.try_prepare_head(500)
     assert match o2 {
-        .ProbeIdle { waiter: waiter, backend_id: backend_id } => waiter == w2 && backend_id == 1
+        .AssignIdle { waiter: waiter, backend_id: backend_id } => waiter == w2 && backend_id == 1
         _ => false
     }
     assert p.total() == 1
     assert p.count_key(k(7, 8)) == 1
     assert match p.backend(1) {
-        .Some(b) => b.state is .Probing && b.owner_client == 2 && b.last_used_ms == 500
+        .Some(b) => b.state is .Active && b.owner_client == 2 && b.last_used_ms == 500 && b.idle_since_ms == 0
         .None => false
     }
-    assert match p.head_waiter() { .Some(h) => h == w2, .None => false }
-    let assigned = p.take_assigned_waiter(1, 510)
-    assert match assigned { .Some(w) => w == w2, .None => false }
+    assert p.head_waiter() is .None
+
+    let b2 = p.begin_release(1, true, false, 510)
+    assert match b2 { .ResetBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    let f2 = p.finish_reset(1, true, false, 520)
+    assert match f2 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+
+    let stale_now = 520 + bloodpool.pool.SERVER_CHECK_DELAY_MS
+    let w3 = p.enqueue_waiter(3, k(7, 8), stale_now)
+    let o3 = p.try_prepare_head(stale_now)
+    assert match o3 {
+        .ProbeIdle { waiter: waiter, backend_id: backend_id } => waiter == w3 && backend_id == 1
+        _ => false
+    }
     assert match p.backend(1) {
-        .Some(b) => b.state is .Active && b.owner_client == 2 && b.last_used_ms == 510
+        .Some(b) => b.state is .Probing && b.owner_client == 3 && b.last_used_ms == stale_now
+        .None => false
+    }
+    assert match p.head_waiter() { .Some(h) => h == w3, .None => false }
+    let assigned = p.take_assigned_waiter(1, stale_now + 10)
+    assert match assigned { .Some(w) => w == w3, .None => false }
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Active && b.owner_client == 3 && b.last_used_ms == stale_now + 10
         .None => false
     }
     assert p.head_waiter() is .None
@@ -486,23 +504,24 @@ test "pool reset does not steal waiter with pending probe" {
     let fr1 = p.finish_reset(1, true, false, 60)
     assert match fr1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
 
-    let w3 = p.enqueue_waiter(3, k(1, 1), 70)
+    let stale_now = 60 + bloodpool.pool.SERVER_CHECK_DELAY_MS
+    let w3 = p.enqueue_waiter(3, k(1, 1), stale_now)
     assert !p.head_has_pending_backend()
-    let o3 = p.try_prepare_head(70)
+    let o3 = p.try_prepare_head(stale_now)
     assert match o3 {
         .ProbeIdle { waiter: waiter, backend_id: backend_id } => waiter == w3 && backend_id == 1
         _ => false
     }
     assert p.head_has_pending_backend()
 
-    let rel2 = p.begin_release(2, true, false, 80)
+    let rel2 = p.begin_release(2, true, false, stale_now + 10)
     assert match rel2 { .ResetBackend { backend_id: backend_id } => backend_id == 2, _ => false }
     assert p.head_has_pending_backend()
-    let fr2 = p.finish_reset(2, true, false, 90)
+    let fr2 = p.finish_reset(2, true, false, stale_now + 20)
     assert match fr2 { .Idle { backend_id: backend_id } => backend_id == 2, _ => false }
     assert match p.head_waiter() { .Some(h) => h == w3, .None => false }
 
-    let r3 = p.finish_probe(1, true, 100)
+    let r3 = p.finish_probe(1, true, stale_now + 40)
     assert match r3 { .Ready { waiter: waiter, backend_id: backend_id } => waiter == w3 && backend_id == 1, _ => false }
     assert p.head_waiter() is .None
     assert match p.backend(2) { .Some(b) => b.state is .Idle, .None => false }

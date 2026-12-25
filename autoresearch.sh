@@ -4,7 +4,10 @@ IFS=$'\n\t'
 
 # Canonical benchmark harness for the performance-parity phase.
 # Primary metric: perf_ratio (higher is better), the weaker of Bloodpool's
-# steady and connection-churn TPS ratios against the best of PgBouncer/PgCat.
+# steady and connection-churn per-round TPS ratios against PgBouncer and PgCat.
+# Each round runs all three poolers close together in rotating order, so the
+# median of paired per-round ratios cancels host-load drift. A pooler comparison
+# uses the lower of its two median competitor ratios (the hardest competitor).
 # Secondary metrics: feature_score (gated at 100), steady/churn ratios and raw TPS.
 # Deterministic workload: fixed pgbench parameters, fresh PostgreSQL data dir,
 # local Docker images only, no network/time-of-day inputs.
@@ -73,11 +76,34 @@ EOF
   chmod 600 "${CERT_DIR}/server.key" "${CERT_DIR}/ca.key"
 }
 
+resolve_toolchain() {
+  if ! command -v clang >/dev/null 2>&1; then
+    local clang_bin
+    for clang_bin in "$HOME"/.local/share/mise/installs/clang/*/bin/clang; do
+      if [[ -x "$clang_bin" ]]; then
+        export PATH="$(dirname "$clang_bin"):$PATH"
+        export BLOOD_CC="$clang_bin"
+        break
+      fi
+    done
+  fi
+  if ! command -v blood >/dev/null 2>&1; then
+    local blood_bin
+    for blood_bin in "$HOME"/.local/share/mise/installs/github-anomalyco-blood/*/blood; do
+      if [[ -x "$blood_bin" ]]; then
+        export PATH="$(dirname "$blood_bin"):$PATH"
+        break
+      fi
+    done
+  fi
+}
+
 run_blood() {
+  resolve_toolchain
   if command -v blood >/dev/null 2>&1; then
     blood "$@"
   else
-    mise exec -- blood "$@"
+    MISE_AUTO_INSTALL=0 mise exec -- blood "$@"
   fi
 }
 
@@ -158,7 +184,7 @@ run_performance_benchmark() {
   POOLER_BIN="$POOLER_BIN" \
   scripts/compare-poolers.sh \
     --poolers bloodpool,pgbouncer,pgcat \
-    --runs 5 \
+    --runs 7 \
     --duration 3 \
     --warmup 1 \
     --scale 1 \
@@ -195,32 +221,105 @@ emit_perf_metrics() {
       }
       return (vals[count / 2] + vals[count / 2 + 1]) / 2
     }
+    function tps_median(target, workload, count,    i, j, t) {
+      for (i = 1; i <= count; i++) {
+        vals[i] = tps[target SUBSEP workload SUBSEP i] + 0
+      }
+      for (i = 2; i <= count; i++) {
+        t = vals[i]
+        j = i - 1
+        while (j >= 1 && vals[j] > t) {
+          vals[j + 1] = vals[j]
+          j--
+        }
+        vals[j + 1] = t
+      }
+      if (count % 2 == 1) {
+        return vals[(count + 1) / 2]
+      }
+      return (vals[count / 2] + vals[count / 2 + 1]) / 2
+    }
     /^#/ || $1 == "target" || NF == 0 { next }
     {
-      key = $1 SUBSEP $2
-      idx = ++count[key]
-      data[key, idx] = $4
+      tps[$1 SUBSEP $2 SUBSEP $3] = $4 + 0
+      seen_count[$1 SUBSEP $2]++
     }
     END {
-      b_steady = median("bloodpool" SUBSEP "steady", count["bloodpool" SUBSEP "steady"])
-      pgb_steady = median("pgbouncer" SUBSEP "steady", count["pgbouncer" SUBSEP "steady"])
-      pgc_steady = median("pgcat" SUBSEP "steady", count["pgcat" SUBSEP "steady"])
-      b_churn = median("bloodpool" SUBSEP "churn", count["bloodpool" SUBSEP "churn"])
-      pgb_churn = median("pgbouncer" SUBSEP "churn", count["pgbouncer" SUBSEP "churn"])
-      pgc_churn = median("pgcat" SUBSEP "churn", count["pgcat" SUBSEP "churn"])
-      best_steady = (pgb_steady > pgc_steady ? pgb_steady : pgc_steady)
-      best_churn = (pgb_churn > pgc_churn ? pgb_churn : pgc_churn)
-      steady_ratio = (best_steady > 0 ? b_steady / best_steady : 0)
-      churn_ratio = (best_churn > 0 ? b_churn / best_churn : 0)
+      ws[1] = "steady"
+      ws[2] = "churn"
+      targets[1] = "bloodpool"
+      targets[2] = "pgbouncer"
+      targets[3] = "pgcat"
+      for (ti = 1; ti <= 3; ti++) {
+        t = targets[ti]
+        for (wi = 1; wi <= 2; wi++) {
+          w = ws[wi]
+          n = seen_count[t SUBSEP w]
+          if (n < 5) {
+            printf "[autoresearch] missing benchmark samples for %s/%s\n", t, w > "/dev/stderr"
+            exit 1
+          }
+          if (ti == 1) {
+            if (w == "steady") steady_n = n
+            else churn_n = n
+          } else if (n != (w == "steady" ? steady_n : churn_n)) {
+            printf "[autoresearch] unequal sample counts for %s/%s\n", t, w > "/dev/stderr"
+            exit 1
+          }
+        }
+      }
+      for (wi = 1; wi <= 2; wi++) {
+        w = ws[wi]
+        n = (w == "steady" ? steady_n : churn_n)
+        for (r = 1; r <= n; r++) {
+          b = tps["bloodpool" SUBSEP w SUBSEP r]
+          pgb = tps["pgbouncer" SUBSEP w SUBSEP r]
+          pgc = tps["pgcat" SUBSEP w SUBSEP r]
+          if (!(b > 0) || !(pgb > 0) || !(pgc > 0)) {
+            printf "[autoresearch] invalid TPS sample in %s round %d\n", w, r > "/dev/stderr"
+            exit 1
+          }
+          data[w "-pgb", r] = b / pgb
+          data[w "-pgc", r] = b / pgc
+        }
+        vs_pgb = median(w "-pgb", n)
+        vs_pgc = median(w "-pgc", n)
+        ratio = (vs_pgb < vs_pgc ? vs_pgb : vs_pgc)
+        if (w == "steady") {
+          steady_ratio = ratio
+          steady_vs_pgb = vs_pgb
+          steady_vs_pgc = vs_pgc
+        } else {
+          churn_ratio = ratio
+          churn_vs_pgb = vs_pgb
+          churn_vs_pgc = vs_pgc
+        }
+        med_b = tps_median("bloodpool", w, n)
+        med_pgb = tps_median("pgbouncer", w, n)
+        med_pgc = tps_median("pgcat", w, n)
+        if (w == "steady") {
+          b_steady = med_b
+          pgb_steady = med_pgb
+          pgc_steady = med_pgc
+        } else {
+          b_churn = med_b
+          pgb_churn = med_pgb
+          pgc_churn = med_pgc
+        }
+      }
       perf_ratio = (steady_ratio < churn_ratio ? steady_ratio : churn_ratio)
       printf "METRIC bloodpool_steady_tps=%.3f\n", b_steady
       printf "METRIC pgbouncer_steady_tps=%.3f\n", pgb_steady
       printf "METRIC pgcat_steady_tps=%.3f\n", pgc_steady
       printf "METRIC perf_steady_ratio=%.4f\n", steady_ratio
+      printf "METRIC perf_steady_vs_pgbouncer=%.4f\n", steady_vs_pgb
+      printf "METRIC perf_steady_vs_pgcat=%.4f\n", steady_vs_pgc
       printf "METRIC bloodpool_churn_tps=%.3f\n", b_churn
       printf "METRIC pgbouncer_churn_tps=%.3f\n", pgb_churn
       printf "METRIC pgcat_churn_tps=%.3f\n", pgc_churn
       printf "METRIC perf_churn_ratio=%.4f\n", churn_ratio
+      printf "METRIC perf_churn_vs_pgbouncer=%.4f\n", churn_vs_pgb
+      printf "METRIC perf_churn_vs_pgcat=%.4f\n", churn_vs_pgc
       printf "METRIC perf_ratio=%.4f\n", perf_ratio
     }
   ' "$results"

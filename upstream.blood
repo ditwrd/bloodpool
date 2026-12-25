@@ -58,6 +58,9 @@ pub fn ParamCache.set(mut c: ParamCache, name: str, value: str) -> bool {
     }
     for i in 0..c.entries.len() {
         if c.entries[i].0 == name {
+            if c.entries[i].1 == value {
+                return true
+            }
             let old = c.entries[i].0.len() + c.entries[i].1.len()
             let next_total = c.total_bytes - old + add_bytes
             if next_total > PARAM_MAX_BYTES {
@@ -200,7 +203,6 @@ pub struct Upstream {
     pub deadline_ms: u64,
     pub timeout_ms: u64,
     pub request_pending: bool,
-    pub reset_ready_seen: u64,
 }
 
 pub fn Upstream.new(
@@ -240,7 +242,6 @@ pub fn Upstream.new(
         deadline_ms: now_ms + timeout_ms,
         timeout_ms,
         request_pending: false,
-        reset_ready_seen: 0,
     }
 }
 
@@ -272,7 +273,6 @@ pub fn Upstream.placeholder() -> Upstream {
         deadline_ms: 0,
         timeout_ms: 0,
         request_pending: false,
-        reset_ready_seen: 0,
     }
 }
 
@@ -297,20 +297,15 @@ pub fn Upstream.begin_probe(mut u: Upstream, now_ms: u64) {
     u.inbox.clear()
     u.outbox.clear()
     u.deadline_ms = now_ms + u.timeout_ms
-    let msg = bloodpool.protocol.query_message("")
-    u.outbox.push_bytes(msg)
+    bloodpool.protocol.push_query_message(mut u.outbox, "")
 }
 
 pub fn Upstream.begin_reset(mut u: Upstream, now_ms: u64) {
     u.phase = Phase.Reset
-    u.reset_ready_seen = 0
     u.inbox.clear()
     u.outbox.clear()
     u.deadline_ms = now_ms + u.timeout_ms
-    let first = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_one())
-    let second = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_two())
-    u.outbox.push_bytes(first)
-    u.outbox.push_bytes(second)
+    bloodpool.protocol.push_query_message(mut u.outbox, bloodpool.pool.reset_statement())
 }
 
 pub fn Upstream.enter_idle(mut u: Upstream) {
@@ -491,51 +486,6 @@ priv fn handle_startup_frame(mut u: Upstream, tag: u8, payload: [u8], now_ms: u6
     .Fatal
 }
 
-priv fn handle_probe_frame(mut u: Upstream, tag: u8, payload: [u8]) -> ControlEvent {
-    if tag == 'Z' {
-        if payload.len() != 1 || payload[0] != 'I' {
-            return .ProbeFailed
-        }
-        return .ProbeOk
-    }
-    if tag == 'S' {
-        if !u.update_param(payload) {
-            return .ProbeFailed
-        }
-        return .None
-    }
-    if tag == 'N' {
-        return .None
-    }
-    if tag == 'I' || tag == 'C' {
-        return .None
-    }
-    .ProbeFailed
-}
-
-priv fn handle_reset_frame(mut u: Upstream, tag: u8, payload: [u8]) -> ControlEvent {
-    if tag == 'Z' {
-        if payload.len() != 1 || payload[0] != 'I' {
-            return .ResetFailed
-        }
-        u.reset_ready_seen += 1
-        if u.reset_ready_seen < 2 {
-            return .None
-        }
-        return .ResetOk
-    }
-    if tag == 'S' {
-        if !u.update_param(payload) {
-            return .ResetFailed
-        }
-        return .None
-    }
-    if tag == 'N' || tag == 'C' || tag == 'I' {
-        return .None
-    }
-    .ResetFailed
-}
-
 pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> ControlEvent needs { std.sys.Random } {
     if u.phase == Phase.Connecting || u.phase == Phase.TlsRequest || u.phase == Phase.TlsHandshake || u.phase == Phase.Idle || u.phase == Phase.Active {
         return .Fatal
@@ -565,29 +515,84 @@ pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> Contro
         if u.inbox.len() < total {
             return .None
         }
-        let frame_view = u.inbox.view_of()
-        let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
-        for i in 0..payload_len {
-            payload.push(frame_view[5 + i])
-        }
-        u.inbox.consume(total)
-        let event = if u.phase == Phase.Startup {
-            handle_startup_frame(mut u, tag, payload, now_ms)
-        } else if u.phase == Phase.Probe {
-            handle_probe_frame(mut u, tag, payload)
-        } else if u.phase == Phase.Reset {
-            handle_reset_frame(mut u, tag, payload)
-        } else {
-            ControlEvent.Fatal
-        }
-        if event != .None {
-            if event == .Fatal || event == .ProbeFailed || event == .ResetFailed {
+        let phase = u.phase
+        if phase == Phase.Startup {
+            let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+            for i in 0..payload_len {
+                payload.push(view[5 + i])
+            }
+            u.inbox.consume(total)
+            let event = handle_startup_frame(mut u, tag, payload, now_ms)
+            if event != .None {
+                if event == .Fatal {
+                    return event
+                }
+                if u.inbox.len() != 0 {
+                    return ControlEvent.Fatal
+                }
                 return event
             }
-            if u.inbox.len() != 0 {
-                return ControlEvent.Fatal
+        } else if phase == Phase.Probe {
+            if tag == 'Z' {
+                let ready = payload_len == 1 && view[5] == 'I'
+                u.inbox.consume(total)
+                if !ready {
+                    return .ProbeFailed
+                }
+                if u.inbox.len() != 0 {
+                    return ControlEvent.Fatal
+                }
+                return .ProbeOk
             }
-            return event
+            if tag == 'S' {
+                let pair = parse_parameter_status(view[5..5 + payload_len])
+                u.inbox.consume(total)
+                match pair {
+                    .Some(p) => {
+                        if !u.params.set(p.0, p.1) {
+                            return .ProbeFailed
+                        }
+                    },
+                    .None => return .ProbeFailed,
+                }
+            } else if tag == 'N' || tag == 'I' || tag == 'C' {
+                u.inbox.consume(total)
+            } else {
+                return .ProbeFailed
+            }
+        } else if phase == Phase.Reset {
+            if tag == 'Z' {
+                let ready = payload_len == 1 && view[5] == 'I'
+                u.inbox.consume(total)
+                if !ready {
+                    return .ResetFailed
+                }
+                if u.inbox.len() != 0 {
+                    return ControlEvent.Fatal
+                }
+                return .ResetOk
+            } else if tag == 'S' {
+                let pair = parse_parameter_status(view[5..5 + payload_len])
+                u.inbox.consume(total)
+                match pair {
+                    .Some(p) => {
+                        // The combined reset clears then restores application_name.
+                        let transient_app = p.0 == "application_name" && p.1.is_empty()
+                        if !transient_app {
+                            if !u.params.set(p.0, p.1) {
+                                return .ResetFailed
+                            }
+                        }
+                    },
+                    .None => return .ResetFailed,
+                }
+            } else if tag == 'N' || tag == 'I' || tag == 'C' || tag == 'T' || tag == 'D' {
+                u.inbox.consume(total)
+            } else {
+                return .ResetFailed
+            }
+        } else {
+            return .Fatal
         }
     }
 }
