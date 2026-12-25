@@ -1,0 +1,993 @@
+namespace bloodpool.pool_tests
+
+priv fn k(user_id: u64, database_id: u64) -> bloodpool.pool.PoolKey {
+    bloodpool.pool.PoolKey { user_id: user_id, database_id: database_id }
+}
+
+priv fn new_pool(max_conns: u64, pool_size: u64, wait_timeout: u64, idle_timeout: u64) -> bloodpool.pool.PoolState {
+    bloodpool.pool.PoolState.new(max_conns, pool_size, wait_timeout, idle_timeout)
+}
+
+priv fn some_is(value: Option<u64>, want: u64) -> bool {
+    match value {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+test "relay new state starts empty and is not clean" {
+    let r = bloodpool.pool.RelayState.new()
+    assert r.pending == 0
+    assert !r.extended_dirty
+    assert !r.copy_active
+    assert r.last_ready_status == 0
+    assert !r.dirty
+    assert !r.is_clean()
+}
+
+test "relay simple query ready idle is clean" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('Q')
+    assert r.pending == 1
+    assert !r.is_clean()
+    r.on_backend_ready('I')
+    assert r.pending == 0
+    assert r.last_ready_status == 'I'
+    assert !r.dirty
+    assert r.is_clean()
+}
+
+test "relay ready transaction is not clean" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('Q')
+    r.on_backend_ready('T')
+    assert r.pending == 0
+    assert r.last_ready_status == 'T'
+    assert !r.is_clean()
+}
+
+test "relay unmatched ready dirties" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_backend_ready('I')
+    assert r.pending == 0
+    assert r.last_ready_status == 'I'
+    assert r.dirty
+    assert !r.is_clean()
+}
+
+test "relay sync clears extended dirty and counts pending" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('P')
+    assert r.extended_dirty
+    assert r.pending == 0
+    r.on_frontend_tag('S')
+    assert !r.extended_dirty
+    assert r.pending == 1
+    r.on_frontend_tag('S')
+    assert r.pending == 2
+    r.on_backend_ready('I')
+    assert r.pending == 1
+    assert !r.is_clean()
+    r.on_backend_ready('I')
+    assert r.pending == 0
+    assert r.is_clean()
+}
+
+test "relay extended cycle through sync ready idle is clean" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('P')
+    r.on_frontend_tag('B')
+    r.on_frontend_tag('D')
+    r.on_frontend_tag('E')
+    assert r.extended_dirty
+    assert r.pending == 0
+    r.on_frontend_tag('S')
+    assert !r.extended_dirty
+    assert r.pending == 1
+    r.on_backend_tag('1')
+    r.on_backend_tag('2')
+    r.on_backend_tag('T')
+    r.on_backend_tag('C')
+    r.on_backend_tag('S')
+    r.on_backend_tag('A')
+    r.on_backend_tag('N')
+    assert r.pending == 1
+    assert !r.dirty
+    r.on_backend_ready('I')
+    assert r.pending == 0
+    assert r.is_clean()
+}
+
+test "relay query while extended dirty marks dirty" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('P')
+    r.on_frontend_tag('Q')
+    assert r.extended_dirty
+    assert r.dirty
+    assert r.pending == 1
+    r.on_frontend_tag('S')
+    assert !r.extended_dirty
+    assert r.pending == 2
+    r.on_backend_ready('I')
+    r.on_backend_ready('I')
+    assert r.pending == 0
+    assert r.dirty
+    assert !r.is_clean()
+}
+
+test "relay copy in and copy out active cleared by ready" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('Q')
+    r.on_backend_tag('G')
+    assert r.copy_active
+    assert !r.dirty
+    assert r.pending == 1
+    r.on_backend_tag('d')
+    assert r.copy_active
+    r.on_backend_ready('I')
+    assert !r.copy_active
+    assert r.is_clean()
+
+    let r2 = bloodpool.pool.RelayState.new()
+    r2.on_frontend_tag('Q')
+    r2.on_backend_tag('H')
+    assert r2.copy_active
+    r2.on_backend_ready('I')
+    assert !r2.copy_active
+    assert r2.is_clean()
+}
+
+test "relay query during copy active marks dirty" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('Q')
+    r.on_backend_tag('G')
+    assert r.copy_active
+    assert !r.dirty
+    r.on_frontend_tag('Q')
+    assert r.dirty
+    assert r.pending == 2
+    r.on_backend_ready('I')
+    r.on_backend_ready('I')
+    assert r.pending == 0
+    assert !r.copy_active
+    assert !r.is_clean()
+}
+
+test "relay copy both marks dirty and active" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_backend_tag('W')
+    assert r.dirty
+    assert r.copy_active
+    assert !r.is_clean()
+}
+
+test "relay terminate is allowed and unknown tags dirty" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('Q')
+    r.on_backend_ready('I')
+    assert r.is_clean()
+    r.on_frontend_tag('X')
+    assert r.is_clean()
+    assert r.pending == 0
+    assert !r.dirty
+
+    let rf = bloodpool.pool.RelayState.new()
+    rf.on_frontend_tag('?')
+    assert rf.dirty
+    assert rf.pending == 0
+
+    let rb = bloodpool.pool.RelayState.new()
+    rb.on_backend_tag('?')
+    assert rb.dirty
+
+    let rz = bloodpool.pool.RelayState.new()
+    rz.on_backend_tag('Z')
+    assert rz.dirty
+}
+
+test "relay parameter status and notification do not change pending" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('Q')
+    assert r.pending == 1
+    r.on_backend_tag('S')
+    r.on_backend_tag('A')
+    r.on_backend_tag('N')
+    r.on_backend_tag('E')
+    assert r.pending == 1
+    assert !r.dirty
+    r.on_backend_ready('I')
+    assert r.pending == 0
+    assert r.is_clean()
+}
+
+test "relay reset statements are distinct constants" {
+    let one = bloodpool.pool.reset_statement_one()
+    let two = bloodpool.pool.reset_statement_two()
+    assert one == "DISCARD ALL"
+    assert two == "SET application_name = 'bloodpool'"
+    assert one != two
+}
+
+test "pool basic accounting and backend lookup" {
+    let p = new_pool(2, 2, 100, 1000)
+    assert p.total() == 0
+    assert p.count_key(k(1, 2)) == 0
+    assert p.head_waiter() is .None
+    assert p.backend(1) is .None
+    assert !some_is(p.backend_index(1), 0)
+
+    let w1 = p.enqueue_waiter(10, k(1, 2), 100)
+    assert w1.id == 1
+    assert w1.client_id == 10
+    assert w1.key == k(1, 2)
+    assert w1.enqueued_ms == 100
+    assert w1.deadline_ms == 200
+    assert match p.head_waiter() { .Some(h) => h == w1, .None => false }
+    assert p.total() == 0
+
+    let o1 = p.try_prepare_head(150)
+    assert match o1 {
+        .ConnectNew { waiter: waiter, backend_id: backend_id, evicted_id: evicted_id } => waiter == w1 && backend_id == 1 && evicted_id is .None
+        _ => false
+    }
+    assert p.total() == 1
+    assert p.count_key(k(1, 2)) == 1
+    assert some_is(p.backend_index(1), 0)
+    assert match p.backend(1) {
+        .Some(b) => b.id == 1 && b.key == k(1, 2) && b.state is .Connecting && b.owner_client == 10 && b.last_used_ms == 150 && b.idle_since_ms == 0 && !b.discard_on_release
+        .None => false
+    }
+    assert match p.head_waiter() { .Some(h) => h == w1, .None => false }
+    assert p.backend(99) is .None
+
+    assert p.mark_probing(1)
+    assert !p.mark_probing(1)
+    assert match p.backend(1) { .Some(b) => b.state is .Probing, .None => false }
+    let ready = p.finish_probe(1, true, 200)
+    assert match ready {
+        .Ready { waiter: waiter, backend_id: backend_id } => waiter == w1 && backend_id == 1
+        _ => false
+    }
+    assert p.head_waiter() is .None
+    assert p.total() == 1
+    assert p.count_key(k(1, 2)) == 1
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Active && b.owner_client == 10 && b.last_used_ms == 200 && !b.discard_on_release
+        .None => false
+    }
+    let w2 = p.enqueue_waiter(11, k(1, 2), 300)
+    assert w2.id == 2
+    assert w2.deadline_ms == 400
+    assert p.count_key(k(1, 2)) == 1
+}
+
+test "pool total and key counts include every backend state" {
+    let p = new_pool(5, 5, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    assert p.remove_waiter(1)
+    assert p.total() == 1
+    assert p.count_key(k(1, 1)) == 1
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 20)
+    let o2 = p.try_prepare_head(20)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    assert p.mark_probing(2)
+    assert p.remove_waiter(2)
+    assert p.total() == 2
+    assert p.count_key(k(2, 2)) == 1
+
+    let _ = p.enqueue_waiter(3, k(3, 3), 30)
+    let o3 = p.try_prepare_head(30)
+    assert match o3 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 3, _ => false }
+    let r3 = p.finish_probe(3, true, 35)
+    assert match r3 { .Ready { backend_id: backend_id, .. } => backend_id == 3, _ => false }
+
+    let _ = p.enqueue_waiter(4, k(4, 4), 40)
+    let o4 = p.try_prepare_head(40)
+    assert match o4 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 4, _ => false }
+    let r4 = p.finish_probe(4, true, 45)
+    assert match r4 { .Ready { backend_id: backend_id, .. } => backend_id == 4, _ => false }
+    let rel4 = p.begin_release(4, true, false, 50)
+    assert match rel4 { .ResetBackend { backend_id: backend_id } => backend_id == 4, _ => false }
+
+    let _ = p.enqueue_waiter(5, k(5, 5), 60)
+    let o5 = p.try_prepare_head(60)
+    assert match o5 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 5, _ => false }
+    let r5 = p.finish_probe(5, true, 65)
+    assert match r5 { .Ready { backend_id: backend_id, .. } => backend_id == 5, _ => false }
+    let rel5 = p.begin_release(5, true, false, 70)
+    assert match rel5 { .ResetBackend { backend_id: backend_id } => backend_id == 5, _ => false }
+    let fr5 = p.finish_reset(5, true, false, 80)
+    assert match fr5 { .Idle { backend_id: backend_id } => backend_id == 5, _ => false }
+
+    assert p.total() == 5
+    assert p.count_key(k(1, 1)) == 1
+    assert p.count_key(k(2, 2)) == 1
+    assert p.count_key(k(3, 3)) == 1
+    assert p.count_key(k(4, 4)) == 1
+    assert p.count_key(k(5, 5)) == 1
+    assert p.count_key(k(9, 9)) == 0
+    assert match p.backend(1) { .Some(b) => b.state is .Connecting, .None => false }
+    assert match p.backend(2) { .Some(b) => b.state is .Probing, .None => false }
+    assert match p.backend(3) { .Some(b) => b.state is .Active, .None => false }
+    assert match p.backend(4) { .Some(b) => b.state is .Resetting, .None => false }
+    assert match p.backend(5) { .Some(b) => b.state is .Idle, .None => false }
+}
+
+test "pool per key and global caps are never exceeded" {
+    let p = new_pool(5, 1, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let r1 = p.finish_probe(1, true, 20)
+    assert match r1 { .Ready { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let w2 = p.enqueue_waiter(2, k(1, 1), 30)
+    let o2 = p.try_prepare_head(30)
+    assert o2 is .None
+    assert p.total() == 1
+    assert p.count_key(k(1, 1)) == 1
+    assert match p.head_waiter() { .Some(h) => h == w2, .None => false }
+    assert p.remove_waiter(2)
+    let wb = p.enqueue_waiter(3, k(2, 2), 40)
+    let ob = p.try_prepare_head(40)
+    assert match ob {
+        .ConnectNew { waiter: waiter, backend_id: backend_id, evicted_id: evicted_id } => waiter == wb && backend_id == 2 && evicted_id is .None
+        _ => false
+    }
+    assert p.total() == 2
+    assert p.count_key(k(1, 1)) == 1
+    assert p.count_key(k(2, 2)) == 1
+
+    let g = new_pool(2, 2, 100, 1000)
+    let _ = g.enqueue_waiter(1, k(1, 1), 10)
+    let g1 = g.try_prepare_head(10)
+    assert match g1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let gr1 = g.finish_probe(1, true, 20)
+    assert match gr1 { .Ready { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = g.enqueue_waiter(2, k(2, 2), 30)
+    let g2 = g.try_prepare_head(30)
+    assert match g2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let gr2 = g.finish_probe(2, true, 35)
+    assert match gr2 { .Ready { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    assert g.total() == 2
+    let w3 = g.enqueue_waiter(3, k(3, 3), 40)
+    let g3 = g.try_prepare_head(40)
+    assert g3 is .None
+    assert g.total() == 2
+    assert g.count_key(k(3, 3)) == 0
+    assert match g.head_waiter() { .Some(h) => h == w3, .None => false }
+}
+
+test "pool waiter fifo and head ordering" {
+    let p = new_pool(10, 10, 100, 1000)
+    let w1 = p.enqueue_waiter(101, k(1, 1), 10)
+    let w2 = p.enqueue_waiter(102, k(1, 1), 20)
+    let w3 = p.enqueue_waiter(103, k(2, 2), 30)
+    assert w1.id == 1 && w2.id == 2 && w3.id == 3
+    assert match p.head_waiter() { .Some(h) => h.id == 1, .None => false }
+    assert p.remove_waiter(101)
+    assert !p.remove_waiter(101)
+    assert match p.head_waiter() { .Some(h) => h.id == 2, .None => false }
+    assert p.remove_waiter(103)
+    assert match p.head_waiter() { .Some(h) => h == w2, .None => false }
+    let w4 = p.enqueue_waiter(104, k(3, 3), 40)
+    assert w4.id == 4
+    assert match p.head_waiter() { .Some(h) => h == w2, .None => false }
+    let o = p.try_prepare_head(50)
+    assert match o {
+        .ConnectNew { waiter: waiter, backend_id: backend_id, .. } => waiter == w2 && backend_id == 1
+        _ => false
+    }
+    assert match p.head_waiter() { .Some(h) => h == w2, .None => false }
+}
+
+test "pool expire waiters removes expired in fifo order" {
+    let p = new_pool(5, 5, 100, 1000)
+    let w1 = p.enqueue_waiter(1, k(1, 1), 1000)
+    let w2 = p.enqueue_waiter(2, k(2, 2), 1050)
+    assert w1.deadline_ms == 1100
+    assert w2.deadline_ms == 1150
+    let none = p.expire_waiters(1099)
+    assert none.len() == 0
+    let e1 = p.expire_waiters(1100)
+    assert e1.len() == 1
+    assert e1[0] == w1
+    assert match p.head_waiter() { .Some(h) => h == w2, .None => false }
+    let e2 = p.expire_waiters(2000)
+    assert e2.len() == 1
+    assert e2[0] == w2
+    assert p.head_waiter() is .None
+
+    let p2 = new_pool(1, 1, 100, 1000)
+    let huge = p2.enqueue_waiter(9, k(9, 9), std.u64.MAX)
+    assert huge.deadline_ms == std.u64.MAX
+
+    let p3 = new_pool(5, 5, 100, 1000)
+    let a = p3.enqueue_waiter(1, k(1, 1), 400)
+    let b = p3.enqueue_waiter(2, k(2, 2), 400)
+    let c = p3.enqueue_waiter(3, k(3, 3), 420)
+    let ex = p3.expire_waiters(500)
+    assert ex.len() == 2
+    assert ex[0] == a && ex[1] == b
+    assert match p3.head_waiter() { .Some(h) => h == c, .None => false }
+}
+
+test "pool reuses matching idle backend with probe idle" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(7, 8), 100)
+    let o1 = p.try_prepare_head(100)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let r1 = p.finish_probe(1, true, 110)
+    assert match r1 { .Ready { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let b1 = p.begin_release(1, true, false, 120)
+    assert match b1 { .ResetBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    let f1 = p.finish_reset(1, true, false, 130)
+    assert match f1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert p.total() == 1
+
+    let w2 = p.enqueue_waiter(2, k(7, 8), 500)
+    let o2 = p.try_prepare_head(500)
+    assert match o2 {
+        .ProbeIdle { waiter: waiter, backend_id: backend_id } => waiter == w2 && backend_id == 1
+        _ => false
+    }
+    assert p.total() == 1
+    assert p.count_key(k(7, 8)) == 1
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Probing && b.owner_client == 2 && b.last_used_ms == 500
+        .None => false
+    }
+    assert match p.head_waiter() { .Some(h) => h == w2, .None => false }
+    let assigned = p.take_assigned_waiter(1, 510)
+    assert match assigned { .Some(w) => w == w2, .None => false }
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Active && b.owner_client == 2 && b.last_used_ms == 510
+        .None => false
+    }
+    assert p.head_waiter() is .None
+}
+
+test "pool lru idle eviction when global cap is reached" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 100)
+    let o1 = p.try_prepare_head(100)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 110)
+    let _ = p.begin_release(1, true, false, 120)
+    let f1 = p.finish_reset(1, true, false, 130)
+    assert match f1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 200)
+    let o2 = p.try_prepare_head(200)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 210)
+    let _ = p.begin_release(2, true, false, 220)
+    let f2 = p.finish_reset(2, true, false, 230)
+    assert match f2 { .Idle { backend_id: backend_id } => backend_id == 2, _ => false }
+    assert p.total() == 2
+    assert match p.backend(1) { .Some(b) => b.state is .Idle && b.last_used_ms == 130, .None => false }
+    assert match p.backend(2) { .Some(b) => b.state is .Idle && b.last_used_ms == 230, .None => false }
+
+    let w3 = p.enqueue_waiter(3, k(3, 3), 300)
+    let o3 = p.try_prepare_head(300)
+    assert match o3 {
+        .ConnectNew { waiter: waiter, backend_id: backend_id, evicted_id: evicted_id } => waiter == w3 && backend_id == 3 && some_is(evicted_id, 1)
+        _ => false
+    }
+    assert p.total() == 2
+    assert p.backend(1) is .None
+    assert match p.backend(2) { .Some(b) => b.state is .Idle, .None => false }
+    assert match p.backend(3) {
+        .Some(b) => b.state is .Connecting && b.key == k(3, 3) && b.last_used_ms == 300
+        .None => false
+    }
+    assert p.count_key(k(1, 1)) == 0
+    assert p.count_key(k(2, 2)) == 1
+    assert p.count_key(k(3, 3)) == 1
+}
+
+test "pool lru idle eviction tie breaks on lowest id" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.begin_release(1, true, false, 30)
+    let f1 = p.finish_reset(1, true, false, 100)
+    assert match f1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 40)
+    let o2 = p.try_prepare_head(40)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 50)
+    let _ = p.begin_release(2, true, false, 60)
+    let f2 = p.finish_reset(2, true, false, 100)
+    assert match f2 { .Idle { backend_id: backend_id } => backend_id == 2, _ => false }
+
+    let w = p.enqueue_waiter(3, k(3, 3), 200)
+    let o = p.try_prepare_head(200)
+    assert match o {
+        .ConnectNew { waiter: waiter, backend_id: backend_id, evicted_id: evicted_id } => waiter == w && backend_id == 3 && some_is(evicted_id, 1)
+        _ => false
+    }
+    assert p.backend(1) is .None
+    assert match p.backend(2) { .Some(_) => true, .None => false }
+}
+
+test "pool does not evict active resetting connecting or probing backends" {
+    let p = new_pool(1, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let wb = p.enqueue_waiter(2, k(2, 2), 30)
+    let ob = p.try_prepare_head(30)
+    assert ob is .None
+    assert p.total() == 1
+    assert match p.backend(1) { .Some(b) => b.state is .Active, .None => false }
+    let rel = p.begin_release(1, true, false, 40)
+    assert match rel { .ResetBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    let oc = p.try_prepare_head(50)
+    assert oc is .None
+    assert p.total() == 1
+    assert match p.backend(1) { .Some(b) => b.state is .Resetting, .None => false }
+    assert match p.head_waiter() { .Some(h) => h == wb, .None => false }
+
+    let q = new_pool(1, 2, 100, 1000)
+    let _ = q.enqueue_waiter(1, k(1, 1), 10)
+    let q1 = q.try_prepare_head(10)
+    assert match q1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let qc = q.try_prepare_head(20)
+    assert qc is .None
+    assert match q.backend(1) { .Some(b) => b.state is .Connecting, .None => false }
+    assert q.mark_probing(1)
+    let qp = q.try_prepare_head(30)
+    assert qp is .None
+    assert match q.backend(1) { .Some(b) => b.state is .Probing, .None => false }
+    assert q.total() == 1
+}
+
+test "pool probe success failure missing waiter and missing backend" {
+    let p = new_pool(2, 2, 100, 1000)
+    let w1 = p.enqueue_waiter(7, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    assert p.mark_probing(1)
+    assert !p.mark_probing(1)
+    assert !p.mark_probing(99)
+    let failed = p.finish_probe(1, false, 20)
+    assert match failed { .Failed { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert p.backend(1) is .None
+    assert p.total() == 0
+    assert match p.head_waiter() { .Some(h) => h == w1, .None => false }
+
+    let o2 = p.try_prepare_head(30)
+    assert match o2 {
+        .ConnectNew { backend_id: backend_id, waiter: waiter, evicted_id: evicted_id } => backend_id == 2 && waiter == w1 && evicted_id is .None
+        _ => false
+    }
+    assert p.mark_probing(2)
+    let ok = p.finish_probe(2, true, 40)
+    assert match ok { .Ready { waiter: waiter, backend_id: backend_id } => waiter == w1 && backend_id == 2, _ => false }
+    assert p.head_waiter() is .None
+    assert match p.backend(2) {
+        .Some(b) => b.state is .Active && b.owner_client == 7 && b.last_used_ms == 40
+        .None => false
+    }
+    let missing = p.finish_probe(99, true, 50)
+    assert match missing { .Failed { backend_id: backend_id } => backend_id == 99, _ => false }
+    assert p.take_assigned_waiter(99, 60) is .None
+
+    let p2 = new_pool(2, 2, 100, 1000)
+    let _ = p2.enqueue_waiter(8, k(2, 2), 10)
+    let o3 = p2.try_prepare_head(10)
+    assert match o3 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    assert p2.remove_waiter(8)
+    assert p2.take_assigned_waiter(1, 15) is .None
+    assert match p2.backend(1) { .Some(b) => b.state is .Connecting, .None => false }
+    let lonely = p2.finish_probe(1, true, 20)
+    assert match lonely { .Failed { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert p2.total() == 0
+    assert p2.backend(1) is .None
+}
+
+test "pool release resets clean backend and closes dirty backend" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let reset = p.begin_release(1, true, false, 30)
+    assert match reset { .ResetBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Resetting && b.owner_client == 0
+        .None => false
+    }
+    assert p.total() == 1
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 40)
+    let o2 = p.try_prepare_head(40)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 50)
+    let close = p.begin_release(2, false, false, 60)
+    assert match close { .CloseBackend { backend_id: backend_id } => backend_id == 2, _ => false }
+    assert p.backend(2) is .None
+    assert p.total() == 1
+
+    let missing = p.begin_release(99, true, false, 70)
+    assert match missing { .CloseBackend { backend_id: backend_id } => backend_id == 99, _ => false }
+    assert !p.discard_backend(99)
+    assert p.discard_backend(1)
+    assert !p.discard_backend(1)
+    assert p.backend(1) is .None
+    assert p.total() == 0
+}
+
+test "pool release closes on shutdown or discard flag" {
+    let p = new_pool(3, 3, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let close1 = p.begin_release(1, true, true, 30)
+    assert match close1 { .CloseBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert p.backend(1) is .None
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 40)
+    let o2 = p.try_prepare_head(40)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 50)
+    assert p.mark_discard(2)
+    assert p.mark_discard(2)
+    assert match p.backend(2) { .Some(b) => b.discard_on_release, .None => false }
+    let close2 = p.begin_release(2, true, false, 60)
+    assert match close2 { .CloseBackend { backend_id: backend_id } => backend_id == 2, _ => false }
+    assert p.backend(2) is .None
+    assert p.total() == 0
+    assert !p.mark_discard(2)
+    assert !p.mark_discard(99)
+}
+
+test "pool finish reset assigns matching head waiter" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o = p.try_prepare_head(10)
+    assert match o { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let rel = p.begin_release(1, true, false, 30)
+    assert match rel { .ResetBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    let w = p.enqueue_waiter(2, k(1, 1), 40)
+    let fr = p.finish_reset(1, true, false, 50)
+    assert match fr {
+        .Assign { backend_id: backend_id, waiter: waiter } => backend_id == 1 && waiter == w
+        _ => false
+    }
+    assert p.head_waiter() is .None
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Active && b.owner_client == 2 && b.last_used_ms == 50 && b.idle_since_ms == 0
+        .None => false
+    }
+}
+
+test "pool finish reset idles on mismatch or empty queue" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o = p.try_prepare_head(10)
+    assert match o { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.begin_release(1, true, false, 30)
+    let other = p.enqueue_waiter(2, k(9, 9), 40)
+    let fr = p.finish_reset(1, true, false, 50)
+    assert match fr { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Idle && b.owner_client == 0 && b.idle_since_ms == 50 && b.last_used_ms == 50
+        .None => false
+    }
+    assert match p.head_waiter() { .Some(h) => h == other, .None => false }
+
+    let o2 = p.try_prepare_head(60)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 65)
+    let _ = p.begin_release(2, true, false, 70)
+    assert p.head_waiter() is .None
+    let fr2 = p.finish_reset(2, true, false, 80)
+    assert match fr2 { .Idle { backend_id: backend_id } => backend_id == 2, _ => false }
+    assert match p.backend(2) {
+        .Some(b) => b.state is .Idle && b.owner_client == 0 && b.idle_since_ms == 80 && b.last_used_ms == 80
+        .None => false
+    }
+    assert p.total() == 2
+}
+
+test "pool finish reset closes on failure shutdown or missing" {
+    let p = new_pool(3, 3, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.begin_release(1, true, false, 30)
+    let fr1 = p.finish_reset(1, false, false, 40)
+    assert match fr1 { .CloseBackend { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert p.backend(1) is .None
+    assert p.total() == 0
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 50)
+    let o2 = p.try_prepare_head(50)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 60)
+    let _ = p.begin_release(2, true, false, 70)
+    let w = p.enqueue_waiter(3, k(2, 2), 80)
+    let fr2 = p.finish_reset(2, true, true, 90)
+    assert match fr2 { .CloseBackend { backend_id: backend_id } => backend_id == 2, _ => false }
+    assert p.backend(2) is .None
+    assert p.total() == 0
+    assert match p.head_waiter() { .Some(h) => h == w, .None => false }
+
+    let missing = p.finish_reset(99, true, false, 100)
+    assert match missing { .CloseBackend { backend_id: backend_id } => backend_id == 99, _ => false }
+}
+
+test "pool expire idle removes expired in lru order" {
+    let p = new_pool(4, 4, 100, 100)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.begin_release(1, true, false, 30)
+    let f1 = p.finish_reset(1, true, false, 900)
+    assert match f1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 40)
+    let o2 = p.try_prepare_head(40)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 50)
+    let _ = p.begin_release(2, true, false, 60)
+    let f2 = p.finish_reset(2, true, false, 1000)
+    assert match f2 { .Idle { backend_id: backend_id } => backend_id == 2, _ => false }
+
+    let _ = p.enqueue_waiter(3, k(3, 3), 70)
+    let o3 = p.try_prepare_head(70)
+    assert match o3 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 3, _ => false }
+    let _ = p.finish_probe(3, true, 80)
+    let _ = p.begin_release(3, true, false, 85)
+    let f3 = p.finish_reset(3, true, false, 950)
+    assert match f3 { .Idle { backend_id: backend_id } => backend_id == 3, _ => false }
+    assert p.total() == 3
+
+    let early = p.expire_idle(50)
+    assert early.len() == 0
+    assert p.total() == 3
+
+    let e1 = p.expire_idle(1049)
+    assert e1.len() == 1 && e1[0] == 1
+    let e2 = p.expire_idle(1050)
+    assert e2.len() == 1 && e2[0] == 3
+    let e3 = p.expire_idle(1100)
+    assert e3.len() == 1 && e3[0] == 2
+    assert p.total() == 0
+}
+
+test "pool expire idle tie breaks on lowest id" {
+    let p = new_pool(3, 3, 100, 100)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.begin_release(1, true, false, 30)
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 40)
+    let o2 = p.try_prepare_head(40)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let _ = p.finish_probe(2, true, 50)
+    let _ = p.begin_release(2, true, false, 60)
+
+    let f1 = p.finish_reset(1, true, false, 500)
+    assert match f1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+    let f2 = p.finish_reset(2, true, false, 500)
+    assert match f2 { .Idle { backend_id: backend_id } => backend_id == 2, _ => false }
+
+    let out = p.expire_idle(600)
+    assert out.len() == 2
+    assert out[0] == 1 && out[1] == 2
+    assert p.total() == 0
+}
+
+test "pool idle timeout zero disables expiry" {
+    let p = new_pool(2, 2, 100, 0)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o = p.try_prepare_head(10)
+    assert match o { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.begin_release(1, true, false, 30)
+    let f = p.finish_reset(1, true, false, 100)
+    assert match f { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+    let out = p.expire_idle(1000000)
+    assert out.len() == 0
+    assert match p.backend(1) { .Some(b) => b.state is .Idle, .None => false }
+    assert p.total() == 1
+}
+
+test "pool does not reuse idle backend marked discard" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 100)
+    let o1 = p.try_prepare_head(100)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 110)
+    let _ = p.begin_release(1, true, false, 120)
+    let f1 = p.finish_reset(1, true, false, 130)
+    assert match f1 { .Idle { backend_id: backend_id } => backend_id == 1, _ => false }
+    assert p.mark_discard(1)
+    assert p.mark_discard(1)
+
+    let w = p.enqueue_waiter(2, k(1, 1), 300)
+    let o = p.try_prepare_head(300)
+    assert match o {
+        .ConnectNew { waiter: waiter, backend_id: backend_id, evicted_id: evicted_id } => waiter == w && backend_id == 2 && evicted_id is .None
+        _ => false
+    }
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Idle && b.discard_on_release
+        .None => false
+    }
+    assert match p.backend(2) { .Some(b) => b.state is .Connecting, .None => false }
+    assert p.total() == 2
+    assert p.count_key(k(1, 1)) == 2
+}
+
+test "pool cancel pending removes only connecting and probing for client" {
+    let p = new_pool(10, 10, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    assert p.mark_probing(1)
+    assert p.remove_waiter(1)
+
+    let _ = p.enqueue_waiter(1, k(1, 2), 20)
+    let o2 = p.try_prepare_head(20)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let r2 = p.finish_probe(2, true, 25)
+    assert match r2 { .Ready { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+
+    let _ = p.enqueue_waiter(1, k(1, 3), 30)
+    let o3 = p.try_prepare_head(30)
+    assert match o3 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 3, _ => false }
+    assert p.remove_waiter(1)
+
+    let _ = p.enqueue_waiter(2, k(2, 4), 40)
+    let o4 = p.try_prepare_head(40)
+    assert match o4 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 4, _ => false }
+    let r4 = p.finish_probe(4, true, 45)
+    assert match r4 { .Ready { backend_id: backend_id, .. } => backend_id == 4, _ => false }
+
+    let _ = p.enqueue_waiter(2, k(2, 5), 50)
+    let o5 = p.try_prepare_head(50)
+    assert match o5 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 5, _ => false }
+    let _ = p.finish_probe(5, true, 55)
+    let _ = p.begin_release(5, true, false, 60)
+    let fr5 = p.finish_reset(5, true, false, 65)
+    assert match fr5 { .Idle { backend_id: backend_id } => backend_id == 5, _ => false }
+
+    let _ = p.enqueue_waiter(2, k(2, 6), 70)
+    let o6 = p.try_prepare_head(70)
+    assert match o6 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 6, _ => false }
+    let _ = p.finish_probe(6, true, 75)
+    let _ = p.begin_release(6, true, false, 80)
+    assert p.total() == 6
+
+    let removed = p.cancel_pending_for_client(1)
+    assert removed.len() == 2
+    assert removed[0] == 1 && removed[1] == 3
+    assert p.total() == 4
+    assert p.backend(1) is .None
+    assert p.backend(3) is .None
+    assert match p.backend(2) {
+        .Some(b) => b.state is .Active && b.owner_client == 1
+        .None => false
+    }
+    assert match p.backend(4) {
+        .Some(b) => b.state is .Active && b.owner_client == 2
+        .None => false
+    }
+    assert match p.backend(5) { .Some(b) => b.state is .Idle, .None => false }
+    assert match p.backend(6) { .Some(b) => b.state is .Resetting, .None => false }
+    assert p.count_key(k(1, 3)) == 0
+
+    let none = p.cancel_pending_for_client(99)
+    assert none.len() == 0
+    assert p.total() == 4
+}
+
+test "pool clear all backends returns ids and preserves waiters" {
+    let p = new_pool(5, 5, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    assert p.remove_waiter(1)
+
+    let _ = p.enqueue_waiter(2, k(2, 2), 20)
+    let o2 = p.try_prepare_head(20)
+    assert match o2 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+    let r2 = p.finish_probe(2, true, 25)
+    assert match r2 { .Ready { backend_id: backend_id, .. } => backend_id == 2, _ => false }
+
+    let _ = p.enqueue_waiter(3, k(3, 3), 30)
+    let o3 = p.try_prepare_head(30)
+    assert match o3 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 3, _ => false }
+    let r3 = p.finish_probe(3, true, 35)
+    assert match r3 { .Ready { backend_id: backend_id, .. } => backend_id == 3, _ => false }
+    let rel3 = p.begin_release(3, true, false, 40)
+    assert match rel3 { .ResetBackend { backend_id: backend_id } => backend_id == 3, _ => false }
+    assert p.total() == 3
+
+    let w4 = p.enqueue_waiter(4, k(4, 4), 50)
+    let ids = p.clear_all_backends()
+    assert ids.len() == 3
+    assert ids[0] == 1 && ids[1] == 2 && ids[2] == 3
+    assert p.total() == 0
+    assert p.backend(1) is .None
+    assert p.backend(2) is .None
+    assert p.backend(3) is .None
+    assert p.backend_index(2) is .None
+    assert match p.head_waiter() { .Some(h) => h == w4, .None => false }
+
+    let o = p.try_prepare_head(100)
+    assert match o {
+        .ConnectNew { waiter: waiter, backend_id: backend_id, evicted_id: evicted_id } => waiter == w4 && backend_id == 4 && evicted_id is .None
+        _ => false
+    }
+    assert p.total() == 1
+}
+
+test "cancel router register lookup and remove" {
+    let r = bloodpool.pool.CancelRouter.new()
+    assert r.len() == 0
+    assert r.register(100, 200, 300, 400)
+    assert r.len() == 1
+    assert match r.lookup(100, 200) {
+        .Some(e) => e.pid == 100 && e.secret == 200 && e.backend_pid == 300 && e.backend_secret == 400 && !e.discard
+        .None => false
+    }
+    assert r.lookup(101, 200) is .None
+    assert r.lookup(100, 201) is .None
+    assert r.lookup(0, 200) is .None
+    assert r.lookup(100, 0) is .None
+    assert r.register(101, 201, 301, 401)
+    assert r.len() == 2
+    assert r.remove(100, 200)
+    assert !r.remove(100, 200)
+    assert r.len() == 1
+    assert r.lookup(100, 200) is .None
+    assert match r.lookup(101, 201) { .Some(e) => e.backend_pid == 301, .None => false }
+}
+
+test "cancel router rejects zero keys and duplicate pid secret" {
+    let r = bloodpool.pool.CancelRouter.new()
+    assert !r.register(0, 1, 2, 3)
+    assert !r.register(1, 0, 2, 3)
+    assert !r.register(0, 0, 2, 3)
+    assert r.len() == 0
+    assert r.register(10, 20, 30, 40)
+    assert !r.register(10, 20, 50, 60)
+    assert r.len() == 1
+    assert r.register(11, 21, 30, 40)
+    assert r.len() == 2
+    assert r.register(12, 20, 31, 41)
+    assert r.len() == 3
+}
+
+test "cancel router marks all matching backend entries discard" {
+    let r = bloodpool.pool.CancelRouter.new()
+    assert r.register(10, 20, 30, 40)
+    assert r.register(11, 21, 30, 40)
+    assert r.register(12, 22, 31, 41)
+    assert r.mark_backend_discard(30, 40)
+    assert match r.lookup(10, 20) { .Some(e) => e.discard, .None => false }
+    assert match r.lookup(11, 21) { .Some(e) => e.discard, .None => false }
+    assert match r.lookup(12, 22) { .Some(e) => !e.discard, .None => false }
+    assert !r.mark_backend_discard(99, 99)
+    assert r.len() == 3
+    assert r.remove(10, 20)
+    assert r.len() == 2
+}
