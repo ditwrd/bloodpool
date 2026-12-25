@@ -786,6 +786,28 @@ fn same_interest(a: std.sys.Interest, b: std.sys.Interest) -> bool {
         && a.contains(.Edge) == b.contains(.Edge)
 }
 
+priv fn active_pair_watches_are_readable_only(s: Server, ci: u64, bi: u64) -> bool {
+    if ci >= s.clients.len() || bi >= s.backends.len() {
+        return false
+    }
+    let c = s.clients[ci]
+    let b = s.backends[bi]
+    if c.tls_active || b.tls_active || c.tls_pending_write || b.tls_pending_write {
+        return false
+    }
+    if c.phase != ClientPhase.Active || c.backend_id != .Some(b.id) || c.outbox.len() != 0 {
+        return false
+    }
+    if b.upstream.phase != bloodpool.upstream.Phase.Active || b.upstream.pool_id == 0 || b.upstream.outbox.len() != 0 {
+        return false
+    }
+    if !c.watch_registered || !b.watch_registered {
+        return false
+    }
+    let readable_only = Poll.interest(true, false)
+    same_interest(c.watch_interest, readable_only) && same_interest(b.watch_interest, readable_only)
+}
+
 pub fn update_client_watch(mut s: Server, ci: u64) needs { std.sys.Poll } {
     if ci >= s.clients.len() {
         return
@@ -1861,7 +1883,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                 }
                 if released {
                     update_client_watch(mut s, new_ci)
-                } else {
+                } else if !active_pair_watches_are_readable_only(s, new_ci, new_bi) {
                     update_client_watch(mut s, new_ci)
                     update_backend_watch(mut s, new_bi)
                 }
@@ -2493,8 +2515,10 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                         handle_active_backend_failure(mut s, bid, now)
                         return
                     }
-                    update_backend_watch(mut s, new_bi)
-                    update_client_watch(mut s, new_ci)
+                    if !active_pair_watches_are_readable_only(s, new_ci, new_bi) {
+                        update_backend_watch(mut s, new_bi)
+                        update_client_watch(mut s, new_ci)
+                    }
                 },
                 .Terminate => {
                     let clean = bloodpool.pool.RelayState.is_clean(c.relay_state)
@@ -3265,10 +3289,14 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
     log_event(s, .Info, "listening port=${s.cfg.listen_port} upstream_port=${s.cfg.upstream_port} pool_size=${s.cfg.pool_size} max_client_conn=${s.cfg.max_client_conn} max_server_conns=${s.cfg.max_server_conns}")
     let ready = Vec.with_capacity(std.sys.Poll.batch_capacity())
     let exit_code: u8 = 0
+    let now = now_ms()
+    let last_timers_ms = 0
     loop {
-        let tick_now = now_ms()
-        run_timers(mut s, tick_now)
-        advance_waiters(mut s, tick_now)
+        if s.shutting_down || now - last_timers_ms >= 10 {
+            run_timers(mut s, now)
+            last_timers_ms = now
+        }
+        advance_waiters(mut s, now)
         if s.exit_now {
             break
         }
@@ -3277,10 +3305,11 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         }
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut s.poll, mut ready, Option.Some(POLL_TIMEOUT_NS))?
+            now = now_ms()
             for i in 0..ready.len() {
                 let ev = ready[i]
                 let raw = ev.token.raw
-                let ev_now = now_ms()
+                let ev_now = now
                 if raw == LISTENER_TOKEN {
                     accept_all(mut s, ev_now)
                 } else if raw == METRICS_TOKEN {
@@ -3333,11 +3362,6 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
             },
             .None => {
                 if s.exit_now {
-                    break
-                }
-                let post_now = now_ms()
-                advance_waiters(mut s, post_now)
-                if s.shutting_down && s.clients.len() == 0 && s.backends.len() == 0 {
                     break
                 }
             },

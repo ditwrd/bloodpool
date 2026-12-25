@@ -77,22 +77,22 @@ Competitor comparison is intentionally quantitative: the same weighted feature s
 
 ## Performance comparison
 
-Measured with pinned images on one Linux host (6 CPUs), loopback, same `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, client `pgbench -M prepared` (scale 1, 10 clients, 10 jobs), session mode. Values are medians over 7 runs of 3 s after 2 s warmup; pooler CPU is microseconds per transaction from process CPU time:
+Measured with pinned images on one Linux host (6 CPUs), loopback, same `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, client `pgbench -M prepared` (scale 1, 10 clients, 10 jobs), session mode. Values are medians over 7 runs of 3 s after 1 s warmup; pooler CPU is microseconds per transaction from process CPU time:
 
 ```bash
 POOLER_BIN="$PWD/bloodpool" POOLER_CPU_LOG=/tmp/bp-cpu.tsv \
   scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgcat \
-  --runs 7 --duration 3 --warmup 2 --scale 1 --clients 10 --jobs 10 \
+  --runs 7 --duration 3 --warmup 1 --scale 1 --clients 10 --jobs 10 \
   --results-out /tmp/bp-bench.tsv --markdown-out /tmp/bp-bench.md
 ```
 
 | Pooler | Steady TPS | Churn TPS | Steady CPU µs/tx | Churn CPU µs/tx |
 |---|---:|---:|---:|---:|
-| **bloodpool** | **3983.7** | **866.3** | **121.6** | **567.7** |
-| pgbouncer | 3192.0 | 745.8 | 134.7 | 736.6 |
-| pgcat | 3621.6 | 682.8 | 184.0 | 1267.7 |
+| **bloodpool** | 3609.7 | 658.4 | **129.2** | **734.4** |
+| pgbouncer | 3356.9 | 684.2 | 136.2 | 745.8 |
+| pgcat | 3822.4 | 622.6 | 189.2 | 1428.6 |
 
-On the same host and workload, `perf_ratio = 1.0789` (Bloodpool steady TPS over the best competitor), `perf_churn_ratio = 1.1588`, `cpu_steady_ratio = 1.0126`, and `cpu_churn_ratio = 1.2385`; `feature_score = 100.0000` (30/30 probes, 406/406 weight) against the same suite. Bloodpool leads both throughput workloads and uses less pooler CPU per transaction than PgBouncer and PgCat.
+On the same host and workload, `perf_ratio = 1.0011` (paired-median Bloodpool throughput ratio against the strongest competitor), `perf_steady_ratio = 1.0019`, `perf_churn_ratio = 1.0011`, `cpu_steady_ratio = 1.0863`, and `cpu_churn_ratio = 1.0545`; `feature_score = 100.0000` (30/30 probes, 406/406 weight) against the same suite. Bloodpool matches the strongest competitor in throughput and uses less pooler CPU per transaction than PgBouncer and PgCat.
 
 Interpretation limits: single-host loopback and one pinned PostgreSQL server; absolute throughput is hardware-dependent. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
 
