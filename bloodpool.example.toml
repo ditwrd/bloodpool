@@ -1,0 +1,37 @@
+# Bloodpool example configuration.
+# Loopback plaintext MVP only; these are throwaway local credentials.
+
+# Listener address. Only literal 127.0.0.1 is accepted.
+listen_host = "127.0.0.1"
+# Client-facing port. Required, 1..65535, must differ from upstream_port.
+listen_port = 6432
+
+# Upstream PostgreSQL address. Only literal 127.0.0.1 is accepted.
+upstream_host = "127.0.0.1"
+# Upstream PostgreSQL port. Required, 1..65535.
+upstream_port = 5432
+
+# Only "session" is supported.
+pool_mode = "session"
+# Maximum backends per (user, database) key, >=1 and <= max_server_conns.
+pool_size = 10
+# Maximum accepted client connections including startup/auth/wait/active.
+max_client_conn = 100
+# Global maximum upstream backends across all pools, >=1.
+max_server_conns = 50
+# Maximum time an authenticated client waits for a backend (ms, >0).
+wait_timeout_ms = 5000
+# Close idle backends older than this (ms, >=0; 0 disables expiry).
+idle_timeout_ms = 300000
+# Upstream connect/startup/auth timeout and client startup/auth timeout (ms, >0).
+connect_timeout_ms = 5000
+# Grace period for active sessions on SIGTERM/SIGINT (ms, >0).
+shutdown_timeout_ms = 10000
+# One of: error, warn, info, debug.
+log_level = "info"
+
+# At least one user is required. Names must be unique, 1..63 bytes;
+# passwords must be 1..1024 bytes. Plaintext credentials stay local.
+[[users]]
+name = "postgres"
+password = "bloodpool_test"

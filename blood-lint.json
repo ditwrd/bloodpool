@@ -1,0 +1,7 @@
+{
+  "allow": [
+    "bool_param_flag",
+    "silent_catch",
+    "unwired_export"
+  ]
+}
