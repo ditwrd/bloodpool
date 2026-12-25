@@ -1,0 +1,73 @@
+namespace bloodpool
+
+pub const VERSION: str = "0.1.0"
+
+pub fn usage() -> str {
+    "Usage: bloodpool [--config PATH]\n\nOptions:\n  --config PATH  TOML configuration path (default: bloodpool.toml)\n  --help         Show this help and exit\n  --version      Show version and exit\n"
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let args = std.os.args()
+    let path = "bloodpool.toml"
+    if args.len() == 1 {
+        if args[0] == "--help" || args[0] == "-h" {
+            let _ = try {
+                std.sys.Stdio.write_out(usage())?
+            } catch {
+                _ => return 1,
+            }
+            return 0
+        }
+        if args[0] == "--version" {
+            let text = "bloodpool ${VERSION}\n"
+            let _ = try {
+                std.sys.Stdio.write_out(text)?
+            } catch {
+                _ => return 1,
+            }
+            return 0
+        }
+        std.sys.Stdio.eprintln(usage())
+        return 2
+    } else if args.len() == 2 {
+        if args[0] == "--config" {
+            if args[1].is_empty() {
+                std.sys.Stdio.eprintln(usage())
+                return 2
+            }
+            path = args[1].clone()
+        } else {
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+    } else if args.len() != 0 {
+        std.sys.Stdio.eprintln(usage())
+        return 2
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bloodpool: failed to read configuration file")
+            return 1
+        },
+    }
+    let cfg = try {
+        bloodpool.config.parse_config(text)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodpool: configuration error: ${e.msg}")
+            return 2
+        },
+    }
+    bloodpool.server.serve(move cfg)
+}

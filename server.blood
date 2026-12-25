@@ -1,0 +1,1896 @@
+namespace bloodpool.server
+
+
+pub const LISTENER_TOKEN: u64 = 0x8000_0000_0000_0000
+priv const SIGNAL_TOKEN: u64 = 0x7000_0000_0000_0000
+priv const BACKEND_TAG: u64 = 0x4000_0000_0000_0000
+priv const CLIENT_TOKEN_BASE: u64 = 0x2000_0000_0000_0000
+pub const HIGH_WATER: u64 = 262_144
+pub const LOW_WATER: u64 = 131_072
+pub const READ_CHUNK: u64 = 16_384
+priv const MAX_AUTH_FRAME: u64 = 4_096
+priv const POLL_TIMEOUT_NS: u64 = 20_000_000
+priv const DUMMY_PASSWORD: str = "not-a-configured-user-password"
+
+@derive(Copy, Eq, Show)
+pub enum ClientPhase {
+    Startup,
+    Password,
+    Waiting,
+    Active,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+@derive(Eq, Show)
+pub enum AuthFrameRead {
+    NeedMore,
+    Frame { tag: u8, payload: Vec<u8> }
+    Fatal
+}
+
+pub struct Client {
+    pub id: u64,
+    pub fd: i32,
+    pub phase: ClientPhase,
+    pub deadline_ms: u64,
+    pub startup_buf: std.bytes.Bytes,
+    pub frame_buf: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub refusals: u64,
+    pub user_name: str,
+    pub database: str,
+    pub expected_password: str,
+    pub user_password: str,
+    pub key: bloodpool.pool.PoolKey,
+    pub backend_id: Option<u64>,
+    pub relay_front: bloodpool.relay.RelayParser,
+    pub relay_state: bloodpool.pool.RelayState,
+    pub synth_pid: u32,
+    pub synth_secret: u32,
+    pub cancel_registered: bool,
+}
+
+pub struct BackendConn {
+    pub id: u64,
+    pub fd: i32,
+    pub upstream: bloodpool.upstream.Upstream,
+    pub relay_back: bloodpool.relay.RelayParser,
+}
+
+pub struct Server {
+    pub cfg: bloodpool.config.Config,
+    pub poll: std.sys.Poller,
+    pub listener_fd: i32,
+    pub listener_active: bool,
+    pub upstream_addr: std.sys.SocketAddr,
+    pub pool: bloodpool.pool.PoolState,
+    pub cancel: bloodpool.pool.CancelRouter,
+    pub clients: Vec<Client>,
+    pub backends: Vec<BackendConn>,
+    pub shutting_down: bool,
+    pub shutdown_deadline_ms: u64,
+    pub exit_now: bool,
+    pub synth_counter: u64,
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0 { .Ended } else { .Moved { n: n } }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let diff: u64 = a.len() ^ b.len()
+    let max = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0..max {
+        let ca = if i < a.len() { a.byte(i).to_u64() } else { 0 }
+        let cb = if i < b.len() { b.byte(i).to_u64() } else { 0 }
+        diff |= ca ^ cb
+    }
+    diff == 0
+}
+
+pub fn fnv1a64(text: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = std.u64.wrapping_mul(h ^ text.byte(i).to_u64(), 1099511628211)
+    }
+    h
+}
+
+pub fn client_token(fd: i32) -> u64 {
+    CLIENT_TOKEN_BASE + fd.to_u64() + 1
+}
+
+pub fn backend_token(fd: i32) -> u64 {
+    BACKEND_TAG | (fd.to_u64() + 1)
+}
+
+pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64) -> Client {
+    Client {
+        id: fd.to_u64(),
+        fd: fd,
+        phase: ClientPhase.Startup,
+        deadline_ms: std.u64.saturating_add(now, connect_timeout_ms),
+        startup_buf: std.bytes.Bytes.with_capacity(512),
+        frame_buf: std.bytes.Bytes.with_capacity(128),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        refusals: 0,
+        user_name: "",
+        database: "",
+        expected_password: DUMMY_PASSWORD,
+        user_password: "",
+        key: bloodpool.pool.PoolKey { user_id: 0, database_id: 0 },
+        backend_id: .None,
+        relay_front: bloodpool.relay.RelayParser.new(false),
+        relay_state: bloodpool.pool.RelayState.new(),
+        synth_pid: 0,
+        synth_secret: 0,
+        cancel_registered: false,
+    }
+}
+
+pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstream) -> BackendConn {
+    BackendConn {
+        id: id,
+        fd: fd,
+        upstream: upstream,
+        relay_back: bloodpool.relay.RelayParser.new(true),
+    }
+}
+
+priv fn level_rank(level: bloodpool.config.LogLevel) -> u64 {
+    match level {
+        .Error => 0,
+        .Warn => 1,
+        .Info => 2,
+        .Debug => 3,
+    }
+}
+
+priv fn level_name(level: bloodpool.config.LogLevel) -> str {
+    match level {
+        .Error => "error",
+        .Warn => "warn",
+        .Info => "info",
+        .Debug => "debug",
+    }
+}
+
+pub fn log_event(s: Server, level: bloodpool.config.LogLevel, message: str) needs { std.sys.Stdio } {
+    if level_rank(level) <= level_rank(s.cfg.log_level) {
+        let line = "[bloodpool ${level_name(level)}] ${message}"
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+pub fn Poll.interest(readable: bool, writable: bool) -> std.sys.Interest {
+    let interest = std.sys.Interest.empty()
+    if readable {
+        interest = interest.union(std.sys.Interest.of(.Readable))
+    }
+    if writable {
+        interest = interest.union(std.sys.Interest.of(.Writable))
+    }
+    interest
+}
+
+pub fn set_watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    if interest.is_empty() {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        return true
+    }
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn client_index(s: Server, client_id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].id == client_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn backend_index(s: Server, backend_id: u64) -> Option<u64> {
+    for i in 0..s.backends.len() {
+        if s.backends[i].id == backend_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
+    let read_ok = if c.phase == ClientPhase.Active {
+        match c.backend_id {
+            .Some(bid) => {
+                match backend_index(s, bid) {
+                    .Some(bi) => s.backends[bi].upstream.outbox.len() < HIGH_WATER
+                    .None => false,
+                }
+            },
+            .None => false,
+        }
+    } else {
+        true
+    }
+    let write_ok = c.outbox.len() > 0
+    Poll.interest(read_ok, write_ok)
+}
+
+pub fn update_client_watch(mut s: Server, ci: u64) needs { std.sys.Poll } {
+    if ci >= s.clients.len() {
+        return
+    }
+    let fd = s.clients[ci].fd
+    let token = client_token(fd)
+    let interest = client_watch_interest(s, s.clients[ci])
+    let _ = set_watch(mut s.poll, fd, token, interest)
+}
+
+fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
+    match b.upstream.phase {
+        .Connecting => Poll.interest(false, true),
+        .Idle => std.sys.Interest.empty(),
+        .Active => {
+            let read_ok = match b.upstream.pool_id {
+                0 => false,
+                _ => {
+                    let owner = find_client_for_backend(s, b.id)
+                    match owner {
+                        .Some(ci) => s.clients[ci].outbox.len() < HIGH_WATER
+                        .None => false,
+                    }
+                },
+            }
+            let write_ok = b.upstream.outbox.len() > 0
+            Poll.interest(read_ok, write_ok)
+        },
+        _ => {
+            let write_ok = b.upstream.outbox.len() > 0
+            Poll.interest(true, write_ok)
+        },
+    }
+}
+
+fn find_client_for_backend(s: Server, backend_id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        let c = s.clients[i]
+        if c.phase == ClientPhase.Active {
+            if c.backend_id is .Some(bid) {
+                if bid == backend_id {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn update_backend_watch(mut s: Server, bi: u64) needs { std.sys.Poll } {
+    if bi >= s.backends.len() {
+        return
+    }
+    let fd = s.backends[bi].fd
+    let token = backend_token(fd)
+    let interest = backend_watch_interest(s, s.backends[bi])
+    let _ = set_watch(mut s.poll, fd, token, interest)
+}
+
+pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net } {
+    if ci >= s.clients.len() {
+        return false
+    }
+    let fd = s.clients[ci].fd
+    loop {
+        let len = s.clients[ci].outbox.len()
+        if len == 0 {
+            return true
+        }
+        match write_some(fd, s.clients[ci].outbox, 0) {
+            .Moved { n: n } => {
+                s.clients[ci].outbox.consume(n)
+            },
+            .Blocked => return true,
+            _ => return false,
+        }
+    }
+}
+
+pub fn flush_backend(mut s: Server, bi: u64) -> bool needs { std.sys.Net } {
+    if bi >= s.backends.len() {
+        return false
+    }
+    let fd = s.backends[bi].fd
+    loop {
+        let len = s.backends[bi].upstream.outbox.len()
+        if len == 0 {
+            return true
+        }
+        match write_some(fd, s.backends[bi].upstream.outbox, 0) {
+            .Moved { n: n } => {
+                s.backends[bi].upstream.outbox.consume(n)
+            },
+            .Blocked => return true,
+            _ => return false,
+        }
+    }
+}
+
+pub fn send_best_effort(fd: i32, bytes: Vec<u8>) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(f, bytes)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    let _ = result
+}
+
+pub fn send_fatal_detached(c: Client, sqlstate: str, message: str) needs { std.sys.Net } {
+    let msg = bloodpool.protocol.error_response(sqlstate, message)
+    send_best_effort(c.fd, msg)
+}
+
+pub fn close_backend_conn(mut s: Server, backend_id: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let bi = backend_index(s, backend_id)
+    let .Some(idx) = bi else {
+        let _ = backend_id
+        return
+    }
+    let .Some(b) = s.backends.try_remove(idx) else {
+        return
+    }
+    close_fd(b.fd)
+    log_event(s, .Debug, "backend closed id=${backend_id}")
+}
+
+fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let bi = backend_index(s, backend_id)
+    let .Some(idx) = bi else {
+        return
+    }
+    let outcome = s.pool.begin_release(backend_id, clean, s.shutting_down, now)
+    match outcome {
+        .CloseBackend { backend_id: closed_id } => {
+            close_backend_conn(mut s, closed_id)
+        },
+        .ResetBackend { backend_id: reset_id } => {
+            let ri = backend_index(s, reset_id)
+            let .Some(ri_idx) = ri else {
+                return
+            }
+            s.backends[ri_idx].upstream.begin_reset(now)
+            let _ = flush_backend(mut s, ri_idx)
+            update_backend_watch(mut s, ri_idx)
+            log_event(s, .Info, "backend reset started id=${reset_id}")
+        },
+    }
+    let _ = idx
+}
+
+fn cancel_pending_backends(mut s: Server, client_id: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let ids = s.pool.cancel_pending_for_client(client_id)
+    for i in 0..ids.len() {
+        close_backend_conn(mut s, ids[i])
+    }
+}
+
+fn remove_cancel_if_registered(mut s: Server, c: Client) {
+    if c.cancel_registered {
+        let _ = s.cancel.remove(c.synth_pid, c.synth_secret)
+    }
+}
+
+pub fn close_client_detached(
+    mut s: Server,
+    c: Client,
+    force_discard: bool,
+    sqlstate: str,
+    message: str,
+    send_error: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    remove_cancel_if_registered(mut s, c)
+    let clean = bloodpool.pool.RelayState.is_clean(c.relay_state) && !force_discard
+    if c.phase == ClientPhase.Waiting {
+        let _ = s.pool.remove_waiter(c.id)
+        cancel_pending_backends(mut s, c.id)
+    } else if c.phase == ClientPhase.Active {
+        if c.backend_id is .Some(bid) {
+            release_backend(mut s, bid, clean, now)
+        }
+    }
+    if send_error {
+        send_fatal_detached(c, sqlstate, message)
+    }
+    close_fd(c.fd)
+    log_event(s, .Info, "client closed id=${c.id}")
+}
+
+pub fn drop_client(
+    mut s: Server,
+    ci: u64,
+    force_discard: bool,
+    sqlstate: str,
+    message: str,
+    send_error: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    if ci >= s.clients.len() {
+        return
+    }
+    let .Some(c) = s.clients.try_remove(ci) else {
+        return
+    }
+    close_client_detached(mut s, c, force_discard, sqlstate, message, send_error, now)
+}
+
+fn drop_client_by_id(
+    mut s: Server,
+    client_id: u64,
+    force_discard: bool,
+    sqlstate: str,
+    message: str,
+    send_error: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let ci = client_index(s, client_id)
+    match ci {
+        .Some(idx) => drop_client(mut s, idx, force_discard, sqlstate, message, send_error, now),
+        .None => {
+            let _ = client_id
+        },
+    }
+}
+
+pub fn close_client_on_disconnect(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    if ci >= s.clients.len() {
+        return
+    }
+    let .Some(c) = s.clients.try_remove(ci) else {
+        return
+    }
+    close_client_detached(mut s, c, false, "", "", false, now)
+}
+
+pub fn take_auth_frame(mut buf: std.bytes.Bytes) -> AuthFrameRead {
+    if buf.len() < 5 {
+        return .NeedMore
+    }
+    let view = buf.view_of()
+    let tag = view[0]
+    let len32 = std.bytes.load_u32_be(view, 1)
+    if len32 < 4 {
+        return .Fatal
+    }
+    let payload_len = len32.to_u64() - 4
+    if payload_len > MAX_AUTH_FRAME {
+        return .Fatal
+    }
+    let total = 5 + payload_len
+    if buf.len() < total {
+        return .NeedMore
+    }
+    let payload = Vec.with_capacity<u8>(payload_len)
+    for i in 5..total {
+        payload.push(view[i])
+    }
+    buf.consume(total)
+    AuthFrameRead.Frame { tag: tag, payload: payload }
+}
+
+fn fail_waiting_probe(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let _ = s.pool.finish_probe(backend_id, false, now)
+    close_backend_conn(mut s, backend_id)
+}
+
+fn fail_reset(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let outcome = s.pool.finish_reset(backend_id, false, s.shutting_down, now)
+    match outcome {
+        .CloseBackend { backend_id: cid } => close_backend_conn(mut s, cid),
+        .Idle { backend_id: iid } => close_backend_conn(mut s, iid),
+        .Assign { backend_id: aid, waiter: _ } => close_backend_conn(mut s, aid),
+    }
+}
+
+fn fail_startup_backend(mut s: Server, backend_id: u64, owner_client: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let _ = s.pool.discard_backend(backend_id)
+    close_backend_conn(mut s, backend_id)
+    if owner_client != 0 {
+        drop_client_by_id(mut s, owner_client, true, "08006", "could not establish upstream server connection", true, now)
+    }
+}
+
+fn kill_active_backend(
+    mut s: Server,
+    backend_id: u64,
+    sqlstate: str,
+    message: str,
+    now: u64,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let owner = find_client_for_backend(s, backend_id)
+    let _ = s.pool.discard_backend(backend_id)
+    close_backend_conn(mut s, backend_id)
+    match owner {
+        .Some(ci) => {
+            let cid = s.clients[ci].id
+            drop_client_by_id(mut s, cid, true, sqlstate, message, true, now)
+        },
+        .None => {
+            let _ = backend_id
+        },
+    }
+}
+
+fn handle_active_backend_failure(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    kill_active_backend(mut s, backend_id, "08006", "upstream connection lost", now)
+}
+
+pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backend_secret: u32) -> bool needs { std.sys.Random } {
+    let attempt: u64 = 0
+    while attempt < 32 {
+        let rnd = try {
+            std.sys.Random.bytes(8)?
+        } catch {
+            _ => Vec.new<u8>(),
+        }
+        let pid: u32 = if rnd.len() >= 4 {
+            std.bytes.load_u32_be(rnd, 0) & 0x7fff_ffff
+        } else {
+            0
+        }
+        let secret: u32 = if rnd.len() >= 8 {
+            std.bytes.load_u32_be(rnd, 4)
+        } else {
+            0
+        }
+        if pid != 0 && secret != 0 {
+            if s.cancel.register(pid, secret, backend_pid, backend_secret) {
+                c.synth_pid = pid
+                c.synth_secret = secret
+                c.cancel_registered = true
+                return true
+            }
+        }
+        attempt += 1
+    }
+    let fallback: u64 = 0
+    while fallback < 32 {
+        s.synth_counter += 1
+        let pid: u32 = (s.synth_counter & 0x7fff_ffff).to_u32()
+        let secret: u32 = (fnv1a64(c.user_name) ^ std.u64.wrapping_mul(s.synth_counter, 2654435761)).to_u32()
+        if pid != 0 && secret != 0 {
+            if s.cancel.register(pid, secret, backend_pid, backend_secret) {
+                c.synth_pid = pid
+                c.synth_secret = secret
+                c.cancel_registered = true
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let bi = backend_index(s, backend_id)
+    let .Some(b_idx) = bi else {
+        return
+    }
+    let ci = client_index(s, client_id)
+    let .Some(c_idx) = ci else {
+        release_backend(mut s, backend_id, true, now)
+        return
+    }
+    let .Some(c) = s.clients.try_remove(c_idx) else {
+        return
+    }
+    let .Some(b) = s.backends.try_remove(b_idx) else {
+        s.clients.push(c)
+        return
+    }
+    b.upstream.enter_active()
+    b.relay_back = bloodpool.relay.RelayParser.new(true)
+    c.relay_front = bloodpool.relay.RelayParser.new(false)
+    c.relay_state = bloodpool.pool.RelayState.new()
+    let real_pid = b.upstream.backend_pid
+    let real_secret = b.upstream.backend_secret
+    let key_ok = generate_unique_key(mut s, mut c, real_pid, real_secret)
+    if !key_ok {
+        s.backends.push(b)
+        s.clients.push(c)
+        let _ = s.pool.discard_backend(backend_id)
+        close_backend_conn(mut s, backend_id)
+        drop_client_by_id(mut s, client_id, true, "08006", "could not allocate session cancel key", true, now)
+        return
+    }
+    c.phase = ClientPhase.Active
+    c.deadline_ms = 0
+    c.backend_id = .Some(backend_id)
+    let params = b.upstream.param_messages()
+    c.outbox.push_bytes(params)
+    c.outbox.push_bytes(bloodpool.protocol.backend_key_data(c.synth_pid, c.synth_secret))
+    c.outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+    s.backends.push(b)
+    s.clients.push(c)
+    let new_ci = s.clients.len() - 1
+    let new_bi = s.backends.len() - 1
+    let _ = flush_client(mut s, new_ci)
+    let _ = flush_backend(mut s, new_bi)
+    update_client_watch(mut s, new_ci)
+    update_backend_watch(mut s, new_bi)
+    log_event(s, .Info, "backend assigned backend_id=${backend_id}")
+}
+
+fn start_probe_idle(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let bi = backend_index(s, backend_id)
+    let .Some(idx) = bi else {
+        return
+    }
+    s.backends[idx].upstream.begin_probe(now)
+    let _ = flush_backend(mut s, idx)
+    update_backend_watch(mut s, idx)
+    log_event(s, .Debug, "probe started backend_id=${backend_id}")
+}
+
+fn start_connect_new(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Waiter, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let ci = client_index(s, waiter.client_id)
+    let .Some(c_idx) = ci else {
+        let _ = s.pool.remove_waiter(waiter.client_id)
+        let _ = s.pool.discard_backend(backend_id)
+        return
+    }
+    let password = s.clients[c_idx].user_password.clone()
+    let user = s.clients[c_idx].user_name.clone()
+    let database = s.clients[c_idx].database.clone()
+    let started: Option<std.os.TcpConnectStart> = try {
+        .Some(std.sys.Net.connect_start(s.upstream_addr)?)
+    } catch {
+        _ => .None,
+    }
+    match started {
+        .None => {
+            let _ = s.pool.discard_backend(backend_id)
+            drop_client(mut s, c_idx, true, "08006", "could not connect to upstream server", true, now)
+        },
+        .Some(start) => {
+            match start {
+                .Connected { fd: fd } => {
+                    let raw = std.os.into_raw(move fd)
+                    let cf = std.os.from_raw(raw)
+                    let nb = try {
+                        std.sys.Net.set_nonblocking(cf, true)?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    let _ = std.os.into_raw(move cf)
+                    if !nb {
+                        close_fd(raw)
+                        let _ = s.pool.discard_backend(backend_id)
+                        drop_client(mut s, c_idx, true, "08006", "could not configure upstream socket", true, now)
+                        return
+                    }
+                    let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, password, now, s.cfg.connect_timeout_ms)
+                    u.fd = raw
+                    u.begin_startup(now)
+                    let b = BackendConn.new(backend_id, raw, move u)
+                    s.backends.push(b)
+                    let bi = s.backends.len() - 1
+                    let _ = s.pool.mark_probing(backend_id)
+                    let _ = flush_backend(mut s, bi)
+                    update_backend_watch(mut s, bi)
+                    log_event(s, .Info, "backend connecting backend_id=${backend_id}")
+                },
+                .InProgress { fd: fd } => {
+                    let raw = std.os.into_raw(move fd)
+                    let cf = std.os.from_raw(raw)
+                    let nb = try {
+                        std.sys.Net.set_nonblocking(cf, true)?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    let _ = std.os.into_raw(move cf)
+                    if !nb {
+                        close_fd(raw)
+                        let _ = s.pool.discard_backend(backend_id)
+                        drop_client(mut s, c_idx, true, "08006", "could not configure upstream socket", true, now)
+                        return
+                    }
+                    let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, password, now, s.cfg.connect_timeout_ms)
+                    u.fd = raw
+                    u.phase = bloodpool.upstream.Phase.Connecting
+                    let b = BackendConn.new(backend_id, raw, move u)
+                    s.backends.push(b)
+                    let bi = s.backends.len() - 1
+                    update_backend_watch(mut s, bi)
+                    log_event(s, .Debug, "backend connect pending backend_id=${backend_id}")
+                },
+            }
+        },
+    }
+}
+
+fn head_has_pending_backend(s: Server) -> bool {
+    let head_opt = s.pool.head_waiter()
+    let w = match head_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    for i in 0..s.pool.backends.len() {
+        let b = s.pool.backends[i]
+        if b.owner_client == w.client_id {
+            if b.state == bloodpool.pool.BackendState.Connecting || b.state == bloodpool.pool.BackendState.Probing {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    if s.shutting_down {
+        return
+    }
+    if head_has_pending_backend(s) {
+        return
+    }
+    let outcome = s.pool.try_prepare_head(now)
+    match outcome {
+        .None => {
+            let _ = outcome
+        },
+        .ProbeIdle { waiter: w, backend_id: bid } => {
+            let _ = w
+            start_probe_idle(mut s, bid, now)
+        },
+        .ConnectNew { waiter: w, backend_id: bid, evicted_id: ev } => {
+            match ev {
+                .Some(eid) => {
+                    close_backend_conn(mut s, eid)
+                    log_event(s, .Debug, "backend evicted id=${eid}")
+                },
+                .None => {
+                    let _ = ev
+                },
+            }
+            start_connect_new(mut s, bid, w, now)
+        },
+    }
+}
+
+fn propose_cancel(mut s: Server, pid: u32, secret: u32, now: u64) needs { std.sys.Stdio, std.sys.Net } {
+    let entry_opt = s.cancel.lookup(pid, secret)
+    let .Some(entry) = entry_opt else {
+        log_event(s, .Info, "cancel ignored")
+        return
+    }
+    if entry.discard {
+        log_event(s, .Info, "cancel ignored (already canceled)")
+        return
+    }
+    let real_pid = entry.backend_pid
+    let real_secret = entry.backend_secret
+    let target = s.upstream_addr
+    let msg = bloodpool.protocol.cancel_request(real_pid, real_secret)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(target, Option.Some(std.os.Timespec { sec: 1, nsec: 0 }))?)
+    } catch {
+        _ => .None,
+    }
+    match fd_opt {
+        .None => log_event(s, .Warn, "cancel forward failed"),
+        .Some(fd) => {
+            let ok = try {
+                std.sys.Net.send(fd, msg)?
+                true
+            } catch {
+                _ => false,
+            }
+            std.sys.Net.close_quiet(move fd)
+            if ok {
+                log_event(s, .Info, "cancel forwarded")
+            } else {
+                log_event(s, .Warn, "cancel forward failed")
+            }
+        },
+    }
+    let _ = s.cancel.mark_backend_discard(real_pid, real_secret)
+    // Mark matching active backend discard-on-release if still tracked.
+    for i in 0..s.pool.backends.len() {
+        let b = s.pool.backends[i]
+        if b.state == bloodpool.pool.BackendState.Active {
+            match backend_index(s, b.id) {
+                .Some(idx) => {
+                    if s.backends[idx].upstream.backend_pid == real_pid && s.backends[idx].upstream.backend_secret == real_secret {
+                        let _ = s.pool.mark_discard(b.id)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let _ = now
+}
+
+pub fn after_backend_timeout(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let phase_opt = backend_index(s, backend_id)
+    let .Some(bi) = phase_opt else {
+        return
+    }
+    let phase = s.backends[bi].upstream.phase
+    match phase {
+        .Connecting => {
+            let owner = match s.pool.backend(backend_id) {
+                .Some(slot) => slot.owner_client,
+                .None => 0,
+            }
+            fail_startup_backend(mut s, backend_id, owner, now)
+        },
+        .Startup => {
+            let owner = match s.pool.backend(backend_id) {
+                .Some(slot) => slot.owner_client,
+                .None => 0,
+            }
+            fail_startup_backend(mut s, backend_id, owner, now)
+        },
+        .Probe => {
+            fail_waiting_probe(mut s, backend_id, now)
+        },
+        .ResetFirst | .ResetSecond => {
+            fail_reset(mut s, backend_id, now)
+        },
+        .Active => {
+            handle_active_backend_failure(mut s, backend_id, now)
+        },
+        .Idle => {},
+    }
+}
+
+pub fn handle_backend_failure(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    after_backend_timeout(mut s, backend_id, now)
+}
+
+fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlEvent, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let backend_id = s.backends[bi].id
+    match ev {
+        .None => {
+            let _ = flush_backend(mut s, bi)
+            update_backend_watch(mut s, bi)
+        },
+        .StartupComplete => {
+            s.backends[bi].upstream.begin_probe(now)
+            let _ = flush_backend(mut s, bi)
+            update_backend_watch(mut s, bi)
+            log_event(s, .Debug, "backend startup complete backend_id=${backend_id}")
+        },
+        .ProbeOk => {
+            let outcome = s.pool.finish_probe(backend_id, true, now)
+            match outcome {
+                .Ready { waiter: w, backend_id: bid } => {
+                    assign_backend(mut s, bid, w.client_id, now)
+                },
+                .Failed { backend_id: fid } => {
+                    close_backend_conn(mut s, fid)
+                },
+            }
+        },
+        .ResetFirstOk => {
+            let bi2 = backend_index(s, backend_id)
+            match bi2 {
+                .Some(idx) => {
+                    s.backends[idx].upstream.begin_reset_second(now)
+                    let _ = flush_backend(mut s, idx)
+                    update_backend_watch(mut s, idx)
+                },
+                .None => {},
+            }
+        },
+        .ResetOk => {
+            let outcome = s.pool.finish_reset(backend_id, true, s.shutting_down, now)
+            match outcome {
+                .CloseBackend { backend_id: cid } => close_backend_conn(mut s, cid),
+                .Idle { backend_id: iid } => {
+                    let bi2 = backend_index(s, iid)
+                    match bi2 {
+                        .Some(idx) => {
+                            s.backends[idx].upstream.enter_idle()
+                            update_backend_watch(mut s, idx)
+                        },
+                        .None => {},
+                    }
+                    log_event(s, .Info, "backend ready in pool backend_id=${iid}")
+                },
+                .Assign { backend_id: aid, waiter: w } => {
+                    assign_backend(mut s, aid, w.client_id, now)
+                },
+            }
+        },
+        .ProbeFailed => {
+            log_event(s, .Warn, "backend probe failed backend_id=${backend_id}")
+            fail_waiting_probe(mut s, backend_id, now)
+        },
+        .ResetFailed => {
+            log_event(s, .Warn, "backend reset failed backend_id=${backend_id}")
+            fail_reset(mut s, backend_id, now)
+        },
+        .Fatal => {
+            log_event(s, .Warn, "backend control protocol failure backend_id=${backend_id}")
+            let phase = s.backends[bi].upstream.phase
+            match phase {
+                .Startup => {
+                    let owner = match s.pool.backend(backend_id) {
+                        .Some(slot) => slot.owner_client,
+                        .None => 0,
+                    }
+                    fail_startup_backend(mut s, backend_id, owner, now)
+                },
+                .Probe => fail_waiting_probe(mut s, backend_id, now),
+                .ResetFirst | .ResetSecond => fail_reset(mut s, backend_id, now),
+                _ => handle_active_backend_failure(mut s, backend_id, now),
+            }
+        },
+    }
+}
+
+fn handle_backend_connect_writable(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let backend_id = s.backends[bi].id
+    let raw = s.backends[bi].fd
+    let cf = std.os.from_raw(raw)
+    let finish_ok: bool = try {
+        std.sys.Net.connect_finish(cf)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = std.os.into_raw(move cf)
+    if !finish_ok {
+        let owner = match s.pool.backend(backend_id) {
+            .Some(slot) => slot.owner_client,
+            .None => 0,
+        }
+        fail_startup_backend(mut s, backend_id, owner, now)
+        return
+    }
+    if !s.pool.mark_probing(backend_id) {
+        close_backend_conn(mut s, backend_id)
+        return
+    }
+    s.backends[bi].upstream.begin_startup(now)
+    let _ = flush_backend(mut s, bi)
+    update_backend_watch(mut s, bi)
+    log_event(s, .Debug, "backend connected backend_id=${backend_id}")
+}
+
+fn handle_control_failure(mut s: Server, backend_id: u64, phase: bloodpool.upstream.Phase, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    match phase {
+        .Startup => {
+            let owner = match s.pool.backend(backend_id) {
+                .Some(slot) => slot.owner_client,
+                .None => 0,
+            }
+            fail_startup_backend(mut s, backend_id, owner, now)
+        },
+        .Probe => fail_waiting_probe(mut s, backend_id, now),
+        .ResetFirst | .ResetSecond => fail_reset(mut s, backend_id, now),
+        _ => handle_active_backend_failure(mut s, backend_id, now),
+    }
+}
+
+fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    match read_some(s.backends[bi].fd, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            let ev = s.backends[bi].upstream.feed_control(temp.view_of(), now)
+            let backend_id = s.backends[bi].id
+            let phase = s.backends[bi].upstream.phase
+            if ev == bloodpool.upstream.ControlEvent.Fatal {
+                log_event(s, .Warn, "backend control failure backend_id=${backend_id} phase=${phase}")
+                handle_control_failure(mut s, backend_id, phase, now)
+                return
+            }
+            process_control_event(mut s, bi, ev, now)
+        },
+        .Blocked => {},
+        .Ended => {
+            let backend_id = s.backends[bi].id
+            let phase = s.backends[bi].upstream.phase
+            log_event(s, .Warn, "backend closed for control backend_id=${backend_id} phase=${phase}")
+            handle_control_failure(mut s, backend_id, phase, now)
+        },
+        .Failed => {
+            let backend_id = s.backends[bi].id
+            let phase = s.backends[bi].upstream.phase
+            log_event(s, .Warn, "backend read failed for control backend_id=${backend_id} phase=${phase}")
+            handle_control_failure(mut s, backend_id, phase, now)
+        },
+    }
+}
+
+fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let backend_id = s.backends[bi].id
+    let owner_opt = find_client_for_backend(s, backend_id)
+    let .Some(owner_idx) = owner_opt else {
+        let _ = s.pool.discard_backend(backend_id)
+        close_backend_conn(mut s, backend_id)
+        return
+    };
+    let .Some(b) = s.backends.try_remove(bi) else {
+        return
+    };
+    let .Some(c) = s.clients.try_remove(owner_idx) else {
+        s.backends.push(b)
+        return
+    };
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    match read_some(b.fd, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            let ev = bloodpool.relay.RelayParser.feed_backend(mut b.relay_back, mut c.relay_state, temp.view_of(), mut c.outbox, mut b.upstream)
+            if ev == bloodpool.relay.RelayResult.Ok {
+                s.backends.push(b)
+                s.clients.push(c)
+                let new_bi = s.backends.len() - 1
+                let new_ci = s.clients.len() - 1
+                let _ = flush_client(mut s, new_ci)
+                update_client_watch(mut s, new_ci)
+                update_backend_watch(mut s, new_bi)
+            } else {
+                let sqlstate = if ev == bloodpool.relay.RelayResult.CopyBoth { "0A000" } else { "08P01" }
+                let msg = if ev == bloodpool.relay.RelayResult.CopyBoth { "COPY BOTH is not supported" } else { "protocol error from upstream" }
+                close_fd(b.fd)
+                let _ = s.pool.discard_backend(backend_id)
+                close_client_detached(mut s, c, true, sqlstate, msg, true, now)
+            }
+        },
+        .Blocked => {
+            s.backends.push(b)
+            s.clients.push(c)
+        },
+        .Ended => {
+            log_event(s, .Warn, "backend closed while active backend_id=${backend_id}")
+            close_fd(b.fd)
+            let _ = s.pool.discard_backend(backend_id)
+            close_client_detached(mut s, c, true, "08006", "upstream connection lost", true, now)
+        },
+        .Failed => {
+            log_event(s, .Warn, "backend active read failed backend_id=${backend_id}")
+            close_fd(b.fd)
+            let _ = s.pool.discard_backend(backend_id)
+            close_client_detached(mut s, c, true, "08006", "upstream connection lost", true, now)
+        },
+    }
+}
+
+pub fn on_backend_event(mut s: Server, bi: u64, readable: bool, writable: bool, hangup: bool, error: bool, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let _ = error
+    let _ = hangup
+    if bi >= s.backends.len() {
+        return
+    }
+    let backend_id = s.backends[bi].id
+    let phase = s.backends[bi].upstream.phase
+    if phase == bloodpool.upstream.Phase.Connecting {
+        if writable || hangup || error {
+            handle_backend_connect_writable(mut s, bi, now)
+        }
+        return
+    }
+    if writable && s.backends[bi].upstream.outbox.len() > 0 {
+        let ok = flush_backend(mut s, bi)
+        if !ok {
+            handle_backend_failure(mut s, backend_id, now)
+            return
+        }
+        update_backend_watch(mut s, bi)
+        if s.backends[bi].upstream.phase == bloodpool.upstream.Phase.Active {
+            let owner = find_client_for_backend(s, backend_id)
+            match owner {
+                .Some(ci) => update_client_watch(mut s, ci),
+                .None => {},
+            }
+        }
+    }
+    if phase == bloodpool.upstream.Phase.Idle {
+        if readable || writable || hangup || error {
+            log_event(s, .Info, "idle backend closed backend_id=${backend_id}")
+            let _ = s.pool.discard_backend(backend_id)
+            close_backend_conn(mut s, backend_id)
+        }
+        return
+    }
+    if phase == bloodpool.upstream.Phase.Active {
+        if readable || hangup || error {
+            handle_backend_active_read(mut s, bi, now)
+        }
+    } else {
+        if readable || hangup || error {
+            drain_backend_control(mut s, bi, now)
+        }
+    }
+}
+
+fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    match read_some(s.clients[ci].fd, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            s.clients[ci].startup_buf.push_bytes(temp.view_of())
+            if s.clients[ci].startup_buf.len() > bloodpool.protocol.MAX_STARTUP_PACKET + 1024 {
+                drop_client(mut s, ci, true, "08P01", "startup packet too large", true, now)
+                return
+            }
+            loop {
+                if s.clients[ci].startup_buf.len() < 4 {
+                    break
+                }
+                let total: u64 = try {
+                    let hdr = s.clients[ci].startup_buf.view_of()[0..4]
+                    bloodpool.protocol.parse_startup_length(hdr)?
+                } catch {
+                    e => {
+                        drop_client(mut s, ci, true, e.sqlstate, e.msg, true, now)
+                        return
+                    },
+                }
+                if s.clients[ci].startup_buf.len() < total {
+                    break
+                }
+                let raw = Vec.with_capacity<u8>(total)
+                let view = s.clients[ci].startup_buf.view_of()
+                for j in 0..total {
+                    raw.push(view[j])
+                }
+                s.clients[ci].startup_buf.consume(total)
+                let packet: Option<bloodpool.protocol.StartupPacket> = try {
+                    .Some(bloodpool.protocol.parse_startup_packet(raw)?)
+                } catch {
+                    e => {
+                        drop_client(mut s, ci, true, e.sqlstate, e.msg, true, now)
+                        return
+                    },
+                }
+                let .Some(pkt) = packet else {
+                    return
+                }
+                match pkt {
+                    .SslRequest => {
+                        if s.clients[ci].refusals >= 2 {
+                            drop_client(mut s, ci, true, "08P01", "too many SSL negotiation attempts", true, now)
+                            return
+                        }
+                        s.clients[ci].refusals += 1
+                        s.clients[ci].outbox.push_byte('N')
+                        let _ = flush_client(mut s, ci)
+                        update_client_watch(mut s, ci)
+                    },
+                    .GssencRequest => {
+                        if s.clients[ci].refusals >= 2 {
+                            drop_client(mut s, ci, true, "08P01", "too many GSS negotiation attempts", true, now)
+                            return
+                        }
+                        s.clients[ci].refusals += 1
+                        s.clients[ci].outbox.push_byte('N')
+                        let _ = flush_client(mut s, ci)
+                        update_client_watch(mut s, ci)
+                    },
+                    .CancelRequest { pid: pid, secret: secret } => {
+                        propose_cancel(mut s, pid, secret, now)
+                        close_client_on_disconnect(mut s, ci, now)
+                        return
+                    },
+                    .Startup { user: user, database: db_opt, application_name: _ } => {
+                        let found = bloodpool.config.find_user(s.cfg, user)
+                        match found {
+                            .None => {
+                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                return
+                            },
+                            .Some(u) => {
+                                let db = match db_opt {
+                                    .Some(name) => name,
+                                    .None => u.name.clone(),
+                                }
+                                s.clients[ci].user_name = u.name
+                                s.clients[ci].database = db
+                                s.clients[ci].expected_password = u.password.clone()
+                                s.clients[ci].user_password = u.password
+                                s.clients[ci].phase = ClientPhase.Password
+                                s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                                if s.clients[ci].startup_buf.len() > 0 {
+                                    let leftover = s.clients[ci].startup_buf.view_of()
+                                    for j in 0..leftover.len() {
+                                        s.clients[ci].frame_buf.push_byte(leftover[j])
+                                    }
+                                    s.clients[ci].startup_buf.clear()
+                                }
+                                let challenge = bloodpool.protocol.auth_cleartext()
+                                s.clients[ci].outbox.push_bytes(challenge)
+                                let _ = flush_client(mut s, ci)
+                                update_client_watch(mut s, ci)
+                                log_event(s, .Debug, "client awaiting password fd=${s.clients[ci].fd}")
+                                return
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        .Blocked => {},
+        .Ended => close_client_on_disconnect(mut s, ci, now),
+        .Failed => close_client_on_disconnect(mut s, ci, now),
+    }
+}
+
+fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    match read_some(s.clients[ci].fd, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            s.clients[ci].frame_buf.push_bytes(temp.view_of())
+        },
+        .Blocked => return,
+        .Ended => {
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        },
+        .Failed => {
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        },
+    }
+    loop {
+        let frame = take_auth_frame(mut s.clients[ci].frame_buf)
+        match frame {
+            .NeedMore => return,
+            .Fatal => {
+                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                return
+            },
+            .Frame { tag: tag, payload: payload } => {
+                if tag != 'p' {
+                    drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                    return
+                }
+                let password: str = try {
+                    bloodpool.protocol.parse_cstring_payload(payload, bloodpool.protocol.MAX_PASSWORD_PAYLOAD)?
+                } catch {
+                    _ => {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    },
+                }
+                let expected = s.clients[ci].expected_password.clone()
+                let user_ok = s.clients[ci].user_name.len() > 0
+                let match_ok = constant_time_eq(password, expected)
+                if !user_ok || !match_ok {
+                    drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                    return
+                }
+                let uid = fnv1a64(s.clients[ci].user_name)
+                let did = fnv1a64(s.clients[ci].database)
+                let key = bloodpool.pool.PoolKey { user_id: uid, database_id: did }
+                s.clients[ci].key = key
+                s.clients[ci].phase = ClientPhase.Waiting
+                s.clients[ci].deadline_ms = 0
+                let ok = bloodpool.protocol.auth_ok()
+                s.clients[ci].outbox.push_bytes(ok)
+                let _ = flush_client(mut s, ci)
+                update_client_watch(mut s, ci)
+                let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
+                log_event(s, .Info, "client authenticated and queued id=${s.clients[ci].id}")
+                return
+            },
+        }
+    }
+}
+
+fn process_client_waiting(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    match read_some(s.clients[ci].fd, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            drop_client(mut s, ci, true, "08P01", "unexpected data while waiting for backend", true, now)
+        },
+        .Blocked => {},
+        .Ended => close_client_on_disconnect(mut s, ci, now),
+        .Failed => close_client_on_disconnect(mut s, ci, now),
+    }
+}
+
+fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let backend_id_opt = s.clients[ci].backend_id
+    let .Some(backend_id) = backend_id_opt else {
+        drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
+        return
+    };
+    let bi_opt = backend_index(s, backend_id)
+    let .Some(bi) = bi_opt else {
+        drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
+        return
+    };
+    let .Some(c) = s.clients.try_remove(ci) else {
+        return
+    };
+    let .Some(b) = s.backends.try_remove(bi) else {
+        s.clients.push(c)
+        return
+    };
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    match read_some(c.fd, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            let ev = bloodpool.relay.RelayParser.feed_frontend(mut c.relay_front, mut c.relay_state, temp.view_of(), mut b.upstream.outbox)
+            match ev {
+                .Ok => {
+                    s.backends.push(b)
+                    s.clients.push(c)
+                    let new_bi = s.backends.len() - 1
+                    let new_ci = s.clients.len() - 1
+                    let flushed = flush_backend(mut s, new_bi)
+                    if !flushed {
+                        let bid = s.backends[new_bi].id
+                        handle_active_backend_failure(mut s, bid, now)
+                        return
+                    }
+                    update_backend_watch(mut s, new_bi)
+                    update_client_watch(mut s, new_ci)
+                },
+                .Terminate => {
+                    let clean = bloodpool.pool.RelayState.is_clean(c.relay_state)
+                    s.backends.push(b)
+                    if !clean {
+                        let _ = s.pool.mark_discard(backend_id)
+                    }
+                    close_client_detached(mut s, c, !clean, "", "", false, now)
+                },
+                .Fatal => {
+                    s.backends.push(b)
+                    close_client_detached(mut s, c, true, "08P01", "frontend protocol error", true, now)
+                },
+                .CopyBoth => {
+                    s.backends.push(b)
+                    close_client_detached(mut s, c, true, "0A000", "COPY BOTH is not supported", true, now)
+                },
+            }
+        },
+        .Blocked => {
+            s.backends.push(b)
+            s.clients.push(c)
+        },
+        .Ended => {
+            s.backends.push(b)
+            close_client_detached(mut s, c, false, "", "", false, now)
+        },
+        .Failed => {
+            s.backends.push(b)
+            close_client_detached(mut s, c, false, "", "", false, now)
+        },
+    }
+}
+
+pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, hangup: bool, error: bool, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    if ci >= s.clients.len() {
+        return
+    }
+    let phase = s.clients[ci].phase
+    if phase == ClientPhase.Active {
+        if writable {
+            let ok = flush_client(mut s, ci)
+            if !ok {
+                close_client_on_disconnect(mut s, ci, now)
+                return
+            }
+            update_client_watch(mut s, ci)
+            match s.clients[ci].backend_id {
+                .Some(bid) => {
+                    match backend_index(s, bid) {
+                        .Some(bi) => update_backend_watch(mut s, bi),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        if readable {
+            process_client_active_read(mut s, ci, now)
+        } else if hangup || error {
+            close_client_on_disconnect(mut s, ci, now)
+        }
+        return
+    }
+    if writable {
+        let ok = flush_client(mut s, ci)
+        if !ok {
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        }
+        update_client_watch(mut s, ci)
+    }
+    if readable {
+        match phase {
+            .Startup => process_client_startup(mut s, ci, now),
+            .Password => process_client_password(mut s, ci, now),
+            .Waiting => process_client_waiting(mut s, ci, now),
+            .Active => {},
+        }
+    } else if hangup || error {
+        close_client_on_disconnect(mut s, ci, now)
+    }
+}
+
+pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    if !s.listener_active {
+        return
+    }
+    loop {
+        let l = std.os.from_raw(s.listener_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            _ => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else {
+            break
+        }
+        let raw = std.os.into_raw(move client)
+        let cf = std.os.from_raw(raw)
+        let nb = try {
+            std.sys.Net.set_nonblocking(cf, true)?
+            true
+        } catch {
+            _ => false,
+        }
+        let _ = std.os.into_raw(move cf)
+        if !nb {
+            close_fd(raw)
+            continue
+        }
+        if s.clients.len() >= s.cfg.max_client_conn {
+            close_fd(raw)
+            log_event(s, .Warn, "client rejected at max_client_conn")
+            continue
+        }
+        let c = Client.new(raw, now, s.cfg.connect_timeout_ms)
+        s.clients.push(c)
+        let ci = s.clients.len() - 1
+        update_client_watch(mut s, ci)
+        log_event(s, .Debug, "client accepted fd=${raw}")
+    }
+}
+
+fn close_listener(mut s: Server) needs { std.sys.Poll, std.sys.Net } {
+    if !s.listener_active {
+        return
+    }
+    std.sys.Poll.deregister(mut s.poll, s.listener_fd) ?? ()
+    close_fd(s.listener_fd)
+    s.listener_active = false
+}
+
+fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    if s.shutting_down {
+        s.shutdown_deadline_ms = now
+        return
+    }
+    s.shutting_down = true
+    s.shutdown_deadline_ms = std.u64.saturating_add(now, s.cfg.shutdown_timeout_ms)
+    log_event(s, .Info, "graceful shutdown started: ${reason}")
+    close_listener(mut s)
+    // Reject queued and not-yet-active clients.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.clients.len() {
+            if s.clients[i].phase != ClientPhase.Active {
+                found = .Some(i)
+                break
+            }
+        }
+        let idx_opt = found
+        let .Some(idx) = idx_opt else {
+            break
+        }
+        drop_client(mut s, idx, true, "57P01", "terminating connection due to administrator command", true, now)
+    }
+    // Close every non-active backend immediately.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.pool.backends.len() {
+            let b = s.pool.backends[i]
+            if b.state != bloodpool.pool.BackendState.Active {
+                found = .Some(b.id)
+                break
+            }
+        }
+        let bid_opt = found
+        let .Some(bid) = bid_opt else {
+            break
+        }
+        let _ = s.pool.discard_backend(bid)
+        close_backend_conn(mut s, bid)
+    }
+}
+
+fn force_shutdown(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    log_event(s, .Warn, "shutdown grace expired; closing remaining sessions")
+    while s.clients.len() > 0 {
+        drop_client(mut s, 0, true, "57P01", "terminating connection due to administrator command", true, now)
+    }
+    while s.backends.len() > 0 {
+        let .Some(b) = s.backends.try_remove(0) else {
+            break
+        }
+        close_fd(b.fd)
+    }
+    for i in 0..s.pool.backends.len() {
+        let b = s.pool.backends[i]
+        let _ = s.pool.discard_backend(b.id)
+    }
+    s.exit_now = true
+}
+
+pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    if s.shutting_down {
+        if now >= s.shutdown_deadline_ms {
+            force_shutdown(mut s, now)
+        }
+        return
+    }
+    // Client startup/auth deadlines.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.clients.len() {
+            let c = s.clients[i]
+            if (c.phase == ClientPhase.Startup || c.phase == ClientPhase.Password) && c.deadline_ms != 0 && c.deadline_ms <= now {
+                found = .Some(i)
+                break
+            }
+        }
+        let idx_opt = found
+        let .Some(idx) = idx_opt else {
+            break
+        }
+        let code = if s.clients[idx].phase == ClientPhase.Password { "28P01" } else { "08P01" }
+        drop_client(mut s, idx, true, code, "client startup or authentication timed out", true, now)
+    }
+    // Wait queue deadlines.
+    let expired = s.pool.expire_waiters(now)
+    for i in 0..expired.len() {
+        let w = expired[i]
+        match client_index(s, w.client_id) {
+            .Some(ci) => {
+                drop_client(mut s, ci, true, "53300", "too many clients and wait queue timeout expired", true, now)
+            },
+            .None => {},
+        }
+    }
+    // Upstream control phase deadlines.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.backends.len() {
+            let b = s.backends[i]
+            let phase = b.upstream.phase
+            if phase != bloodpool.upstream.Phase.Idle && phase != bloodpool.upstream.Phase.Active {
+                let deadline = b.upstream.deadline_ms
+                if deadline != 0 && deadline <= now {
+                    found = .Some(b.id)
+                    break
+                }
+            }
+        }
+        let bid_opt = found
+        let .Some(bid) = bid_opt else {
+            break
+        }
+        log_event(s, .Warn, "backend phase timed out backend_id=${bid}")
+        after_backend_timeout(mut s, bid, now)
+    }
+    // Idle expiry.
+    let idle_ids = s.pool.expire_idle(now)
+    for i in 0..idle_ids.len() {
+        let _ = s.pool.discard_backend(idle_ids[i])
+        close_backend_conn(mut s, idle_ids[i])
+    }
+}
+
+fn cleanup_server(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    while s.clients.len() > 0 {
+        let .Some(c) = s.clients.try_remove(0) else {
+            break
+        }
+        if c.cancel_registered {
+            let _ = s.cancel.remove(c.synth_pid, c.synth_secret)
+        }
+        close_fd(c.fd)
+    }
+    while s.backends.len() > 0 {
+        let .Some(b) = s.backends.try_remove(0) else {
+            break
+        }
+        close_fd(b.fd)
+    }
+    if s.listener_active {
+        close_fd(s.listener_fd)
+        s.listener_active = false
+    }
+    std.sys.Poll.close(mut s.poll) ?? ()
+}
+
+pub fn serve(move cfg: bloodpool.config.Config) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Signals,
+} {
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(poll) = poll_opt else {
+        std.sys.Stdio.eprintln("[bloodpool error] could not open poller")
+        return 1
+    }
+    let loopback = std.sys.Ipv4Addr.from_bits(2130706433)
+    let listen_addr = std.sys.SocketAddr.v4(loopback, cfg.listen_port)
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(listener_fd_lin) = listener_opt else {
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("[bloodpool error] could not bind listener")
+        return 1
+    }
+    let listener_nb = try {
+        std.sys.Net.set_nonblocking(listener_fd_lin, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !listener_nb {
+        std.sys.Net.close_quiet(move listener_fd_lin)
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("[bloodpool error] could not configure listener")
+        return 1
+    }
+    let listener_fd = std.os.into_raw(move listener_fd_lin)
+    if !set_watch(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        close_fd(listener_fd)
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("[bloodpool error] could not register listener")
+        return 1
+    }
+    let sig_list = Vec.new<std.sys.Signal>()
+    sig_list.push(std.sys.Signal.Int)
+    sig_list.push(std.sys.Signal.Term)
+    let sigs_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open(sig_list)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(sigs) = sigs_opt else {
+        close_fd(listener_fd)
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("[bloodpool error] could not open signal watcher")
+        return 1
+    }
+    let sig_watch_ok = match std.sys.Signals.poll_fd(sigs) {
+        .Some(bfd) => {
+            let fd = std.os.BorrowedFd.raw_fd(bfd)
+            set_watch(mut poll, fd, SIGNAL_TOKEN, std.sys.Interest.of(.Readable))
+        },
+        .None => false,
+    }
+    if !sig_watch_ok {
+        std.sys.Signals.close(move sigs) ?? ()
+        close_fd(listener_fd)
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("[bloodpool error] could not register signals")
+        return 1
+    }
+    let upstream_addr = std.sys.SocketAddr.v4(loopback, cfg.upstream_port)
+    let pool_state = bloodpool.pool.PoolState.new(cfg.max_server_conns, cfg.pool_size, cfg.wait_timeout_ms, cfg.idle_timeout_ms)
+    let s = Server {
+        cfg: cfg,
+        poll: poll,
+        listener_fd: listener_fd,
+        listener_active: true,
+        upstream_addr: upstream_addr,
+        pool: pool_state,
+        cancel: bloodpool.pool.CancelRouter.new(),
+        clients: Vec.new<Client>(),
+        backends: Vec.new<BackendConn>(),
+        shutting_down: false,
+        shutdown_deadline_ms: 0,
+        exit_now: false,
+        synth_counter: 0,
+    }
+    log_event(s, .Info, "listening port=${s.cfg.listen_port} upstream_port=${s.cfg.upstream_port} pool_size=${s.cfg.pool_size} max_client_conn=${s.cfg.max_client_conn} max_server_conns=${s.cfg.max_server_conns}")
+    let ready = Vec.with_capacity(std.sys.Poll.batch_capacity())
+    let exit_code: u8 = 0
+    loop {
+        let tick_now = now_ms()
+        run_timers(mut s, tick_now)
+        advance_waiters(mut s, tick_now)
+        if s.exit_now {
+            break
+        }
+        if s.shutting_down && s.clients.len() == 0 && s.backends.len() == 0 {
+            break
+        }
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut s.poll, mut ready, Option.Some(POLL_TIMEOUT_NS))?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                let raw = ev.token.raw
+                let ev_now = now_ms()
+                if raw == LISTENER_TOKEN {
+                    accept_all(mut s, ev_now)
+                } else if raw == SIGNAL_TOKEN {
+                    loop {
+                        let sig: Option<std.sys.Signal> = try {
+                            std.sys.Signals.try_recv(sigs)?
+                        } catch {
+                            _ => .None,
+                        }
+                        match sig {
+                            .None => break,
+                            .Some(sv) => {
+                                let reason = match sv {
+                                    .Term => "SIGTERM",
+                                    .Int => "SIGINT",
+                                    _ => "signal",
+                                }
+                                start_shutdown(mut s, ev_now, reason)
+                            },
+                        }
+                    }
+                } else if (raw & BACKEND_TAG) != 0 {
+                    let fd = (raw & 0xffff_ffff).to_i32() - 1
+                    let bi = backend_index_by_fd(s, fd)
+                    match bi {
+                        .Some(idx) => on_backend_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
+                        .None => {},
+                    }
+                } else {
+                    let fd = ((raw - CLIENT_TOKEN_BASE) & 0xffff_ffff).to_i32() - 1
+                    let ci = client_index_by_fd(s, fd)
+                    match ci {
+                        .Some(idx) => on_client_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
+                        .None => {},
+                    }
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(err) => {
+                let _ = err
+                log_event(s, .Error, "poll wait failed")
+                exit_code = 1
+                break
+            },
+            .None => {
+                if s.exit_now {
+                    break
+                }
+                let post_now = now_ms()
+                advance_waiters(mut s, post_now)
+                if s.shutting_down && s.clients.len() == 0 && s.backends.len() == 0 {
+                    break
+                }
+            },
+        }
+    }
+    cleanup_server(mut s)
+    std.sys.Signals.close(move sigs) ?? ()
+    exit_code
+}
+
+fn client_index_by_fd(s: Server, fd: i32) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].fd == fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn backend_index_by_fd(s: Server, fd: i32) -> Option<u64> {
+    for i in 0..s.backends.len() {
+        if s.backends[i].fd == fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "constant time password equality handles wrong lengths and chars" {
+    assert constant_time_eq("secret", "secret")
+    assert !constant_time_eq("secret", "secreT")
+    assert !constant_time_eq("secret", "secre")
+    assert !constant_time_eq("secret", "secret ")
+    assert !constant_time_eq("", "x")
+    assert constant_time_eq("", "")
+}
+
+test "auth frame assembler handles partial and complete frames" {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    buf.push_byte('p')
+    buf.push_u32_be(7)
+    buf.push_bytes([115, 101, 99, 0])
+    let a = take_auth_frame(mut buf)
+    match a {
+        .Frame { tag: tag, payload: payload } => {
+            assert tag == 'p'
+            assert payload.len() == 3
+        },
+        _ => assert false,
+    }
+    let b = take_auth_frame(mut buf)
+    assert b == AuthFrameRead.NeedMore
+    buf.push_byte('p')
+    buf.push_u32_be(3)
+    let c = take_auth_frame(mut buf)
+    assert c == AuthFrameRead.Fatal
+}
