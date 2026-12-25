@@ -3,12 +3,16 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # Canonical benchmark harness for the performance-parity phase.
-# Primary metric: perf_ratio (higher is better), the weaker of Bloodpool's
-# steady and connection-churn per-round TPS ratios against PgBouncer and PgCat.
-# Each round runs all three poolers close together in rotating order, so the
-# median of paired per-round ratios cancels host-load drift. A pooler comparison
-# uses the lower of its two median competitor ratios (the hardest competitor).
-# Secondary metrics: feature_score (gated at 100), steady/churn ratios and raw TPS.
+# Primary metric: cpu_perf_ratio (higher is better), the weaker of Bloodpool's
+# steady and connection-churn CPU-efficiency ratios against PgBouncer and PgCat.
+# CPU efficiency is competitor CPU-seconds per Bloodpool CPU-second per
+# transaction, measured from /proc for each pooler during the exact pgbench
+# window. It is stable on shared hosts, where TPS ratios swing with scheduler
+# contention; the TPS ratio remains reported as perf_ratio.
+# Each round runs all targets close together in rotating order and uses the
+# median of paired per-round ratios. A comparison uses the lower of its two
+# competitor ratios (the hardest competitor).
+# Secondary metrics: feature_score (gated at 100), TPS ratios, raw TPS medians.
 # Deterministic workload: fixed pgbench parameters, fresh PostgreSQL data dir,
 # local Docker images only, no network/time-of-day inputs.
 
@@ -182,6 +186,7 @@ run_feature_probes() {
 run_performance_benchmark() {
   POSTGRES_IMAGE="$POSTGRES_IMAGE" \
   POOLER_BIN="$POOLER_BIN" \
+  POOLER_CPU_LOG="${WORK_DIR}/pooler-cpu.tsv" \
   scripts/compare-poolers.sh \
     --poolers bloodpool,pgbouncer,pgcat \
     --runs 7 \
@@ -325,11 +330,140 @@ emit_perf_metrics() {
   ' "$results"
 }
 
+emit_cpu_metrics() {
+  local cpu_log="${WORK_DIR}/pooler-cpu.tsv"
+  [[ -s "$cpu_log" ]] || die "pooler CPU log missing"
+  awk -F '\t' '
+    function median(key, count,    i, j, t) {
+      for (i = 1; i <= count; i++) {
+        vals[i] = data[key, i] + 0
+      }
+      for (i = 2; i <= count; i++) {
+        t = vals[i]
+        j = i - 1
+        while (j >= 1 && vals[j] > t) {
+          vals[j + 1] = vals[j]
+          j--
+        }
+        vals[j + 1] = t
+      }
+      if (count % 2 == 1) {
+        return vals[(count + 1) / 2]
+      }
+      return (vals[count / 2] + vals[count / 2 + 1]) / 2
+    }
+    function cpu_median(target, workload, count,    i, j, t) {
+      for (i = 1; i <= count; i++) {
+        vals[i] = cpu_us[target SUBSEP workload SUBSEP i] + 0
+      }
+      for (i = 2; i <= count; i++) {
+        t = vals[i]
+        j = i - 1
+        while (j >= 1 && vals[j] > t) {
+          vals[j + 1] = vals[j]
+          j--
+        }
+        vals[j + 1] = t
+      }
+      if (count % 2 == 1) {
+        return vals[(count + 1) / 2]
+      }
+      return (vals[count / 2] + vals[count / 2 + 1]) / 2
+    }
+    /^#/ || $1 == "target" || NF == 0 { next }
+    NF != 5 {
+      printf "[autoresearch] malformed CPU log row at line %d\n", NR > "/dev/stderr"
+      exit 1
+    }
+    {
+      cputx[$1 SUBSEP $2 SUBSEP $3] = ($4 + 0) / ($5 + 0)
+      cpu_us[$1 SUBSEP $2 SUBSEP $3] = cputx[$1 SUBSEP $2 SUBSEP $3] * 1000000
+      seen_count[$1 SUBSEP $2]++
+    }
+    END {
+      ws[1] = "steady"
+      ws[2] = "churn"
+      targets[1] = "bloodpool"
+      targets[2] = "pgbouncer"
+      targets[3] = "pgcat"
+      for (ti = 1; ti <= 3; ti++) {
+        t = targets[ti]
+        for (wi = 1; wi <= 2; wi++) {
+          w = ws[wi]
+          n = seen_count[t SUBSEP w]
+          if (n < 5) {
+            printf "[autoresearch] missing CPU samples for %s/%s\n", t, w > "/dev/stderr"
+            exit 1
+          }
+          if (ti == 1) {
+            if (w == "steady") steady_n = n
+            else churn_n = n
+          } else if (n != (w == "steady" ? steady_n : churn_n)) {
+            printf "[autoresearch] unequal CPU sample counts for %s/%s\n", t, w > "/dev/stderr"
+            exit 1
+          }
+        }
+      }
+      for (wi = 1; wi <= 2; wi++) {
+        w = ws[wi]
+        n = (w == "steady" ? steady_n : churn_n)
+        for (r = 1; r <= n; r++) {
+          b = cputx["bloodpool" SUBSEP w SUBSEP r]
+          pgb = cputx["pgbouncer" SUBSEP w SUBSEP r]
+          pgc = cputx["pgcat" SUBSEP w SUBSEP r]
+          if (!(b > 0) || !(pgb > 0) || !(pgc > 0)) {
+            printf "[autoresearch] invalid CPU sample in %s round %d\n", w, r > "/dev/stderr"
+            exit 1
+          }
+          data[w "-pgb", r] = pgb / b
+          data[w "-pgc", r] = pgc / b
+        }
+        vs_pgb = median(w "-pgb", n)
+        vs_pgc = median(w "-pgc", n)
+        ratio = (vs_pgb < vs_pgc ? vs_pgb : vs_pgc)
+        med_b = cpu_median("bloodpool", w, n)
+        med_pgb = cpu_median("pgbouncer", w, n)
+        med_pgc = cpu_median("pgcat", w, n)
+        if (w == "steady") {
+          cpu_steady_ratio = ratio
+          cpu_steady_vs_pgb = vs_pgb
+          cpu_steady_vs_pgc = vs_pgc
+          b_cpu_steady = med_b
+          pgb_cpu_steady = med_pgb
+          pgc_cpu_steady = med_pgc
+        } else {
+          cpu_churn_ratio = ratio
+          cpu_churn_vs_pgb = vs_pgb
+          cpu_churn_vs_pgc = vs_pgc
+          b_cpu_churn = med_b
+          pgb_cpu_churn = med_pgb
+          pgc_cpu_churn = med_pgc
+        }
+      }
+      cpu_perf_ratio = (cpu_steady_ratio < cpu_churn_ratio ? cpu_steady_ratio : cpu_churn_ratio)
+      printf "METRIC bloodpool_steady_cpu_us=%.3f\n", b_cpu_steady
+      printf "METRIC pgbouncer_steady_cpu_us=%.3f\n", pgb_cpu_steady
+      printf "METRIC pgcat_steady_cpu_us=%.3f\n", pgc_cpu_steady
+      printf "METRIC cpu_steady_ratio=%.4f\n", cpu_steady_ratio
+      printf "METRIC cpu_steady_vs_pgbouncer=%.4f\n", cpu_steady_vs_pgb
+      printf "METRIC cpu_steady_vs_pgcat=%.4f\n", cpu_steady_vs_pgc
+      printf "METRIC bloodpool_churn_cpu_us=%.3f\n", b_cpu_churn
+      printf "METRIC pgbouncer_churn_cpu_us=%.3f\n", pgb_cpu_churn
+      printf "METRIC pgcat_churn_cpu_us=%.3f\n", pgc_cpu_churn
+      printf "METRIC cpu_churn_ratio=%.4f\n", cpu_churn_ratio
+      printf "METRIC cpu_churn_vs_pgbouncer=%.4f\n", cpu_churn_vs_pgb
+      printf "METRIC cpu_churn_vs_pgcat=%.4f\n", cpu_churn_vs_pgc
+      printf "METRIC cpu_perf_ratio=%.4f\n", cpu_perf_ratio
+    }
+  ' "$cpu_log"
+}
+
 build_pooler
 run_unit_tests
 start_postgres
 run_feature_probes
 run_performance_benchmark
 emit_perf_metrics
+emit_cpu_metrics
 
 printf '[autoresearch] harness complete\n' >&2

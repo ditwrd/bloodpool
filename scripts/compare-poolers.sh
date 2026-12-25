@@ -23,7 +23,8 @@ IFS=$'\n\t'
 #/
 #/ Environment overrides:
 #/   POSTGRES_IMAGE, PGBOUNCER_IMAGE, PGCAT_IMAGE, POOLER_BIN,
-#/   POOL_SIZE, MAX_CLIENT_CONN, MAX_SERVER_CONNS
+#/   POOL_SIZE, MAX_CLIENT_CONN, MAX_SERVER_CONNS,
+#/   POOLER_CPU_LOG (optional TSV path for per-run pooler CPU accounting)
 #/
 #/ Results are machine-specific. Use --baseline on the same host to detect
 #/ regressions; do not compare absolute TPS across different hosts.
@@ -35,6 +36,8 @@ POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09
 PGBOUNCER_IMAGE="${PGBOUNCER_IMAGE:-pgbouncer/pgbouncer@sha256:89f145c1f003340e9b38a37a8734013ec43d931abb9bd7ea739640f2348d4a67}"
 PGCAT_IMAGE="${PGCAT_IMAGE:-ghcr.io/postgresml/pgcat@sha256:627761f6dcbc8c0d17809445d7441518e2452c6d4fbdcc2a9986871d9e3e1176}"
 POOLER_BIN="${POOLER_BIN:-${REPO_ROOT}/bloodpool}"
+POOLER_CPU_LOG="${POOLER_CPU_LOG:-}"
+CLK_TCK="$(getconf CLK_TCK 2>/dev/null || printf '100')"
 
 SCALE="${SCALE:-5}"
 CLIENTS="${CLIENTS:-20}"
@@ -139,6 +142,34 @@ require_decimal() {
   if [[ ! "$value" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     fatal "${label}: expected numeric value, got '${value}'"
   fi
+}
+
+current_pooler_pid() {
+  if [[ -n "${CURRENT_POOLER_PID:-}" ]]; then
+    printf '%s\n' "$CURRENT_POOLER_PID"
+  elif [[ -n "${CURRENT_POOLER_CONTAINER:-}" ]]; then
+    docker inspect --format '{{.State.Pid}}' "$CURRENT_POOLER_CONTAINER" 2>/dev/null || true
+  fi
+}
+
+process_cpu_ticks() {
+  local pid="$1"
+  local total=0 f line rest
+  local -a fields
+  if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    printf '0\n'
+    return 0
+  fi
+  for f in /proc/"$pid"/task/*/stat; do
+    [[ -r "$f" ]] || continue
+    line="$(<"$f")"
+    rest="${line##*) }"
+    IFS=' ' read -r -a fields <<<"$rest" || true
+    if (( ${#fields[@]} >= 13 )); then
+      total=$(( total + fields[11] + fields[12] ))
+    fi
+  done
+  printf '%s\n' "$total"
 }
 
 validate_options() {
@@ -843,6 +874,7 @@ run_one_target() {
   local port run_dir warm_out warm_err warm_timeout
   local out_file err_file pg_name stop_file max_backends sampler_out
   local rc tps pcts p50 p95 p99 label
+  local cpu_pid="" cpu_ticks_start=0 cpu_ticks_end=0 cpu_seconds="" tx_count=""
 
   if [[ "$target" == "direct" ]]; then
     port="$PG_PORT"
@@ -892,12 +924,23 @@ run_one_target() {
   rm -f -- "$sampler_out" "$stop_file"
   start_sampler "$sampler_out" "$stop_file"
 
+  if [[ -n "$POOLER_CPU_LOG" && "$target" != "direct" ]]; then
+    cpu_pid="$(current_pooler_pid)"
+    if [[ -z "$cpu_pid" ]]; then
+      fatal "${label}: could not determine ${target} process id for CPU accounting"
+    fi
+    cpu_ticks_start="$(process_cpu_ticks "$cpu_pid")"
+  fi
+
   pg_name="compare-pgbench-$$-${RANDOM}"
   CONTAINERS+=("$pg_name")
   info "${label}: measuring ${DURATION}s with ${PGBENCH_ARGS[*]}"
   rc=0
   run_pgbench_measured "$pg_name" "$port" "$run_dir" "$((DURATION + 60))" \
     "${PGBENCH_ARGS[@]}" >"$out_file" 2>"$err_file" || rc=$?
+  if [[ -n "$cpu_pid" ]]; then
+    cpu_ticks_end="$(process_cpu_ticks "$cpu_pid")"
+  fi
   max_backends="$(stop_sampler "$sampler_out")"
 
   if (( rc != 0 )); then
@@ -931,6 +974,23 @@ run_one_target() {
     fatal "${label}: could not parse tps from pgbench output"
   fi
   require_decimal "$tps" "${label} tps"
+
+  if [[ -n "$cpu_pid" ]]; then
+    if (( cpu_ticks_end < cpu_ticks_start )); then
+      fatal "${label}: pooler CPU ticks went backwards"
+    fi
+    tx_count="$(awk '/number of transactions actually processed:/ { print $6; exit }' "$out_file")"
+    if [[ ! "$tx_count" =~ ^[1-9][0-9]*$ ]]; then
+      fatal "${label}: could not parse pgbench transaction count for CPU accounting"
+    fi
+    cpu_seconds="$(awk -v ticks="$((cpu_ticks_end - cpu_ticks_start))" -v hz="$CLK_TCK" 'BEGIN { printf "%.6f", ticks / hz }')"
+    if [[ ! -e "$POOLER_CPU_LOG" || ! -s "$POOLER_CPU_LOG" ]]; then
+      printf 'target\tworkload\trun\tcpu_seconds\ttransactions\n' >"$POOLER_CPU_LOG"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+      "$target" "$workload" "$round" "$cpu_seconds" "$tx_count" \
+      >>"$POOLER_CPU_LOG"
+  fi
 
   if ! pcts="$(percentiles_from_logs "$run_dir" "run" "$label")"; then
     fatal "${label}: could not compute latencies"
