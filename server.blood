@@ -722,24 +722,35 @@ pub fn Poll.interest(readable: bool, writable: bool) -> std.sys.Interest {
     interest
 }
 
-pub fn set_watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+pub fn set_watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest, registered: bool) -> bool needs { std.sys.Poll } {
     if interest.is_empty() {
-        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        if registered {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+        }
         return true
     }
     let token = std.sys.Token { raw: raw }
-    try {
-        std.sys.Poll.modify(mut poll, fd, token, interest)?
-        true
-    } catch {
-        std.sys.IoError { kind: _, path: _ } => {
-            try {
-                std.sys.Poll.register(mut poll, fd, token, interest)?
-                true
-            } catch {
-                std.sys.IoError { kind: _, path: _ } => false,
-            }
-        },
+    if !registered {
+        try {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    } else {
+        try {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                try {
+                    std.sys.Poll.register(mut poll, fd, token, interest)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+            },
+        }
     }
 }
 
@@ -821,7 +832,7 @@ pub fn update_client_watch(mut s: Server, ci: u64) needs { std.sys.Poll } {
     if s.clients[ci].watch_registered && same_interest(s.clients[ci].watch_interest, interest) {
         return
     }
-    let ok = set_watch(mut s.poll, fd, token, interest)
+    let ok = set_watch(mut s.poll, fd, token, interest, s.clients[ci].watch_registered)
     if ok {
         s.clients[ci].watch_interest = interest
         s.clients[ci].watch_registered = !interest.is_empty()
@@ -881,7 +892,7 @@ pub fn update_backend_watch(mut s: Server, bi: u64) needs { std.sys.Poll } {
     if s.backends[bi].watch_registered && same_interest(s.backends[bi].watch_interest, interest) {
         return
     }
-    let ok = set_watch(mut s.poll, fd, token, interest)
+    let ok = set_watch(mut s.poll, fd, token, interest, s.backends[bi].watch_registered)
     if ok {
         s.backends[bi].watch_interest = interest
         s.backends[bi].watch_registered = !interest.is_empty()
@@ -2772,18 +2783,6 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, s
             break
         }
         let raw = std.os.into_raw(move client)
-        let cf = std.os.from_raw(raw)
-        let nb = try {
-            std.sys.Net.set_nonblocking(cf, true)?
-            true
-        } catch {
-            _ => false,
-        }
-        let _ = std.os.into_raw(move cf)
-        if !nb {
-            close_fd(raw)
-            continue
-        }
         if s.clients.len() >= s.cfg.max_client_conn {
             close_fd(raw)
             log_event(s, .Warn, "client rejected at max_client_conn")
@@ -2996,19 +2995,7 @@ fn accept_metrics(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
             break
         }
         let raw = std.os.into_raw(move client)
-        let cf = std.os.from_raw(raw)
-        let nb = try {
-            std.sys.Net.set_nonblocking(cf, true)?
-            true
-        } catch {
-            _ => false,
-        }
-        let _ = std.os.into_raw(move cf)
-        if !nb {
-            close_fd(raw)
-            continue
-        }
-        let _ = set_watch(mut s.poll, raw, 0x5000_0000_0000_0000, std.sys.Interest.of(.Readable))
+        let _ = set_watch(mut s.poll, raw, 0x5000_0000_0000_0000, std.sys.Interest.of(.Readable), false)
         let ready_conn = Vec.with_capacity(std.sys.Poll.batch_capacity())
         let waited: u64 = try {
             std.sys.Poll.wait(mut s.poll, mut ready_conn, Option.Some(200_000_000))?
@@ -3140,7 +3127,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         return 1
     }
     let listener_fd = std.os.into_raw(move listener_fd_lin)
-    if !set_watch(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+    if !set_watch(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable), false) {
         close_fd(listener_fd)
         std.sys.Poll.close(mut poll) ?? ()
         std.sys.Stdio.eprintln("[bloodpool error] could not register listener")
@@ -3164,7 +3151,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
     let sig_watch_ok = match std.sys.Signals.poll_fd(sigs) {
         .Some(bfd) => {
             let fd = std.os.BorrowedFd.raw_fd(bfd)
-            set_watch(mut poll, fd, SIGNAL_TOKEN, std.sys.Interest.of(.Readable))
+            set_watch(mut poll, fd, SIGNAL_TOKEN, std.sys.Interest.of(.Readable), false)
         },
         .None => false,
     }
@@ -3207,7 +3194,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
             return 1
         }
         let m_raw = std.os.into_raw(move m_fd_lin)
-        if !set_watch(mut poll, m_raw, METRICS_TOKEN, std.sys.Interest.of(.Readable)) {
+        if !set_watch(mut poll, m_raw, METRICS_TOKEN, std.sys.Interest.of(.Readable), false) {
             close_fd(m_raw)
             std.sys.Signals.close(move sigs) ?? ()
             close_fd(listener_fd)
