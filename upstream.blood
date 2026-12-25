@@ -1,0 +1,546 @@
+namespace bloodpool.upstream
+
+
+pub const CONTROL_MAX_FRAME: u64 = 262144
+pub const CONTROL_MAX_INBOX: u64 = 524288
+pub const PARAM_MAX_ENTRIES: u64 = 64
+pub const PARAM_MAX_BYTES: u64 = 65536
+pub const PARAM_MAX_VALUE_BYTES: u64 = 8192
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Connecting,
+    Startup,
+    Probe,
+    ResetFirst,
+    ResetSecond,
+    Idle,
+    Active
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthStep {
+    WaitInitial,
+    WaitCleartextOk,
+    WaitSaslContinue,
+    WaitSaslFinal,
+    WaitAuthOk,
+    Done
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControlEvent {
+    None,
+    StartupComplete,
+    ProbeOk,
+    ProbeFailed,
+    ResetFirstOk,
+    ResetOk,
+    ResetFailed,
+    Fatal
+}
+
+pub struct ParamCache {
+    pub entries: Vec<(str, str)>,
+    pub total_bytes: u64,
+}
+
+pub fn ParamCache.new() -> ParamCache {
+    ParamCache { entries: [], total_bytes: 0 }
+}
+
+pub fn ParamCache.set(mut c: ParamCache, name: str, value: str) -> bool {
+    let add_bytes = name.len() + value.len()
+    if add_bytes > PARAM_MAX_VALUE_BYTES || c.total_bytes + add_bytes > PARAM_MAX_BYTES {
+        return false
+    }
+    for i in 0..c.entries.len() {
+        if c.entries[i].0 == name {
+            let old = c.entries[i].0.len() + c.entries[i].1.len()
+            let next_total = c.total_bytes - old + add_bytes
+            if next_total > PARAM_MAX_BYTES {
+                return false
+            }
+            c.entries[i] = (name.clone(), value.clone())
+            c.total_bytes = next_total
+            return true
+        }
+    }
+    if c.entries.len() >= PARAM_MAX_ENTRIES {
+        return false
+    }
+    c.entries.push((name.clone(), value.clone()))
+    c.total_bytes += add_bytes
+    true
+}
+
+pub fn ParamCache.messages(c: ParamCache) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in c.entries {
+        let msg = bloodpool.protocol.parameter_status(e.0, e.1)
+        out.push_bytes(msg)
+    }
+    out.into_vec()
+}
+
+pub fn parse_parameter_status(payload: [u8]) -> Option<(str, str)> {
+    if payload.len() < 2 || payload.len() > PARAM_MAX_VALUE_BYTES {
+        return Option<(str, str)>.None
+    }
+    let n = payload.len()
+    let first_end: u64 = 0
+    while first_end < n && payload[first_end] != 0 {
+        first_end += 1
+    }
+    if first_end == 0 || first_end >= n {
+        return Option<(str, str)>.None
+    }
+    let second_start = first_end + 1
+    let second_end: u64 = second_start
+    while second_end < n && payload[second_end] != 0 {
+        second_end += 1
+    }
+    if second_end >= n || second_end + 1 != n {
+        return Option<(str, str)>.None
+    }
+    let name: str = try {
+        std.bytes.to_str(payload[0..first_end])?
+    } catch {
+        std.Malformed { .. } => return Option<(str, str)>.None,
+    }
+    let value: str = try {
+        std.bytes.to_str(payload[second_start..second_end])?
+    } catch {
+        std.Malformed { .. } => return Option<(str, str)>.None,
+    }
+    Option<(str, str)>.Some((name, value))
+}
+
+pub fn parse_sasl_mechanisms(payload: [u8]) -> Option<Vec<str>> {
+    let n = payload.len()
+    if n < 5 {
+        return Option<Vec<str>>.None
+    }
+    let mechanisms: Vec<str> = []
+    let at: u64 = 4
+    let done = false
+    while !done {
+        if at >= n {
+            return Option<Vec<str>>.None
+        }
+        if payload[at] == 0 {
+            if at + 1 != n {
+                return Option<Vec<str>>.None
+            }
+            done = true
+        } else {
+            let start = at
+            while at < n && payload[at] != 0 {
+                at += 1
+            }
+            if at >= n || at - start > 64 {
+                return Option<Vec<str>>.None
+            }
+            let name: str = try {
+                std.bytes.to_str(payload[start..at])?
+            } catch {
+                std.Malformed { .. } => return Option<Vec<str>>.None,
+            }
+            mechanisms.push(name)
+            at += 1
+        }
+    }
+    Option<Vec<str>>.Some(mechanisms)
+}
+
+pub fn sasl_offers_scram(mechanisms: Vec<str>) -> bool {
+    for m in mechanisms {
+        if m == "SCRAM-SHA-256" {
+            return true
+        }
+    }
+    false
+}
+
+pub struct Upstream {
+    pub active: bool,
+    pub fd: i32,
+    pub pool_id: u64,
+    pub user_id: u64,
+    pub database_id: u64,
+    pub user: str,
+    pub database: str,
+    priv password: str,
+    pub phase: Phase,
+    pub auth_step: AuthStep,
+    pub scram_client: bloodpool.scram.ScramClient,
+    pub scram_started: bool,
+    pub cleared_sent: bool,
+    pub have_backend_key: bool,
+    pub backend_pid: u32,
+    pub backend_secret: u32,
+    pub params: ParamCache,
+    pub inbox: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub deadline_ms: u64,
+    pub timeout_ms: u64,
+    pub request_pending: bool,
+}
+
+pub fn Upstream.new(
+    pool_id: u64,
+    user_id: u64,
+    database_id: u64,
+    user: str,
+    database: str,
+    password: str,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Upstream {
+    Upstream {
+        active: true,
+        fd: -1,
+        pool_id,
+        user_id,
+        database_id,
+        user: user.clone(),
+        database: database.clone(),
+        password: password.clone(),
+        phase: Phase.Connecting,
+        auth_step: AuthStep.WaitInitial,
+        scram_client: bloodpool.scram.ScramClient.with_nonce("", ""),
+        scram_started: false,
+        cleared_sent: false,
+        have_backend_key: false,
+        backend_pid: 0,
+        backend_secret: 0,
+        params: ParamCache.new(),
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(1024),
+        deadline_ms: now_ms + timeout_ms,
+        timeout_ms,
+        request_pending: false,
+    }
+}
+
+pub fn Upstream.begin_startup(mut u: Upstream, now_ms: u64) {
+    u.phase = Phase.Startup
+    u.auth_step = AuthStep.WaitInitial
+    u.scram_started = false
+    u.cleared_sent = false
+    u.have_backend_key = false
+    u.backend_pid = 0
+    u.backend_secret = 0
+    u.params = ParamCache.new()
+    u.inbox.clear()
+    u.outbox.clear()
+    u.deadline_ms = now_ms + u.timeout_ms
+    let msg = bloodpool.protocol.startup_message(u.user, u.database)
+    u.outbox.push_bytes(msg)
+}
+
+pub fn Upstream.begin_probe(mut u: Upstream, now_ms: u64) {
+    u.phase = Phase.Probe
+    u.inbox.clear()
+    u.outbox.clear()
+    u.deadline_ms = now_ms + u.timeout_ms
+    let msg = bloodpool.protocol.query_message("")
+    u.outbox.push_bytes(msg)
+}
+
+pub fn Upstream.begin_reset(mut u: Upstream, now_ms: u64) {
+    u.phase = Phase.ResetFirst
+    u.inbox.clear()
+    u.outbox.clear()
+    u.deadline_ms = now_ms + u.timeout_ms
+    let q = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_one())
+    u.outbox.push_bytes(q)
+}
+
+pub fn Upstream.begin_reset_second(mut u: Upstream, now_ms: u64) {
+    u.phase = Phase.ResetSecond
+    u.inbox.clear()
+    u.deadline_ms = now_ms + u.timeout_ms
+    let q = bloodpool.protocol.query_message(bloodpool.pool.reset_statement_two())
+    u.outbox.push_bytes(q)
+}
+
+pub fn Upstream.enter_idle(mut u: Upstream) {
+    u.phase = Phase.Idle
+    u.deadline_ms = 0
+    u.inbox.clear()
+    u.outbox.clear()
+}
+
+pub fn Upstream.enter_active(mut u: Upstream) {
+    u.phase = Phase.Active
+    u.deadline_ms = 0
+    u.inbox.clear()
+    u.outbox.clear()
+}
+
+pub fn Upstream.param_messages(u: Upstream) -> Vec<u8> {
+    u.params.messages()
+}
+
+pub fn Upstream.update_param(mut u: Upstream, payload: [u8]) -> bool {
+    match parse_parameter_status(payload) {
+        .Some(pair) => u.params.set(pair.0, pair.1),
+        .None => false,
+    }
+}
+
+pub fn Upstream.phase_deadline(u: Upstream) -> u64 {
+    u.deadline_ms
+}
+
+priv fn append_auth_payload(mut u: Upstream, tag: u8, payload: std.bytes.Bytes) {
+    u.outbox.push_byte(tag)
+    u.outbox.push_u32_be((payload.len() + 4).to_u32())
+    u.outbox.push_bytes(payload.view_of())
+}
+
+priv fn send_sasl_initial(mut u: Upstream, now_ms: u64) -> bool needs { std.sys.Random } {
+    let nonce: str = try {
+        bloodpool.scram.random_nonce()?
+    } catch {
+        std.os.Errno { .. } => return false,
+    }
+    let client = bloodpool.scram.ScramClient.with_nonce(u.password, nonce)
+    let first = bloodpool.scram.ScramClient.client_first(client)
+    u.scram_client = client
+    u.scram_started = true
+    u.auth_step = AuthStep.WaitSaslContinue
+    let payload = std.bytes.Bytes.with_capacity(32 + first.len())
+    payload.push_str("SCRAM-SHA-256")
+    payload.push_byte(0)
+    payload.push_u32_be(first.len().to_u32())
+    payload.push_str(first)
+    append_auth_payload(mut u, 'p', payload)
+    u.deadline_ms = now_ms + u.timeout_ms
+    true
+}
+
+priv fn handle_auth_request(mut u: Upstream, payload: [u8], now_ms: u64) -> ControlEvent needs { std.sys.Random } {
+    if payload.len() < 4 {
+        return .Fatal
+    }
+    let code = std.bytes.load_u32_be(payload, 0)
+    if code == 0 {
+        if u.auth_step == AuthStep.WaitInitial || u.auth_step == AuthStep.WaitCleartextOk || u.auth_step == AuthStep.WaitAuthOk {
+            u.auth_step = AuthStep.Done
+            return .None
+        }
+        return .Fatal
+    }
+    if code == 3 {
+        if u.auth_step != AuthStep.WaitInitial || u.cleared_sent {
+            return .Fatal
+        }
+        u.cleared_sent = true
+        u.auth_step = AuthStep.WaitCleartextOk
+        let msg = bloodpool.protocol.password_message(u.password)
+        u.outbox.push_bytes(msg)
+        u.deadline_ms = now_ms + u.timeout_ms
+        return .None
+    }
+    if code == 10 {
+        if u.auth_step != AuthStep.WaitInitial || u.scram_started {
+            return .Fatal
+        }
+        let mechs = parse_sasl_mechanisms(payload)
+        match mechs {
+            .None => return .Fatal,
+            .Some(list) => {
+                if !sasl_offers_scram(list) {
+                    return .Fatal
+                }
+            },
+        }
+        if !send_sasl_initial(mut u, now_ms) {
+            return .Fatal
+        }
+        return .None
+    }
+    if code == 11 {
+        if u.auth_step != AuthStep.WaitSaslContinue || !u.scram_started {
+            return .Fatal
+        }
+        if payload.len() <= 4 || payload.len() > 8192 {
+            return .Fatal
+        }
+        let server_first: str = try {
+            std.bytes.to_str(payload[4..])?
+        } catch {
+            std.Malformed { .. } => return .Fatal,
+        }
+        let client_final: str = try {
+            bloodpool.scram.ScramClient.handle_server_first(mut u.scram_client, server_first)?
+        } catch {
+            bloodpool.scram.ScramError { .. } => return .Fatal,
+        }
+        let reply = std.bytes.Bytes.with_capacity(client_final.len())
+        reply.push_str(client_final)
+        append_auth_payload(mut u, 'p', reply)
+        u.auth_step = AuthStep.WaitSaslFinal
+        u.deadline_ms = now_ms + u.timeout_ms
+        return .None
+    }
+    if code == 12 {
+        if u.auth_step != AuthStep.WaitSaslFinal || !u.scram_started {
+            return .Fatal
+        }
+        if payload.len() <= 4 || payload.len() > 2048 {
+            return .Fatal
+        }
+        let server_final: str = try {
+            std.bytes.to_str(payload[4..])?
+        } catch {
+            std.Malformed { .. } => return .Fatal,
+        }
+        try {
+            bloodpool.scram.ScramClient.verify_server_final(u.scram_client, server_final)?
+        } catch {
+            bloodpool.scram.ScramError { .. } => return .Fatal,
+        }
+        u.auth_step = AuthStep.WaitAuthOk
+        return .None
+    }
+    .Fatal
+}
+
+priv fn handle_startup_frame(mut u: Upstream, tag: u8, payload: [u8], now_ms: u64) -> ControlEvent needs { std.sys.Random } {
+    if tag == 'R' {
+        return handle_auth_request(mut u, payload, now_ms)
+    }
+    if u.auth_step != AuthStep.Done {
+        return .Fatal
+    }
+    if tag == 'S' {
+        if !u.update_param(payload) {
+            return .Fatal
+        }
+        return .None
+    }
+    if tag == 'K' {
+        if u.have_backend_key || payload.len() != 8 {
+            return .Fatal
+        }
+        u.backend_pid = std.bytes.load_u32_be(payload, 0)
+        u.backend_secret = std.bytes.load_u32_be(payload, 4)
+        u.have_backend_key = true
+        return .None
+    }
+    if tag == 'N' {
+        return .None
+    }
+    if tag == 'Z' {
+        if payload.len() != 1 || payload[0] != 'I' || !u.have_backend_key {
+            return .Fatal
+        }
+        return .StartupComplete
+    }
+    .Fatal
+}
+
+priv fn handle_probe_frame(mut u: Upstream, tag: u8, payload: [u8]) -> ControlEvent {
+    if tag == 'Z' {
+        if payload.len() != 1 || payload[0] != 'I' {
+            return .ProbeFailed
+        }
+        return .ProbeOk
+    }
+    if tag == 'S' {
+        if !u.update_param(payload) {
+            return .ProbeFailed
+        }
+        return .None
+    }
+    if tag == 'N' {
+        return .None
+    }
+    if tag == 'I' || tag == 'C' {
+        return .None
+    }
+    .ProbeFailed
+}
+
+priv fn handle_reset_frame(mut u: Upstream, tag: u8, payload: [u8], second: bool) -> ControlEvent {
+    if tag == 'Z' {
+        if payload.len() != 1 || payload[0] != 'I' {
+            return .ResetFailed
+        }
+        if second {
+            return .ResetOk
+        }
+        return .ResetFirstOk
+    }
+    if tag == 'S' {
+        if !u.update_param(payload) {
+            return .ResetFailed
+        }
+        return .None
+    }
+    if tag == 'N' || tag == 'C' || tag == 'I' {
+        return .None
+    }
+    .ResetFailed
+}
+
+pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> ControlEvent needs { std.sys.Random } {
+    if u.phase == Phase.Connecting || u.phase == Phase.Idle || u.phase == Phase.Active {
+        return .Fatal
+    }
+    if data.len() > CONTROL_MAX_INBOX {
+        return .Fatal
+    }
+    if u.inbox.len() + data.len() > CONTROL_MAX_INBOX {
+        return .Fatal
+    }
+    u.inbox.push_bytes(data)
+    loop {
+        if u.inbox.len() < bloodpool.protocol.FRAME_HEADER_LEN {
+            return .None
+        }
+        let view = u.inbox.view_of()
+        let tag = view[0]
+        let len32 = std.bytes.load_u32_be(view, 1)
+        if len32 < 4 {
+            return .Fatal
+        }
+        let payload_len = len32.to_u64() - 4
+        if payload_len > CONTROL_MAX_FRAME {
+            return .Fatal
+        }
+        let total = 1 + len32.to_u64()
+        if u.inbox.len() < total {
+            return .None
+        }
+        let frame_view = u.inbox.view_of()
+        let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+        for i in 0..payload_len {
+            payload.push(frame_view[5 + i])
+        }
+        u.inbox.consume(total)
+        let event = if u.phase == Phase.Startup {
+            handle_startup_frame(mut u, tag, payload, now_ms)
+        } else if u.phase == Phase.Probe {
+            handle_probe_frame(mut u, tag, payload)
+        } else if u.phase == Phase.ResetFirst {
+            handle_reset_frame(mut u, tag, payload, false)
+        } else if u.phase == Phase.ResetSecond {
+            handle_reset_frame(mut u, tag, payload, true)
+        } else {
+            ControlEvent.Fatal
+        }
+        if event != .None {
+            if event == .Fatal || event == .ProbeFailed || event == .ResetFailed {
+                return event
+            }
+            if u.inbox.len() != 0 {
+                return ControlEvent.Fatal
+            }
+            return event
+        }
+    }
+}
