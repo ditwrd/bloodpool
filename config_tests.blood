@@ -138,9 +138,10 @@ test "hosts, pool mode, and log level are validated" {
     assert error_contains(config_with_extra("upstream_host = \"0.0.0.0\""), "upstream_host")
     assert error_contains(config_with_extra("upstream_host = \"127.0.0.2\""), "upstream_host")
     assert error_contains(config_with_extra("upstream_host = \"example.com\""), "upstream_host")
-    assert error_contains(config_with_extra("pool_mode = \"transaction\""), "pool_mode")
-    assert error_contains(config_with_extra("pool_mode = \"statement\""), "pool_mode")
+    assert parse_config(config_with_extra("pool_mode = \"transaction\""))?.pool_mode == "transaction"
+    assert parse_config(config_with_extra("pool_mode = \"statement\""))?.pool_mode == "statement"
     assert error_contains(config_with_extra("pool_mode = \"Session\""), "pool_mode")
+    assert error_contains(config_with_extra("pool_mode = \"txn\""), "pool_mode")
     assert error_contains(config_with_extra("log_level = \"trace\""), "log_level")
     assert error_contains(config_with_extra("log_level = \"INFO\""), "log_level")
     assert error_contains(config_with_extra("log_level = \"\""), "log_level")

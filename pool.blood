@@ -180,6 +180,15 @@ pub fn PoolState.head_waiter(p: PoolState) -> Option<Waiter> {
     }
 }
 
+pub fn PoolState.has_waiter(p: PoolState, client_id: u64) -> bool {
+    for i in 0..p.waiters.len() {
+        if p.waiters[i].client_id == client_id {
+            return true
+        }
+    }
+    false
+}
+
 pub fn PoolState.try_prepare_head(mut p: PoolState, now_ms: u64) -> PrepareOutcome {
     let head = match p.head_waiter() {
         .Some(w) => w

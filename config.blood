@@ -211,8 +211,8 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         fail ConfigError { msg: "upstream_host must be 127.0.0.1" }
     }
     let pool_mode: str = optional_string(entries, "pool_mode", "session")?
-    if pool_mode != "session" {
-        fail ConfigError { msg: "pool_mode must be session" }
+    if pool_mode != "session" && pool_mode != "transaction" && pool_mode != "statement" {
+        fail ConfigError { msg: "pool_mode must be session, transaction, or statement" }
     }
 
     let listen_port_i: i64 = required_int(entries, "listen_port")?
