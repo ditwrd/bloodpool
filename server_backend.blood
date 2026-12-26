@@ -631,6 +631,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
         .Moved { n: _ } => {
             let ev = bloodpool.relay.RelayResult.Ok
             let fast_done = false
+            let fast_stable = false
             let plain = !s.clients[owner_idx].tls.active
                 && !s.clients[owner_idx].tls.pending_write
                 && !s.backends[bi].tls.active
@@ -641,7 +642,6 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                     mut s.backends[bi].relay_back,
                     mut s.clients[owner_idx].relay_state,
                     s.read_scratch.view_of(),
-                    mut s.backends[bi].upstream,
                     s.backends[bi].prepared,
                 )
                 match pass {
@@ -649,6 +649,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                         let fd = s.clients[owner_idx].fd
                         let _ = send_slice_or_buffer(fd, s.read_scratch.view_of(), mut s.clients[owner_idx].outbox)
                         fast_done = true
+                        fast_stable = s.clients[owner_idx].outbox.len() == 0
                     },
                     .Fatal => {
                         ev = bloodpool.relay.RelayResult.Fatal
@@ -679,7 +680,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                     s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
                     release_backend(mut s, backend_id, true, now)
                     update_client_watch(mut s, owner_idx)
-                } else if !active_pair_watches_are_readable_only(s, owner_idx, bi) {
+                } else if !fast_stable && !active_pair_watches_are_readable_only(s, owner_idx, bi) {
                     update_client_watch(mut s, owner_idx)
                     update_backend_watch(mut s, bi)
                 }

@@ -35,7 +35,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
         drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
         return
     };
-    let bi_opt = backend_index(s, backend_id)
+    let bi_opt = backend_index_for_client(s, ci)
     let .Some(bi) = bi_opt else {
         drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
         return
@@ -45,6 +45,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
         .Moved { n: _ } => {
             let ev = bloodpool.relay.RelayResult.Ok
             let fast_done = false
+            let fast_stable = false
             let plain = !s.clients[ci].tls.active
                 && !s.clients[ci].tls.pending_write
                 && !s.backends[bi].tls.active
@@ -67,6 +68,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                             return
                         }
                         fast_done = true
+                        fast_stable = s.backends[bi].upstream.outbox.len() == 0
                     },
                     .Fatal => {
                         ev = bloodpool.relay.RelayResult.Fatal
@@ -96,7 +98,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                             return
                         }
                     }
-                    if !active_pair_watches_are_readable_only(s, ci, bi) {
+                    if !fast_stable && !active_pair_watches_are_readable_only(s, ci, bi) {
                         update_backend_watch(mut s, bi)
                         update_client_watch(mut s, ci)
                     }
@@ -276,13 +278,8 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
                 return
             }
             update_client_watch(mut s, ci)
-            match s.clients[ci].backend_id {
-                .Some(bid) => {
-                    match backend_index(s, bid) {
-                        .Some(bi) => update_backend_watch(mut s, bi),
-                        .None => {},
-                    }
-                },
+            match backend_index_for_client(s, ci) {
+                .Some(bi) => update_backend_watch(mut s, bi),
                 .None => {},
             }
         }

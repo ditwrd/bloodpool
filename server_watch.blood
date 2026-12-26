@@ -90,6 +90,23 @@ pub fn backend_index(s: Server, backend_id: u64) -> Option<u64> {
     .None
 }
 
+pub fn backend_index_for_client(s: Server, ci: u64) -> Option<u64> {
+    if ci >= s.clients.len() {
+        return .None
+    }
+    let backend_id = match s.clients[ci].backend_id {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    match s.clients[ci].backend_fd {
+        .Some(fd) => match backend_index_by_fd(s, fd) {
+            .Some(bi) => if s.backends[bi].id == backend_id { .Some(bi) } else { backend_index(s, backend_id) },
+            .None => backend_index(s, backend_id),
+        },
+        .None => backend_index(s, backend_id),
+    }
+}
+
 fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
     let read_ok = if c.phase == ClientPhase.Active {
         match c.backend_id {
