@@ -4,13 +4,17 @@ IFS=$'\n\t'
 
 #/ Usage: scripts/compare-poolers.sh [OPTIONS]
 #/
-#/ Benchmark Bloodpool against direct PostgreSQL and other session-mode poolers
-#/ on one host, one PostgreSQL image, one dataset, and one pgbench workload set.
+#/ Benchmark Bloodpool against direct PostgreSQL and external PostgreSQL poolers
+#/ on one host, one PostgreSQL image, one dataset, and one pooling mode.
+#/ Supports session, transaction, and statement pooling modes with the same
+#/ pgbench workload. Unsupported pooler/mode combinations are reported, not run.
 #/
 #/ Options:
 #/   --poolers LIST      Comma-separated targets:
-#/                       direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey
-#/                       (default: direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey)
+#/                       direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal
+#/                       (default: direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal)
+#/   --mode MODE         Pooling mode: session, transaction, statement (default: session)
+#/                       Query protocol: prepared for session steady, extended otherwise
 #/   --runs N            Measured runs per target/workload (default: 3)
 #/   --duration SEC      Measured pgbench duration in seconds (default: 10)
 #/   --warmup SEC        Warmup duration before each measured run (default: 2)
@@ -24,8 +28,8 @@ IFS=$'\n\t'
 #/
 #/ Environment overrides:
 #/   POSTGRES_IMAGE, PGBOUNCER_IMAGE, PGDOG_IMAGE, PGPOOL_IMAGE, ODYSSEY_IMAGE,
-#/   POOLER_BIN, POOL_SIZE, MAX_CLIENT_CONN, MAX_SERVER_CONNS,
-#/   POOLER_CPU_LOG (optional TSV path for per-run pooler CPU accounting)
+#/   PGCAT_IMAGE, PGAGROAL_IMAGE, POOLER_BIN, POOL_SIZE, MAX_CLIENT_CONN,
+#/   MAX_SERVER_CONNS, POOLER_CPU_LOG (optional TSV path for per-run pooler CPU accounting)
 #/
 #/ Results are machine-specific. Use --baseline on the same host to detect
 #/ regressions; do not compare absolute TPS across different hosts.
@@ -38,6 +42,8 @@ PGBOUNCER_IMAGE="${PGBOUNCER_IMAGE:-pgbouncer/pgbouncer@sha256:89f145c1f003340e9
 PGDOG_IMAGE="${PGDOG_IMAGE:-ghcr.io/pgdogdev/pgdog@sha256:09ca303e578b8cf281f6d45fc3acadd37f501ea6bd7112d7a292fa6b6d64a995}"
 PGPOOL_IMAGE="${PGPOOL_IMAGE:-pgpool/pgpool@sha256:d39fab4f35051a0ecac8f892bff67719e22555cf66151359d21778aafba09f86}"
 ODYSSEY_IMAGE="${ODYSSEY_IMAGE:-ghcr.io/yandex/odyssey@sha256:ca2fef5c81a806b14bf05a096fb6a3da0284ca4223987476b0b6768f49ea5644}"
+PGCAT_IMAGE="${PGCAT_IMAGE:-ghcr.io/postgresml/pgcat@sha256:627761f6dcbc8c0d17809445d7441518e2452c6d4fbdcc2a9986871d9e3e1176}"
+PGAGROAL_IMAGE="${PGAGROAL_IMAGE:-elevarq/pgagroal@sha256:36017745ebd98816c9adac5868965f32b06f72a4049b5fb107cd5bef629fbfcb}"
 POOLER_BIN="${POOLER_BIN:-${REPO_ROOT}/bloodpool}"
 POOLER_CPU_LOG="${POOLER_CPU_LOG:-}"
 CLK_TCK="$(getconf CLK_TCK 2>/dev/null || printf '100')"
@@ -52,7 +58,9 @@ POOL_SIZE="${POOL_SIZE:-10}"
 MAX_CLIENT_CONN="${MAX_CLIENT_CONN:-100}"
 MAX_SERVER_CONNS="${MAX_SERVER_CONNS:-50}"
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-0.2}"
-POOLERS_RAW="${POOLERS:-direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey}"
+POOLERS_RAW="${POOLERS:-direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal}"
+MODE="${MODE:-session}"
+QUERY_MODE=""
 BASELINE_PATH="${BASELINE:-}"
 RESULTS_OUT="${RESULTS_OUT:-}"
 MARKDOWN_OUT="${MARKDOWN_OUT:-}"
@@ -67,6 +75,22 @@ RESULTS_FILE=""
 STEADY_CLIENTS=0
 STEADY_JOBS=0
 DOCKER_VERSION=""
+MACHINE_HOST=""
+MACHINE_OS=""
+MACHINE_KERNEL=""
+MACHINE_ARCH=""
+MACHINE_CPUS=""
+MACHINE_CPU_MODEL=""
+MACHINE_SOCKETS=""
+MACHINE_CORES=""
+MACHINE_THREADS=""
+MACHINE_MEM_TOTAL_MIB=""
+MACHINE_MEM_AVAILABLE_MIB=""
+MACHINE_SWAP_TOTAL_MIB=""
+MACHINE_CGROUP_CPU_MAX=""
+MACHINE_CGROUP_MEM_MAX=""
+MACHINE_LOADAVG=""
+SKIPPED_NOTES=()
 CURRENT_POOLER_PID=""
 CURRENT_POOLER_CONTAINER=""
 CURRENT_POOLER_LOG=""
@@ -91,12 +115,13 @@ parse_args() {
         usage
         exit 0
         ;;
-      --poolers|--baseline|--results-out|--markdown-out)
+      --poolers|--mode|--baseline|--results-out|--markdown-out)
         if (( $# < 2 )); then
           fatal "missing value for $1"
         fi
         case "$1" in
           --poolers) POOLERS_RAW="$2" ;;
+          --mode) MODE="$2" ;;
           --baseline) BASELINE_PATH="$2" ;;
           --results-out) RESULTS_OUT="$2" ;;
           --markdown-out) MARKDOWN_OUT="$2" ;;
@@ -231,8 +256,28 @@ validate_options() {
   if [[ -n "$BASELINE_PATH" ]] && [[ ! -f "$BASELINE_PATH" ]]; then
     fatal "baseline file not found: ${BASELINE_PATH}"
   fi
-  STEADY_CLIENTS=$(( CLIENTS < POOL_SIZE ? CLIENTS : POOL_SIZE ))
+  case "$MODE" in
+    session)
+      QUERY_MODE="prepared"
+      STEADY_CLIENTS=$(( CLIENTS < POOL_SIZE ? CLIENTS : POOL_SIZE ))
+      ;;
+    transaction|statement)
+      QUERY_MODE="extended"
+      # Deliberately keep all clients connected so steady-state workload
+      # multiplexes more clients than pool_size, exercising the pool mode.
+      STEADY_CLIENTS="$CLIENTS"
+      if (( CLIENTS <= POOL_SIZE )); then
+        info "NOTE: ${MODE} mode with --clients ${CLIENTS} <= POOL_SIZE ${POOL_SIZE} does not force multiplexing"
+      fi
+      ;;
+    *)
+      fatal "--mode must be session, transaction, or statement, got '${MODE}'"
+      ;;
+  esac
   STEADY_JOBS=$(( JOBS < STEADY_CLIENTS ? JOBS : STEADY_CLIENTS ))
+  if [[ "$QUERY_MODE" == "prepared" ]] && (( JOBS != CLIENTS )); then
+    fatal "prepared query mode requires --jobs equal to --clients (got jobs=${JOBS}, clients=${CLIENTS}); pgbench -M prepared can hang when a thread blocks on a queued client"
+  fi
 }
 
 parse_targets() {
@@ -245,8 +290,8 @@ parse_targets() {
   fi
   for entry in "${entries[@]}"; do
     case "$entry" in
-      direct|bloodpool|pgbouncer|pgdog|pgpool|odyssey) ;;
-      *) fatal "unsupported pooler target: '${entry}' (allowed: direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey)" ;;
+      direct|bloodpool|pgbouncer|pgdog|pgpool|odyssey|pgcat|pgagroal) ;;
+      *) fatal "unsupported pooler target: '${entry}' (allowed: direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal)" ;;
     esac
     if (( ${#TARGETS[@]} > 0 )); then
       for ((pos = 0; pos < ${#TARGETS[@]}; pos++)); do
@@ -268,6 +313,39 @@ has_target() {
     fi
   done
   return 1
+}
+
+# Explicit, documented support matrix. Every skipped combination is logged and
+# included in the report so the comparison cannot silently drop a hard target.
+target_supports_mode() {
+  local target="$1" mode="$2"
+  case "${target}:${mode}" in
+    pgpool:transaction|pgpool:statement) return 1 ;;
+    pgcat:statement) return 1 ;;
+    pgagroal:statement) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+target_supports_workload() {
+  local target="$1" mode="$2" workload="$3"
+  case "${target}:${mode}:${workload}" in
+    # pgagroal 2.1.0 terminates with Bad file descriptor under pgbench --connect
+    # connection churn (session and transaction pipelines); steady state works.
+    pgagroal:*:churn) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+collect_active_targets() {
+  local workload="$1" target
+  ACTIVE_TARGETS=()
+  for target in "${TARGETS[@]}"; do
+    if target_supports_mode "$target" "$MODE" \
+      && target_supports_workload "$target" "$MODE" "$workload"; then
+      ACTIVE_TARGETS+=("$target")
+    fi
+  done
 }
 
 is_pid_running() {
@@ -345,6 +423,21 @@ cleanup() {
 
 port_is_open() {
   local port="$1" rc=0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$port" <<'PY' || rc=$?
+import socket
+import sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.2)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+    return "$rc"
+  fi
   timeout 0.2 bash -c "exec 3<>/dev/tcp/127.0.0.1/${port}" 2>/dev/null || rc=$?
   if [[ "$rc" -eq 0 ]]; then
     return 0
@@ -388,6 +481,45 @@ require_docker() {
   if [[ -z "$DOCKER_VERSION" ]]; then
     fatal "could not read Docker server version"
   fi
+}
+
+collect_machine_info() {
+  local lscpu_out="" quota period mem_limit
+  MACHINE_HOST="$(uname -n)"
+  MACHINE_KERNEL="$(uname -sr)"
+  MACHINE_ARCH="$(uname -m)"
+  MACHINE_CPUS="$(nproc 2>/dev/null || printf '?')"
+  MACHINE_OS="$( (. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}") || printf 'unknown' )"
+  MACHINE_CPU_MODEL="$(awk -F: '/^Model name:|^Hardware:|^Processor:/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+  lscpu_out="$(lscpu 2>/dev/null || true)"
+  if [[ -n "$lscpu_out" ]]; then
+    MACHINE_CPU_MODEL="${MACHINE_CPU_MODEL:-$(awk -F: '/^Model name:/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' <<<"$lscpu_out")}"
+    MACHINE_SOCKETS="$(awk -F: '/^Socket\(s\):/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' <<<"$lscpu_out")"
+    MACHINE_CORES="$(awk -F: '/^Core\(s\) per socket:/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' <<<"$lscpu_out")"
+    MACHINE_THREADS="$(awk -F: '/^Thread\(s\) per core:/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' <<<"$lscpu_out")"
+  fi
+  MACHINE_MEM_TOTAL_MIB="$(awk '/^MemTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || printf '?')"
+  MACHINE_MEM_AVAILABLE_MIB="$(awk '/^MemAvailable:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || printf '?')"
+  MACHINE_SWAP_TOTAL_MIB="$(awk '/^SwapTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || printf '?')"
+  MACHINE_CGROUP_CPU_MAX="unknown"
+  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    read -r quota period < /sys/fs/cgroup/cpu.max || true
+    if [[ "$quota" == "max" ]]; then
+      MACHINE_CGROUP_CPU_MAX="unlimited"
+    elif [[ -n "$quota" && -n "$period" ]]; then
+      MACHINE_CGROUP_CPU_MAX="${quota}/${period}"
+    fi
+  fi
+  MACHINE_CGROUP_MEM_MAX="unknown"
+  if [[ -r /sys/fs/cgroup/memory.max ]]; then
+    read -r mem_limit < /sys/fs/cgroup/memory.max || true
+    if [[ "$mem_limit" == "max" ]]; then
+      MACHINE_CGROUP_MEM_MAX="unlimited"
+    elif [[ "$mem_limit" =~ ^[0-9]+$ ]]; then
+      MACHINE_CGROUP_MEM_MAX="$(( mem_limit / 1024 / 1024 ))MiB"
+    fi
+  fi
+  MACHINE_LOADAVG="$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || printf '?')"
 }
 
 build_bloodpool() {
@@ -468,19 +600,35 @@ init_pgbench() {
 }
 
 write_results_header() {
-  local file="$1"
+  local file="$1" note
   {
-    printf '# compare-poolers.sh results v1\n'
+    printf '# compare-poolers.sh results v2\n'
     printf '# date_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf '# host=%s\n' "$(uname -n)"
-    printf '# kernel=%s\n' "$(uname -sr)"
-    printf '# cpus=%s\n' "$(nproc)"
+    printf '# mode=%s\n' "$MODE"
+    printf '# query_mode=session-steady:prepared;other:extended\n'
+    printf '# host=%s\n' "$MACHINE_HOST"
+    printf '# os=%s\n' "$MACHINE_OS"
+    printf '# kernel=%s\n' "$MACHINE_KERNEL"
+    printf '# arch=%s\n' "$MACHINE_ARCH"
+    printf '# cpus=%s\n' "$MACHINE_CPUS"
+    printf '# cpu_model=%s\n' "$MACHINE_CPU_MODEL"
+    printf '# cpu_sockets=%s\n' "$MACHINE_SOCKETS"
+    printf '# cpu_cores_per_socket=%s\n' "$MACHINE_CORES"
+    printf '# cpu_threads_per_core=%s\n' "$MACHINE_THREADS"
+    printf '# mem_total_mib=%s\n' "$MACHINE_MEM_TOTAL_MIB"
+    printf '# mem_available_mib_at_start=%s\n' "$MACHINE_MEM_AVAILABLE_MIB"
+    printf '# swap_total_mib=%s\n' "$MACHINE_SWAP_TOTAL_MIB"
+    printf '# cgroup_cpu_max=%s\n' "$MACHINE_CGROUP_CPU_MAX"
+    printf '# cgroup_mem_max=%s\n' "$MACHINE_CGROUP_MEM_MAX"
+    printf '# loadavg_1_5_15_at_start=%s\n' "$MACHINE_LOADAVG"
     printf '# docker_server=%s\n' "$DOCKER_VERSION"
     printf '# postgres_image=%s\n' "$POSTGRES_IMAGE"
     printf '# pgbouncer_image=%s\n' "$PGBOUNCER_IMAGE"
     printf '# pgdog_image=%s\n' "$PGDOG_IMAGE"
     printf '# pgpool_image=%s\n' "$PGPOOL_IMAGE"
     printf '# odyssey_image=%s\n' "$ODYSSEY_IMAGE"
+    printf '# pgcat_image=%s\n' "$PGCAT_IMAGE"
+    printf '# pgagroal_image=%s\n' "$PGAGROAL_IMAGE"
     printf '# scale=%s\n' "$SCALE"
     printf '# clients=%s\n' "$CLIENTS"
     printf '# jobs=%s\n' "$JOBS"
@@ -493,21 +641,28 @@ write_results_header() {
     printf '# max_client_conn=%s\n' "$MAX_CLIENT_CONN"
     printf '# max_server_conns=%s\n' "$MAX_SERVER_CONNS"
     printf '# targets=%s\n' "$POOLERS_RAW"
+    for note in "${SKIPPED_NOTES[@]}"; do
+      printf '# skipped=%s\n' "$note"
+    done
     printf 'target\tworkload\trun\ttps\tp50_ms\tp95_ms\tp99_ms\tmax_backends\tfailed\n'
   } >"$file"
 }
 
 write_bloodpool_config() {
-  local file="$1" port="$2"
+  local file="$1" port="$2" max_prepared=0
+  if [[ "$MODE" == "transaction" ]]; then
+    max_prepared=100
+  fi
   cat >"$file" <<EOF
 listen_host = "127.0.0.1"
 listen_port = ${port}
 upstream_host = "127.0.0.1"
 upstream_port = ${PG_PORT}
-pool_mode = "session"
+pool_mode = "${MODE}"
 pool_size = ${POOL_SIZE}
 max_client_conn = ${MAX_CLIENT_CONN}
 max_server_conns = ${MAX_SERVER_CONNS}
+max_prepared_statements = ${max_prepared}
 wait_timeout_ms = 30000
 idle_timeout_ms = 300000
 connect_timeout_ms = 5000
@@ -521,10 +676,13 @@ EOF
 }
 
 write_pgbouncer_config() {
-  local dir="$1" port="$2"
+  local dir="$1" port="$2" max_prepared=0
+  if [[ "$MODE" == "transaction" ]]; then
+    max_prepared=100
+  fi
   cat >"${dir}/pgbouncer.ini" <<EOF
 [databases]
-postgres = host=127.0.0.1 port=${PG_PORT} dbname=postgres pool_size=${POOL_SIZE} pool_mode=session
+postgres = host=127.0.0.1 port=${PG_PORT} dbname=postgres pool_size=${POOL_SIZE} pool_mode=${MODE}
 
 [pgbouncer]
 listen_addr = 127.0.0.1
@@ -532,13 +690,13 @@ listen_port = ${port}
 unix_socket_dir = /tmp
 auth_type = plain
 auth_file = /etc/pgbouncer/userlist.txt
-pool_mode = session
+pool_mode = ${MODE}
 max_client_conn = ${MAX_CLIENT_CONN}
 default_pool_size = ${POOL_SIZE}
 min_pool_size = 0
 reserve_pool_size = 0
 max_db_connections = ${MAX_SERVER_CONNS}
-max_prepared_statements = 100
+max_prepared_statements = ${max_prepared}
 server_reset_query = DISCARD ALL
 ignore_startup_parameters = extra_float_digits
 log_connections = 0
@@ -558,7 +716,7 @@ port = ${port}
 workers = 5
 default_pool_size = ${POOL_SIZE}
 min_pool_size = 0
-pooler_mode = "session"
+pooler_mode = "${MODE}"
 prepared_statements = "extended"
 auth_type = "md5"
 tls_verify = "disabled"
@@ -579,7 +737,7 @@ name = "${PG_USER}"
 database = "postgres"
 password = "${PG_PASSWORD}"
 pool_size = ${POOL_SIZE}
-pooler_mode = "session"
+pooler_mode = "${MODE}"
 EOF
   chmod 0600 "${dir}/pgdog.toml" "${dir}/users.toml"
 }
@@ -627,6 +785,88 @@ EOF
   chmod 0644 "${dir}/pgpool.conf"
 }
 
+write_pgcat_config() {
+  local dir="$1" port="$2"
+  cat >"${dir}/pgcat.toml" <<EOF
+[general]
+host = "127.0.0.1"
+port = ${port}
+enable_prometheus_exporter = false
+worker_threads = 5
+connect_timeout = 5000
+idle_timeout = 30000
+healthcheck_delay = 30000
+shutdown_timeout = 1000
+log_client_connections = false
+log_client_disconnections = false
+autoreload = 15000
+server_tls = false
+verify_server_certificate = false
+admin_username = "admin"
+admin_password = "admin"
+
+[plugins]
+
+[pools.postgres]
+pool_mode = "${MODE}"
+default_role = "primary"
+query_parser_enabled = false
+primary_reads_enabled = true
+sharding_function = "pg_bigint_hash"
+prepared_statements_cache_size = 100
+
+[pools.postgres.users.0]
+username = "${PG_USER}"
+password = "${PG_PASSWORD}"
+pool_size = ${POOL_SIZE}
+statement_timeout = 0
+
+[pools.postgres.shards.0]
+servers = [["127.0.0.1", ${PG_PORT}, "primary"]]
+database = "${PG_DB}"
+EOF
+  chmod 0644 "${dir}/pgcat.toml"
+}
+
+write_pgagroal_config() {
+  local dir="$1" port="$2" pipeline="$3" blocking="$4" initial="$5"
+  cat >"${dir}/pgagroal.conf" <<EOF
+[pgagroal]
+host = 127.0.0.1
+port = ${port}
+metrics = 0
+log_type = console
+log_level = warn
+max_connections = ${MAX_CLIENT_CONN}
+allow_unknown_users = false
+pipeline = ${pipeline}
+blocking_timeout = ${blocking}
+idle_timeout = 30000
+validation = off
+unix_socket_dir = /tmp
+
+[primary]
+host = 127.0.0.1
+port = ${PG_PORT}
+EOF
+  printf 'host all all 127.0.0.1/32 scram-sha-256\n' >"${dir}/pgagroal_hba.conf"
+  printf '%s %s %s %s 1\n' "$PG_USER" "$PG_DB" "$POOL_SIZE" "$initial" >"${dir}/pgagroal_databases.conf"
+  chmod 0644 "${dir}/pgagroal.conf" "${dir}/pgagroal_hba.conf" "${dir}/pgagroal_databases.conf"
+}
+
+prepare_pgagroal_auth() {
+  local dir="$1"
+  if ! docker run --rm --user "$(id -u):$(id -g)" \
+    --env HOME=/config \
+    --volume "${dir}:/config" \
+    --entrypoint sh "$PGAGROAL_IMAGE" -c '
+      printf "masterpass\nmasterpass\n" | pgagroal-admin master-key >/dev/null 2>&1
+      pgagroal-admin -f /config/pgagroal_users.conf -U postgres -P "$1" user add >/dev/null 2>&1
+    ' sh "$PG_PASSWORD"; then
+    fatal "failed to prepare pgagroal authentication files"
+  fi
+}
+
 wait_for_port() {
   local port="$1" label="$2" attempt running
   for ((attempt = 0; attempt < 400; attempt++)); do
@@ -658,7 +898,7 @@ wait_for_port() {
 start_target() {
   local target="$1" port="$2"
   local target_dir="$WORK_DIR/targets"
-  local cfg log name pid_cfg
+  local cfg log name pid_cfg pipeline blocking initial
 
   mkdir -p "$target_dir"
   CURRENT_POOLER_PID=""
@@ -740,7 +980,8 @@ start_target() {
         --env "USER_NAME=${PG_USER}" \
         --env "USER_PASSWORD=${PG_PASSWORD}" \
         --env USER_AUTH_TYPE=clear_text \
-        --env POOL_TYPE=session \
+        --env "POOL_TYPE=${MODE}" \
+        --env POOL_RESERVE_PREPARED_STATEMENT=yes \
         --env "POOL_SIZE=${POOL_SIZE}" \
         --env "CLIENT_MAX=${MAX_CLIENT_CONN}" \
         --env LOG_SESSION=no \
@@ -750,6 +991,51 @@ start_target() {
         --env LOG_STATS=no \
         "$ODYSSEY_IMAGE" >/dev/null; then
         fatal "failed to start odyssey container"
+      fi
+      CONTAINERS+=("$name")
+      ;;
+    pgcat)
+      cfg="${target_dir}/pgcat-${port}"
+      mkdir -p "$cfg"
+      write_pgcat_config "$cfg" "$port"
+      name="compare-pgcat-$$-${RANDOM}"
+      CURRENT_POOLER_CONTAINER="$name"
+      if ! docker run --detach --name "$name" \
+        --network host \
+        --volume "${cfg}:/etc/pgcat:ro" \
+        "$PGCAT_IMAGE" pgcat /etc/pgcat/pgcat.toml -l WARN >/dev/null; then
+        fatal "failed to start pgcat container"
+      fi
+      CONTAINERS+=("$name")
+      ;;
+    pgagroal)
+      cfg="${target_dir}/pgagroal-${port}"
+      mkdir -p "$cfg"
+      chmod 755 "$cfg"
+      if [[ "$MODE" == "transaction" ]]; then
+        pipeline="transaction"
+        initial="$POOL_SIZE"
+      else
+        pipeline="performance"
+        initial=1
+      fi
+      blocking=30
+      write_pgagroal_config "$cfg" "$port" "$pipeline" "$blocking" "$initial"
+      prepare_pgagroal_auth "$cfg"
+      name="compare-pgagroal-$$-${RANDOM}"
+      CURRENT_POOLER_CONTAINER="$name"
+      if ! docker run --detach --name "$name" \
+        --network host \
+        --user "$(id -u):$(id -g)" \
+        --env HOME=/config \
+        --volume "${cfg}:/config" \
+        --entrypoint pgagroal \
+        "$PGAGROAL_IMAGE" \
+        -c /config/pgagroal.conf \
+        -a /config/pgagroal_hba.conf \
+        -u /config/pgagroal_users.conf \
+        -l /config/pgagroal_databases.conf >/dev/null; then
+        fatal "failed to start pgagroal container"
       fi
       CONTAINERS+=("$name")
       ;;
@@ -764,12 +1050,17 @@ start_target() {
 build_workload_args() {
   local workload="$1" duration="$2"
   PGBENCH_ARGS=()
+  if [[ "$MODE" == "session" && "$workload" == "steady" ]]; then
+    QUERY_MODE="prepared"
+  else
+    QUERY_MODE="extended"
+  fi
   case "$workload" in
     churn)
-      PGBENCH_ARGS=(-c "$CLIENTS" -j "$JOBS" -T "$duration" -S -n -M prepared --connect --random-seed=42)
+      PGBENCH_ARGS=(-c "$CLIENTS" -j "$JOBS" -T "$duration" -S -n -M "$QUERY_MODE" --connect --random-seed=42)
       ;;
     steady)
-      PGBENCH_ARGS=(-c "$STEADY_CLIENTS" -j "$STEADY_JOBS" -T "$duration" -S -n -M prepared --random-seed=42)
+      PGBENCH_ARGS=(-c "$STEADY_CLIENTS" -j "$STEADY_JOBS" -T "$duration" -S -n -M "$QUERY_MODE" --random-seed=42)
       ;;
     *)
       fatal "unknown workload: ${workload}"
@@ -1071,8 +1362,8 @@ run_one_target() {
         fi
         fatal "${label}: warmup failed with status ${rc}"
       fi
-      if ! grep -q '^query mode: prepared$' "$warm_out"; then
-        fatal "${label}: warmup did not report prepared query mode"
+      if ! grep -q "^query mode: ${QUERY_MODE}$" "$warm_out"; then
+        fatal "${label}: warmup did not report ${QUERY_MODE} query mode"
       fi
       if ! warm_processed="$(parse_pgbench_processed "$warm_out")"; then
         cat "$warm_out" >&2 || true
@@ -1138,8 +1429,8 @@ run_one_target() {
   fi
 
   assert_pgbench_clean "$out_file" "$label"
-  if ! grep -q '^query mode: prepared$' "$out_file"; then
-    fatal "${label}: measured run did not report prepared query mode"
+  if ! grep -q "^query mode: ${QUERY_MODE}$" "$out_file"; then
+    fatal "${label}: measured run did not report ${QUERY_MODE} query mode"
   fi
   if [[ ! "$max_backends" =~ ^[1-9][0-9]*$ ]]; then
     fatal "${label}: sampler did not observe any upstream client backend (got '${max_backends}')"
@@ -1179,7 +1470,8 @@ run_one_target() {
     fi
     cpu_seconds="$(awk -v ticks="$((cpu_ticks_end - cpu_ticks_start))" -v hz="$CLK_TCK" 'BEGIN { printf "%.6f", ticks / hz }')"
     if [[ ! -e "$POOLER_CPU_LOG" || ! -s "$POOLER_CPU_LOG" ]]; then
-      printf 'target\tworkload\trun\tcpu_seconds\ttransactions\n' >"$POOLER_CPU_LOG"
+      printf '# mode=%s\n' "$MODE" >"$POOLER_CPU_LOG"
+      printf 'target\tworkload\trun\tcpu_seconds\ttransactions\n' >>"$POOLER_CPU_LOG"
     fi
     printf '%s\t%s\t%s\t%s\t%s\n' \
       "$target" "$workload" "$round" "$cpu_seconds" "$tx_count" \
@@ -1271,20 +1563,89 @@ summarize_results() {
   } >"$output"
 }
 
-emit_report() {
-  local summary="$1" baseline_summary="$2" report_file="$3"
-  local workload workflow_text
+summarize_cpu_log() {
+  local input="$1" output="$2"
   {
-    printf '# PostgreSQL session-pooler benchmark\n\n'
+    printf 'target\tworkload\truns\tmedian_cpu_us\n'
+    if [[ -s "$input" ]]; then
+      awk -F '\t' '
+        function median(key, count,    i, j, t) {
+          for (i = 1; i <= count; i++) {
+            vals[i] = data[key, i] + 0
+          }
+          for (i = 2; i <= count; i++) {
+            t = vals[i]
+            j = i - 1
+            while (j >= 1 && vals[j] > t) {
+              vals[j + 1] = vals[j]
+              j--
+            }
+            vals[j + 1] = t
+          }
+          if (count % 2 == 1) {
+            return vals[(count + 1) / 2]
+          }
+          return (vals[count / 2] + vals[count / 2 + 1]) / 2
+        }
+        /^#/ || $1 == "target" || NF == 0 { next }
+        NF != 5 {
+          printf "[compare-poolers] malformed CPU log row at line %d\n", NR > "/dev/stderr"
+          exit 1
+        }
+        {
+          key = $1 SUBSEP $2
+          if (!(key in seen)) {
+            seen[key] = 1
+            keys[++key_count] = key
+            target[key] = $1
+            workload[key] = $2
+          }
+          idx = ++count[key]
+          data[key, idx] = (($4 + 0) / ($5 + 0)) * 1000000
+        }
+        END {
+          for (k = 1; k <= key_count; k++) {
+            key = keys[k]
+            n = count[key]
+            printf "%s\t%s\t%d\t%.3f\n", target[key], workload[key], n, median(key, n)
+          }
+        }
+      ' "$input"
+    fi
+  } >"$output"
+}
+
+emit_report() {
+  local summary="$1" baseline_summary="$2" report_file="$3" cpu_summary="$4"
+  local workload workflow_text wl_query_mode resync_note="" pgb_prepared=0
+  if [[ "$MODE" == "transaction" ]]; then
+    resync_note=", prepared-statement cache=100"
+    pgb_prepared=100
+  fi
+  {
+    printf '# PostgreSQL %s-pooler benchmark\n\n' "$MODE"
     printf 'Generated: %s UTC\n\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf 'Host: %s; kernel: %s; CPUs: %s; Docker: %s\n\n' \
-      "$(uname -n)" "$(uname -sr)" "$(nproc)" "$DOCKER_VERSION"
+    printf '## Machine\n\n'
+    printf -- '- Host: %s (%s %s %s)\n' "$MACHINE_HOST" "$MACHINE_OS" "$MACHINE_KERNEL" "$MACHINE_ARCH"
+    printf -- '- CPU: %s; logical CPUs: %s; sockets: %s; cores/socket: %s; threads/core: %s\n' \
+      "$MACHINE_CPU_MODEL" "$MACHINE_CPUS" "$MACHINE_SOCKETS" "$MACHINE_CORES" "$MACHINE_THREADS"
+    printf -- '- Memory: %s MiB total, %s MiB available at start; swap: %s MiB; cgroup memory limit: %s\n' \
+      "$MACHINE_MEM_TOTAL_MIB" "$MACHINE_MEM_AVAILABLE_MIB" "$MACHINE_SWAP_TOTAL_MIB" "$MACHINE_CGROUP_MEM_MAX"
+    printf -- '- cgroup CPU limit: %s; load average at start: %s; Docker server: %s\n\n' \
+      "$MACHINE_CGROUP_CPU_MAX" "$MACHINE_LOADAVG" "$DOCKER_VERSION"
     printf '## Setup\n\n'
+    if [[ "$MODE" == "session" ]]; then
+      printf -- '- Pooling mode: `session`; pgbench query protocol: `prepared` for steady, `extended` for churn (Odyssey cannot run prepared `--connect`).\n'
+    else
+      printf -- '- Pooling mode: `%s`; pgbench query protocol: `extended` for both workloads.\n' "$MODE"
+    fi
     printf -- "- PostgreSQL: \`%s\`\n" "$POSTGRES_IMAGE"
     printf -- "- PgBouncer: \`%s\`\n" "$PGBOUNCER_IMAGE"
     printf -- "- PgDog: \`%s\`\n" "$PGDOG_IMAGE"
     printf -- "- Pgpool-II: \`%s\`\n" "$PGPOOL_IMAGE"
     printf -- "- Odyssey: \`%s\`\n" "$ODYSSEY_IMAGE"
+    printf -- "- PgCat: \`%s\`\n" "$PGCAT_IMAGE"
+    printf -- "- pgagroal: \`%s\`\n" "$PGAGROAL_IMAGE"
     printf -- "- Bloodpool: host binary \`%s\`\n" "$POOLER_BIN"
     printf -- '- Scale: %s; pool_size: %s; max_client_conn: %s; max_server_conns: %s\n' \
       "$SCALE" "$POOL_SIZE" "$MAX_CLIENT_CONN" "$MAX_SERVER_CONNS"
@@ -1292,27 +1653,56 @@ emit_report() {
       "$RUNS" "$WARMUP" "$DURATION"
     printf -- '- Target order rotates each round to reduce ordering bias.\n'
     printf -- '- Upstream PostgreSQL auth: SCRAM-SHA-256 for every target.\n'
-    printf -- "- Client auth: Bloodpool cleartext password, PgBouncer \`auth_type=plain\`, PgDog MD5, Pgpool-II SCRAM-SHA-256, Odyssey clear-text.\n"
-    printf -- "- PgBouncer runs with \`max_prepared_statements=100\`; PgDog runs \`pooler_mode=session\`, \`workers=5\`, extended prepared statements, \`auth_type=md5\`, query parser off, upstream TLS disabled, and connection logging off.\n"
-    printf -- "- Pgpool-II runs with \`pool_mode=session\`, \`num_init_children=%s\`, and \`max_pool=1\`; process-per-client means \`num_init_children\` is the concurrent upstream cap here. Its throwaway benchmark login is stored plaintext in \`pool_passwd\` so upstream SCRAM authentication works.\n" "$POOL_SIZE"
-    printf -- "- Odyssey runs with \`pool=session\`, \`pool_size=%s\`, and \`client_max=%s\`.\n" "$POOL_SIZE" "$MAX_CLIENT_CONN"
-    printf -- '- PgBouncer, PgDog, Pgpool-II, and Odyssey run in Docker containers; measurement is single-host loopback only.\n\n'
+    printf -- "- Client auth: Bloodpool cleartext password, PgBouncer \`auth_type=plain\`, PgDog MD5, Pgpool-II SCRAM-SHA-256, Odyssey clear-text, PgCat MD5, pgagroal SCRAM-SHA-256.\n"
+    printf -- "- Bloodpool runs \`pool_mode=%s\`, \`pool_size=%s\`, \`max_client_conn=%s\`%s.\n" "$MODE" "$POOL_SIZE" "$MAX_CLIENT_CONN" "$resync_note"
+    printf -- "- PgBouncer runs \`pool_mode=%s\`, \`max_prepared_statements=%s\`.\n" "$MODE" "$pgb_prepared"
+    printf -- "- PgDog runs \`pooler_mode=%s\`, \`workers=5\`, extended prepared statements, \`auth_type=md5\`, query parser off, upstream TLS disabled, and connection logging off.\n" "$MODE"
+    if [[ "$MODE" == "session" ]]; then
+      printf -- "- Pgpool-II runs with \`pool_mode=session\`, \`num_init_children=%s\`, and \`max_pool=1\`; process-per-client means \`num_init_children\` is the concurrent upstream cap here. Its throwaway benchmark login is stored plaintext in \`pool_passwd\` so upstream SCRAM authentication works.\n" "$POOL_SIZE"
+    fi
+    printf -- "- Odyssey runs with \`pool=%s\`, \`pool_size=%s\`, and \`client_max=%s\`.\n" "$MODE" "$POOL_SIZE" "$MAX_CLIENT_CONN"
+    printf -- "- PgCat runs \`pool_mode=%s\`, \`worker_threads=5\`, \`pool_size=%s\`, \`idle_timeout=30000\`, \`autoreload=15000\`, and \`prepared_statements_cache_size=100\`.\n" "$MODE" "$POOL_SIZE"
+    if [[ "$MODE" == "transaction" ]]; then
+      printf -- "- pgagroal runs \`pipeline=transaction\`, \`max_connections=%s\`, \`blocking_timeout=30\`, and pool limit max=%s initial=%s min=1.\n" "$MAX_CLIENT_CONN" "$POOL_SIZE" "$POOL_SIZE"
+    else
+      printf -- "- pgagroal runs \`pipeline=performance\`, \`max_connections=%s\`, \`blocking_timeout=30\`, and pool limit max=%s initial=1 min=1.\n" "$MAX_CLIENT_CONN" "$POOL_SIZE"
+    fi
+    printf -- '- PgBouncer, PgDog, Pgpool-II, Odyssey, PgCat, and pgagroal run in Docker containers; measurement is single-host loopback only.\n'
+    if (( ${#SKIPPED_NOTES[@]} > 0 )); then
+      printf '\n## Skipped combinations\n\n'
+      printf -- '- %s\n' "${SKIPPED_NOTES[@]}"
+    fi
+    printf '\n'
 
     for workload in churn steady; do
+      if [[ "$MODE" == "session" && "$workload" == "steady" ]]; then
+        wl_query_mode="prepared"
+      else
+        wl_query_mode="extended"
+      fi
       if [[ "$workload" == "churn" ]]; then
-        workflow_text="-c ${CLIENTS} -j ${JOBS} -T ${DURATION} -S -n -M prepared --connect"
+        workflow_text="-c ${CLIENTS} -j ${JOBS} -T ${DURATION} -S -n -M ${wl_query_mode} --connect"
         printf '## Workload: churn (connection per transaction)\n\n'
         printf "\`pgbench %s\`\n\n" "$workflow_text"
         printf "Each client transaction opens a new client connection; \`pool_size=%s\` limits concurrent upstream sessions.\n\n" "$POOL_SIZE"
       else
-        workflow_text="-c ${STEADY_CLIENTS} -j ${STEADY_JOBS} -T ${DURATION} -S -n -M prepared"
+        workflow_text="-c ${STEADY_CLIENTS} -j ${STEADY_JOBS} -T ${DURATION} -S -n -M ${wl_query_mode}"
         printf '## Workload: steady (persistent client connections)\n\n'
         printf "\`pgbench %s\`\n\n" "$workflow_text"
-        printf "Persistent clients fit within \`pool_size=%s\` so every client holds one upstream session.\n\n" "$POOL_SIZE"
+        if [[ "$MODE" == "session" ]]; then
+          printf "Persistent clients fit within \`pool_size=%s\` so every client holds one upstream session.\n\n" "$POOL_SIZE"
+        else
+          printf "Persistent clients (%s) exceed \`pool_size=%s\`, forcing every %s-mode pooler to multiplex client sessions over %s upstream connections.\n\n" "$STEADY_CLIENTS" "$POOL_SIZE" "$MODE" "$POOL_SIZE"
+        fi
       fi
-      printf '| Pooler | Runs | TPS median | TPS range | vs direct | p50 ms | p95 ms | p99 ms | Max upstream conns | Failed |\n'
-      printf '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n'
+      printf '| Pooler | Runs | TPS median | TPS range | vs direct | CPU µs/tx median | p50 ms | p95 ms | p99 ms | Max upstream conns | Failed |\n'
+      printf '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n'
       awk -F '\t' -v wl="$workload" '
+        FNR == NR {
+          if ($1 == "target" || /^#/ || NF == 0) next
+          cpu[$1 SUBSEP $2] = $4
+          next
+        }
         $1 == "target" || /^#/ || NF == 0 { next }
         {
           row[++rows] = $0
@@ -1328,11 +1718,16 @@ emit_report() {
             if (direct > 0) {
               ratio = sprintf("%.2fx", (f[4] + 0) / direct)
             }
-            printf "| %s | %s | %.2f | %.2f-%.2f | %s | %.3f | %.3f | %.3f | %s | %s |\n", \
-              f[1], f[3], f[4] + 0, f[5] + 0, f[6] + 0, ratio, f[7] + 0, f[8] + 0, f[9] + 0, f[10], f[11]
+            cpu_text = "n/a"
+            ck = f[1] SUBSEP f[2]
+            if (ck in cpu) {
+              cpu_text = sprintf("%.2f", cpu[ck] + 0)
+            }
+            printf "| %s | %s | %.2f | %.2f-%.2f | %s | %s | %.3f | %.3f | %.3f | %s | %s |\n", \
+              f[1], f[3], f[4] + 0, f[5] + 0, f[6] + 0, ratio, cpu_text, f[7] + 0, f[8] + 0, f[9] + 0, f[10], f[11]
           }
         }
-      ' "$summary"
+      ' "$cpu_summary" "$summary"
       printf '\n'
     done
 
@@ -1376,16 +1771,19 @@ emit_report() {
 
     printf '## Interpretation limits\n\n'
     printf -- "- Absolute results are host-specific; compare runs on the same host with \`--baseline\`.\n"
-    printf -- '- Session mode only. Transaction pooling, TLS, admin consoles, and other features are documented separately.\n'
+    printf -- "- This report covers \`%s\` pooling mode only; pgbench query protocols are listed in Setup and every mode is measured separately.\n" "$MODE"
+    printf -- '- Unsupported pooler/mode/workload combinations are listed under Skipped combinations and are not run or scored.\n'
     printf -- '- Latency percentiles are computed from pgbench client transaction logs for each run, then median across runs.\n'
+    printf -- "- \`CPU µs/tx\` is median pooler process-tree CPU time per transaction over the measured pgbench window from \`/proc\`; direct PostgreSQL has no pooler process.\n"
     printf -- "- \`Max upstream conns\` is sampled every %ss from \`pg_stat_activity\`.\n" "$SAMPLE_INTERVAL"
     printf -- "- Validation rejects a run whose raw sampled maximum exceeds \`pool_size\` by more than two connections, or that stays above \`pool_size\` for more than 50%% of samples; transient \`starting\` upstream connections during reconnects are included in the raw maximum.\n"
   } >"$report_file"
 }
 
 main() {
-  local round workload target offset pos
-  local baseline_summary report_file
+  local round workload target offset pos reason key
+  local baseline_summary report_file cpu_summary active_count
+  local -A skip_seen=()
 
   parse_args "$@"
   validate_options
@@ -1396,6 +1794,29 @@ main() {
   trap 'exit 143' TERM
 
   require_docker
+  collect_machine_info
+  info "Machine: ${MACHINE_HOST} | ${MACHINE_CPU_MODEL} | ${MACHINE_CPUS} CPUs | ${MACHINE_MEM_TOTAL_MIB} MiB RAM | cgroup_cpu=${MACHINE_CGROUP_CPU_MAX} cgroup_mem=${MACHINE_CGROUP_MEM_MAX} | load=${MACHINE_LOADAVG}"
+
+  SKIPPED_NOTES=()
+  for workload in churn steady; do
+    for target in "${TARGETS[@]}"; do
+      reason=""
+      if ! target_supports_mode "$target" "$MODE"; then
+        reason="mode ${MODE} not supported by ${target}"
+      elif ! target_supports_workload "$target" "$MODE" "$workload"; then
+        reason="${workload} workload not supported for ${target} in ${MODE} mode"
+      fi
+      if [[ -n "$reason" ]]; then
+        key="${target}/${workload}"
+        if [[ -z "${skip_seen[$key]:-}" ]]; then
+          skip_seen["$key"]=1
+          info "skip ${key}: ${reason}"
+          SKIPPED_NOTES+=("${key}: ${reason}")
+        fi
+      fi
+    done
+  done
+
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodpool-compare.XXXXXX")"
   info "Work directory: ${WORK_DIR}"
   if has_target bloodpool; then
@@ -1412,9 +1833,14 @@ main() {
 
   for ((round = 1; round <= RUNS; round++)); do
     for workload in churn steady; do
-      for ((offset = 0; offset < ${#TARGETS[@]}; offset++)); do
-        pos=$(( (offset + round - 1) % ${#TARGETS[@]} ))
-        target="${TARGETS[$pos]}"
+      collect_active_targets "$workload"
+      active_count=${#ACTIVE_TARGETS[@]}
+      if (( active_count == 0 )); then
+        fatal "no targets support ${MODE} mode with ${workload} workload"
+      fi
+      for ((offset = 0; offset < active_count; offset++)); do
+        pos=$(( (offset + round - 1) % active_count ))
+        target="${ACTIVE_TARGETS[$pos]}"
         run_one_target "$target" "$workload" "$round"
       done
     done
@@ -1422,6 +1848,8 @@ main() {
 
   info "Summarizing results"
   summarize_results "$RESULTS_FILE" "$WORK_DIR/summary.tsv"
+  cpu_summary="$WORK_DIR/cpu-summary.tsv"
+  summarize_cpu_log "$POOLER_CPU_LOG" "$cpu_summary"
   baseline_summary="$WORK_DIR/baseline-summary.tsv"
   if [[ -n "$BASELINE_PATH" ]]; then
     summarize_results "$BASELINE_PATH" "$baseline_summary"
@@ -1430,7 +1858,7 @@ main() {
   fi
 
   report_file="$WORK_DIR/report.md"
-  emit_report "$WORK_DIR/summary.tsv" "$baseline_summary" "$report_file"
+  emit_report "$WORK_DIR/summary.tsv" "$baseline_summary" "$report_file" "$cpu_summary"
 
   if [[ -n "$RESULTS_OUT" ]]; then
     mkdir -p -- "$(dirname -- "$RESULTS_OUT")"

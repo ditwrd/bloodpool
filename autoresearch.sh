@@ -2,25 +2,52 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-# Canonical benchmark harness for the performance-parity phase.
-# Primary metric: cpu_perf_ratio (higher is better), the weaker of Bloodpool's
-# steady and connection-churn CPU-efficiency ratios against every external
-# pooler target (PgBouncer, PgDog, Pgpool-II, Odyssey).
-# CPU efficiency is competitor CPU-seconds per Bloodpool CPU-second per
-# transaction, measured from /proc for each pooler during the exact pgbench
-# window. It is stable on shared hosts, where TPS ratios swing with scheduler
-# contention; the TPS ratio remains reported as perf_ratio.
-# Each round runs all targets close together in rotating order and uses the
-# median of paired per-round ratios. A comparison uses the lower of its
-# competitor ratios (the hardest competitor).
-# Secondary metrics: feature_score (gated at 100), TPS ratios, raw TPS medians.
-# Deterministic workload: fixed pgbench parameters, fresh PostgreSQL data dir,
-# local Docker images only, no network/time-of-day inputs.
+# Canonical benchmark harness for the all-mode performance-parity phase.
+#
+# Primary metric: cpu_perf_ratio (higher is better). It is the weakest (minimum)
+# paired CPU-efficiency ratio of Bloodpool against every supported external
+# pooler in every pooling mode (session, transaction, statement) and workload
+# (steady persistent clients, connection churn). CPU efficiency is competitor
+# CPU-seconds per Bloodpool CPU-second per transaction, measured from /proc for
+# each pooler during the exact measured pgbench window. It is more stable on a
+# shared host than TPS; TPS ratios remain reported as perf_ratio and per-scenario
+# metrics.
+#
+# Each mode runs every supported target close together in a rotating order and
+# uses the median of paired per-round ratios. A comparison uses the lower of its
+# competitor ratios (the hardest pooler). Unsupported pooler/mode/workload
+# combinations are explicitly skipped and reported by scripts/compare-poolers.sh;
+# they never silently weaken the comparison.
+#
+# Benchmark coverage:
+#   modes: session (pgbench -M prepared), transaction (extended), statement (extended)
+#   workloads: steady (persistent clients), churn (pgbench --connect)
+#   targets: direct, bloodpool, pgbouncer, pgdog, pgpool, odyssey, pgcat, pgagroal
+#   defaults: 3 runs, 5s measured + 1s warmup, scale 1, 20 clients, 20 jobs
+#
+# Secondary metrics: feature_score (gated at 100), perf_ratio, per-mode and
+# per-workload TPS/CPU ratios, per-competitor ratios, raw median TPS/CPU, and
+# machine metadata. Deterministic workload: fixed pgbench parameters, fresh
+# PostgreSQL data dir, local pinned Docker images only, no network/time-of-day
+# inputs.
+#
+# Diagnostic environment variables (canonical defaults used when unset):
+#   AUTORESEARCH_MODES, AUTORESEARCH_RUNS, AUTORESEARCH_DURATION,
+#   AUTORESEARCH_WARMUP, AUTORESEARCH_SCALE, AUTORESEARCH_CLIENTS,
+#   AUTORESEARCH_JOBS, AUTORESEARCH_POOLERS
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
+MODES="${AUTORESEARCH_MODES:-session,transaction,statement}"
+RUNS="${AUTORESEARCH_RUNS:-3}"
+DURATION="${AUTORESEARCH_DURATION:-5}"
+WARMUP="${AUTORESEARCH_WARMUP:-1}"
+SCALE="${AUTORESEARCH_SCALE:-1}"
+CLIENTS="${AUTORESEARCH_CLIENTS:-20}"
+JOBS="${AUTORESEARCH_JOBS:-$CLIENTS}"
+POOLERS="${AUTORESEARCH_POOLERS:-direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodpool-autoresearch.XXXXXX")"
 PG_CONTAINER="autoresearch-pg-$$"
 CERT_DIR="${WORK_DIR}/certs"
@@ -184,266 +211,244 @@ run_feature_probes() {
     || die "feature_score dropped below 100"
 }
 
+validate_modes() {
+  local mode
+  local -a modes=()
+  IFS=',' read -r -a modes <<< "$MODES"
+  if (( ${#modes[@]} == 0 )); then
+    die "AUTORESEARCH_MODES must not be empty"
+  fi
+  for mode in "${modes[@]}"; do
+    case "$mode" in
+      session|transaction|statement) ;;
+      *) die "invalid mode in AUTORESEARCH_MODES: '${mode}'" ;;
+    esac
+  done
+}
+
 run_performance_benchmark() {
-  POSTGRES_IMAGE="$POSTGRES_IMAGE" \
-  POOLER_BIN="$POOLER_BIN" \
-  POOLER_CPU_LOG="${WORK_DIR}/pooler-cpu.tsv" \
-  scripts/compare-poolers.sh \
-    --poolers bloodpool,pgbouncer,pgdog,pgpool,odyssey \
-    --runs 7 \
-    --duration 3 \
-    --warmup 1 \
-    --scale 1 \
-    --clients 10 \
-    --jobs 10 \
-    --results-out "${WORK_DIR}/bench-results.tsv" \
-    --markdown-out "${WORK_DIR}/bench-report.md" \
-    >"${WORK_DIR}/bench.stdout" 2>"${WORK_DIR}/bench.stderr" \
-    || {
-      cat "${WORK_DIR}/bench.stderr" >&2
-      die "performance benchmark failed"
-    }
+  local mode
+  local -a modes=()
+  validate_modes
+  IFS=',' read -r -a modes <<< "$MODES"
+  for mode in "${modes[@]}"; do
+    printf '[autoresearch] running mode=%s runs=%s duration=%ss warmup=%ss clients=%s jobs=%s scale=%s\n' \
+      "$mode" "$RUNS" "$DURATION" "$WARMUP" "$CLIENTS" "$JOBS" "$SCALE" >&2
+    POSTGRES_IMAGE="$POSTGRES_IMAGE" \
+    POOLER_BIN="$POOLER_BIN" \
+    POOLER_CPU_LOG="${WORK_DIR}/pooler-cpu-${mode}.tsv" \
+    scripts/compare-poolers.sh \
+      --mode "$mode" \
+      --poolers "$POOLERS" \
+      --runs "$RUNS" \
+      --duration "$DURATION" \
+      --warmup "$WARMUP" \
+      --scale "$SCALE" \
+      --clients "$CLIENTS" \
+      --jobs "$JOBS" \
+      --results-out "${WORK_DIR}/bench-${mode}.tsv" \
+      --markdown-out "${WORK_DIR}/bench-${mode}.md" \
+      >"${WORK_DIR}/bench-${mode}.stdout" 2>"${WORK_DIR}/bench-${mode}.stderr" \
+      || {
+        cat "${WORK_DIR}/bench-${mode}.stderr" >&2
+        cat "${WORK_DIR}/bench-${mode}.stdout" >&2
+        die "performance benchmark failed for mode ${mode}"
+      }
+    printf '[autoresearch] completed mode=%s\n' "$mode" >&2
+  done
 }
 
-emit_perf_metrics() {
-  local results="${WORK_DIR}/bench-results.tsv"
-  [[ -f "$results" ]] || die "benchmark results file missing"
-  awk -F '\t' '
-    function median(key, count,    i, j, t) {
-      for (i = 1; i <= count; i++) {
-        vals[i] = data[key, i] + 0
-      }
-      for (i = 2; i <= count; i++) {
-        t = vals[i]
-        j = i - 1
-        while (j >= 1 && vals[j] > t) {
-          vals[j + 1] = vals[j]
-          j--
-        }
-        vals[j + 1] = t
-      }
-      if (count % 2 == 1) {
-        return vals[(count + 1) / 2]
-      }
-      return (vals[count / 2] + vals[count / 2 + 1]) / 2
-    }
-    function tps_median(target, workload, count,    i, j, t) {
-      for (i = 1; i <= count; i++) {
-        vals[i] = tps[target SUBSEP workload SUBSEP i] + 0
-      }
-      for (i = 2; i <= count; i++) {
-        t = vals[i]
-        j = i - 1
-        while (j >= 1 && vals[j] > t) {
-          vals[j + 1] = vals[j]
-          j--
-        }
-        vals[j + 1] = t
-      }
-      if (count % 2 == 1) {
-        return vals[(count + 1) / 2]
-      }
-      return (vals[count / 2] + vals[count / 2 + 1]) / 2
-    }
-    /^#/ || $1 == "target" || NF == 0 { next }
-    {
-      tps[$1 SUBSEP $2 SUBSEP $3] = $4 + 0
-      seen_count[$1 SUBSEP $2]++
-    }
-    END {
-      ws[1] = "steady"
-      ws[2] = "churn"
-      targets[1] = "bloodpool"
-      targets[2] = "pgbouncer"
-      targets[3] = "pgdog"
-      targets[4] = "pgpool"
-      targets[5] = "odyssey"
-      for (ti = 1; ti <= 5; ti++) {
-        t = targets[ti]
-        for (wi = 1; wi <= 2; wi++) {
-          w = ws[wi]
-          n = seen_count[t SUBSEP w]
-          if (n < 5) {
-            printf "[autoresearch] missing benchmark samples for %s/%s\n", t, w > "/dev/stderr"
-            exit 1
-          }
-          if (ti == 1) {
-            if (w == "steady") steady_n = n
-            else churn_n = n
-          } else if (n != (w == "steady" ? steady_n : churn_n)) {
-            printf "[autoresearch] unequal sample counts for %s/%s\n", t, w > "/dev/stderr"
-            exit 1
-          }
-        }
-      }
-      for (wi = 1; wi <= 2; wi++) {
-        w = ws[wi]
-        n = (w == "steady" ? steady_n : churn_n)
-        for (ci = 2; ci <= 5; ci++) {
-          c = targets[ci]
-          for (r = 1; r <= n; r++) {
-            b = tps["bloodpool" SUBSEP w SUBSEP r]
-            cv = tps[c SUBSEP w SUBSEP r]
-            if (!(b > 0) || !(cv > 0)) {
-              printf "[autoresearch] invalid TPS sample for %s in %s round %d\n", c, w, r > "/dev/stderr"
-              exit 1
-            }
-            data[w "-" c, r] = b / cv
-          }
-          vs[c] = median(w "-" c, n)
-        }
-        ratio = vs[targets[2]]
-        for (ci = 3; ci <= 5; ci++) {
-          if (vs[targets[ci]] < ratio) ratio = vs[targets[ci]]
-        }
-        if (w == "steady") {
-          steady_ratio = ratio
-        } else {
-          churn_ratio = ratio
-        }
-        printf "METRIC bloodpool_%s_tps=%.3f\n", w, tps_median("bloodpool", w, n)
-        for (ci = 2; ci <= 5; ci++) {
-          c = targets[ci]
-          printf "METRIC %s_%s_tps=%.3f\n", c, w, tps_median(c, w, n)
-          if (w == "steady") {
-            printf "METRIC perf_steady_vs_%s=%.4f\n", c, vs[c]
-          } else {
-            printf "METRIC perf_churn_vs_%s=%.4f\n", c, vs[c]
-          }
-        }
-        if (w == "steady") {
-          printf "METRIC perf_steady_ratio=%.4f\n", ratio
-        } else {
-          printf "METRIC perf_churn_ratio=%.4f\n", ratio
-        }
-      }
-      perf_ratio = (steady_ratio < churn_ratio ? steady_ratio : churn_ratio)
-      printf "METRIC perf_ratio=%.4f\n", perf_ratio
-    }
-  ' "$results"
-}
+emit_metrics() {
+  python3 - "$WORK_DIR" "$MODES" "$RUNS" "$DURATION" "$WARMUP" "$CLIENTS" "$JOBS" "$SCALE" "$POOLERS" <<'PY'
+import statistics
+import sys
+from pathlib import Path
 
-emit_cpu_metrics() {
-  local cpu_log="${WORK_DIR}/pooler-cpu.tsv"
-  [[ -s "$cpu_log" ]] || die "pooler CPU log missing"
-  awk -F '\t' '
-    function median(key, count,    i, j, t) {
-      for (i = 1; i <= count; i++) {
-        vals[i] = data[key, i] + 0
-      }
-      for (i = 2; i <= count; i++) {
-        t = vals[i]
-        j = i - 1
-        while (j >= 1 && vals[j] > t) {
-          vals[j + 1] = vals[j]
-          j--
-        }
-        vals[j + 1] = t
-      }
-      if (count % 2 == 1) {
-        return vals[(count + 1) / 2]
-      }
-      return (vals[count / 2] + vals[count / 2 + 1]) / 2
-    }
-    function cpu_median(target, workload, count,    i, j, t) {
-      for (i = 1; i <= count; i++) {
-        vals[i] = cpu_us[target SUBSEP workload SUBSEP i] + 0
-      }
-      for (i = 2; i <= count; i++) {
-        t = vals[i]
-        j = i - 1
-        while (j >= 1 && vals[j] > t) {
-          vals[j + 1] = vals[j]
-          j--
-        }
-        vals[j + 1] = t
-      }
-      if (count % 2 == 1) {
-        return vals[(count + 1) / 2]
-      }
-      return (vals[count / 2] + vals[count / 2 + 1]) / 2
-    }
-    /^#/ || $1 == "target" || NF == 0 { next }
-    NF != 5 {
-      printf "[autoresearch] malformed CPU log row at line %d\n", NR > "/dev/stderr"
-      exit 1
-    }
-    {
-      cputx[$1 SUBSEP $2 SUBSEP $3] = ($4 + 0) / ($5 + 0)
-      cpu_us[$1 SUBSEP $2 SUBSEP $3] = cputx[$1 SUBSEP $2 SUBSEP $3] * 1000000
-      seen_count[$1 SUBSEP $2]++
-    }
-    END {
-      ws[1] = "steady"
-      ws[2] = "churn"
-      targets[1] = "bloodpool"
-      targets[2] = "pgbouncer"
-      targets[3] = "pgdog"
-      targets[4] = "pgpool"
-      targets[5] = "odyssey"
-      for (ti = 1; ti <= 5; ti++) {
-        t = targets[ti]
-        for (wi = 1; wi <= 2; wi++) {
-          w = ws[wi]
-          n = seen_count[t SUBSEP w]
-          if (n < 5) {
-            printf "[autoresearch] missing CPU samples for %s/%s\n", t, w > "/dev/stderr"
-            exit 1
-          }
-          if (ti == 1) {
-            if (w == "steady") steady_n = n
-            else churn_n = n
-          } else if (n != (w == "steady" ? steady_n : churn_n)) {
-            printf "[autoresearch] unequal CPU sample counts for %s/%s\n", t, w > "/dev/stderr"
-            exit 1
-          }
-        }
-      }
-      for (wi = 1; wi <= 2; wi++) {
-        w = ws[wi]
-        n = (w == "steady" ? steady_n : churn_n)
-        for (ci = 2; ci <= 5; ci++) {
-          c = targets[ci]
-          for (r = 1; r <= n; r++) {
-            b = cputx["bloodpool" SUBSEP w SUBSEP r]
-            cv = cputx[c SUBSEP w SUBSEP r]
-            if (!(b > 0) || !(cv > 0)) {
-              printf "[autoresearch] invalid CPU sample for %s in %s round %d\n", c, w, r > "/dev/stderr"
-              exit 1
-            }
-            data[w "-" c, r] = cv / b
-          }
-          vs[c] = median(w "-" c, n)
-        }
-        ratio = vs[targets[2]]
-        for (ci = 3; ci <= 5; ci++) {
-          if (vs[targets[ci]] < ratio) ratio = vs[targets[ci]]
-        }
-        if (w == "steady") {
-          cpu_steady_ratio = ratio
-        } else {
-          cpu_churn_ratio = ratio
-        }
-        printf "METRIC bloodpool_%s_cpu_us=%.3f\n", w, cpu_median("bloodpool", w, n)
-        for (ci = 2; ci <= 5; ci++) {
-          c = targets[ci]
-          printf "METRIC %s_%s_cpu_us=%.3f\n", c, w, cpu_median(c, w, n)
-          if (w == "steady") {
-            printf "METRIC cpu_steady_vs_%s=%.4f\n", c, vs[c]
-          } else {
-            printf "METRIC cpu_churn_vs_%s=%.4f\n", c, vs[c]
-          }
-        }
-        if (w == "steady") {
-          printf "METRIC cpu_steady_ratio=%.4f\n", ratio
-        } else {
-          printf "METRIC cpu_churn_ratio=%.4f\n", ratio
-        }
-      }
-      cpu_perf_ratio = (cpu_steady_ratio < cpu_churn_ratio ? cpu_steady_ratio : cpu_churn_ratio)
-      printf "METRIC cpu_perf_ratio=%.4f\n", cpu_perf_ratio
-    }
-  ' "$cpu_log"
+work_dir = Path(sys.argv[1])
+modes = [m for m in sys.argv[2].split(",") if m]
+runs = int(sys.argv[3])
+duration = sys.argv[4]
+warmup = sys.argv[5]
+clients = sys.argv[6]
+jobs = sys.argv[7]
+scale = sys.argv[8]
+poolers_raw = sys.argv[9]
+workloads = ["steady", "churn"]
+
+tps = {}
+cpu_us = {}
+headers = {}
+skipped = []
+
+for mode in modes:
+    results_path = work_dir / f"bench-{mode}.tsv"
+    cpu_path = work_dir / f"pooler-cpu-{mode}.tsv"
+    if not results_path.is_file():
+        sys.exit(f"missing results file for mode {mode}: {results_path}")
+    if not cpu_path.is_file():
+        sys.exit(f"missing CPU log for mode {mode}: {cpu_path}")
+    mode_header = None
+    for raw in results_path.read_text().splitlines():
+        if raw.startswith("# "):
+            line = raw[2:]
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k == "skipped":
+                    skipped.append(f"{mode}: {v}")
+                elif mode not in headers and k not in ("date_utc",):
+                    headers[k] = v
+                if k == "mode":
+                    mode_header = v
+            continue
+        if not raw or raw.startswith("target\t"):
+            continue
+        f = raw.split("\t")
+        if len(f) != 9:
+            sys.exit(f"malformed results row in {results_path}: {raw!r}")
+        target, workload, run_s, tps_s, _p50, _p95, _p99, _maxb, failed_s = f
+        if int(failed_s) != 0:
+            sys.exit(f"failed transactions recorded for {mode}/{target}/{workload}/run {run_s}")
+        run = int(run_s)
+        key = (mode, target, workload, run)
+        if key in tps:
+            sys.exit(f"duplicate results row for {key}")
+        tps[key] = float(tps_s)
+    if mode_header != mode:
+        sys.exit(f"results header mode {mode_header!r} does not match requested mode {mode!r}")
+
+    for raw in cpu_path.read_text().splitlines():
+        if not raw or raw.startswith("#") or raw.startswith("target\t"):
+            continue
+        f = raw.split("\t")
+        if len(f) != 5:
+            sys.exit(f"malformed CPU row in {cpu_path}: {raw!r}")
+        target, workload, run_s, cpu_s, tx_s = f
+        run = int(run_s)
+        transactions = float(tx_s)
+        if transactions <= 0:
+            sys.exit(f"non-positive transactions for CPU row {mode}/{target}/{workload}/{run}")
+        key = (mode, target, workload, run)
+        if key in cpu_us:
+            sys.exit(f"duplicate CPU row for {key}")
+        cpu_us[key] = (float(cpu_s) / transactions) * 1_000_000.0
+
+scenario_count = 0
+all_perf_scenarios = []
+all_cpu_scenarios = []
+mode_perf_ratios = {}
+mode_cpu_ratios = {}
+
+for mode in modes:
+    scenario_perf = []
+    scenario_cpu = []
+    for workload in workloads:
+        targets = sorted({
+            t for (m, t, w, _r) in tps.keys() if m == mode and w == workload
+        })
+        if "bloodpool" not in targets:
+            sys.exit(f"missing bloodpool results for {mode}/{workload}")
+        if "direct" not in targets:
+            sys.exit(f"missing direct reference for {mode}/{workload}")
+        for target in targets:
+            for r in range(1, runs + 1):
+                if (mode, target, workload, r) not in tps:
+                    sys.exit(f"missing TPS sample for {mode}/{target}/{workload} run {r}")
+        if len(targets) - 2 < 1:
+            sys.exit(f"no external competitor present for {mode}/{workload}")
+        competitors = [t for t in targets if t not in ("direct", "bloodpool")]
+        for target in ["bloodpool"] + competitors:
+            for r in range(1, runs + 1):
+                if (mode, target, workload, r) not in cpu_us:
+                    sys.exit(f"missing CPU sample for {mode}/{target}/{workload} run {r}")
+        for target in competitors:
+            for r in range(1, runs + 1):
+                if cpu_us[(mode, target, workload, r)] <= 0:
+                    sys.exit(f"non-positive CPU sample for {mode}/{target}/{workload} run {r}")
+            if cpu_us[(mode, "bloodpool", workload, r)] <= 0:
+                sys.exit(f"non-positive bloodpool CPU sample for {mode}/{workload} run {r}")
+
+        b_tps = [tps[(mode, "bloodpool", workload, r)] for r in range(1, runs + 1)]
+        b_cpu = [cpu_us[(mode, "bloodpool", workload, r)] for r in range(1, runs + 1)]
+        for target in ["direct", "bloodpool"] + competitors:
+            t_vals = [tps[(mode, target, workload, r)] for r in range(1, runs + 1)]
+            print(f"METRIC {target}_{mode}_{workload}_tps={statistics.median(t_vals):.3f}")
+        for target in ["bloodpool"] + competitors:
+            c_vals = [cpu_us[(mode, target, workload, r)] for r in range(1, runs + 1)]
+            print(f"METRIC {target}_{mode}_{workload}_cpu_us={statistics.median(c_vals):.3f}")
+
+        perf_vs = {}
+        cpu_vs = {}
+        for competitor in competitors:
+            c_tps = [tps[(mode, competitor, workload, r)] for r in range(1, runs + 1)]
+            c_cpu = [cpu_us[(mode, competitor, workload, r)] for r in range(1, runs + 1)]
+            perf_round = [b_tps[i] / c_tps[i] for i in range(runs)]
+            cpu_round = [c_cpu[i] / b_cpu[i] for i in range(runs)]
+            perf_vs[competitor] = statistics.median(perf_round)
+            cpu_vs[competitor] = statistics.median(cpu_round)
+            print(f"METRIC perf_{mode}_{workload}_vs_{competitor}={perf_vs[competitor]:.4f}")
+            print(f"METRIC cpu_{mode}_{workload}_vs_{competitor}={cpu_vs[competitor]:.4f}")
+
+        perf_ratio = min(perf_vs.values())
+        cpu_ratio = min(cpu_vs.values())
+        print(f"METRIC perf_{mode}_{workload}_ratio={perf_ratio:.4f}")
+        print(f"METRIC cpu_{mode}_{workload}_ratio={cpu_ratio:.4f}")
+        scenario_perf.append(perf_ratio)
+        scenario_cpu.append(cpu_ratio)
+        all_perf_scenarios.append(perf_ratio)
+        all_cpu_scenarios.append(cpu_ratio)
+        scenario_count += 1
+
+    mode_perf_ratios[mode] = min(scenario_perf)
+    mode_cpu_ratios[mode] = min(scenario_cpu)
+    print(f"METRIC perf_{mode}_ratio={mode_perf_ratios[mode]:.4f}")
+    print(f"METRIC cpu_{mode}_ratio={mode_cpu_ratios[mode]:.4f}")
+
+print(f"METRIC perf_ratio={min(all_perf_scenarios):.4f}")
+print(f"METRIC cpu_perf_ratio={min(all_cpu_scenarios):.4f}")
+print(f"METRIC scenarios_compared={scenario_count}")
+
+# Machine metadata from the first results header, plus human-readable output.
+for key in (
+    "host", "os", "kernel", "arch", "cpus", "cpu_model",
+    "cpu_sockets", "cpu_cores_per_socket", "cpu_threads_per_core",
+    "mem_total_mib", "mem_available_mib_at_start", "swap_total_mib",
+    "cgroup_cpu_max", "cgroup_mem_max", "loadavg_1_5_15_at_start",
+    "docker_server",
+):
+    if key in headers:
+        value = headers[key]
+        print(f"ASI machine_{key}={value}")
+print(
+    "[autoresearch] machine "
+    f"host={headers.get('host', '?')} "
+    f"os={headers.get('os', '?')} "
+    f"kernel={headers.get('kernel', '?')} "
+    f"arch={headers.get('arch', '?')} "
+    f"cpus={headers.get('cpus', '?')} "
+    f"cpu_model={headers.get('cpu_model', '?')} "
+    f"sockets={headers.get('cpu_sockets', '?')} "
+    f"cores_per_socket={headers.get('cpu_cores_per_socket', '?')} "
+    f"threads_per_core={headers.get('cpu_threads_per_core', '?')} "
+    f"mem_total_mib={headers.get('mem_total_mib', '?')} "
+    f"mem_available_mib_at_start={headers.get('mem_available_mib_at_start', '?')} "
+    f"swap_total_mib={headers.get('swap_total_mib', '?')} "
+    f"cgroup_cpu_max={headers.get('cgroup_cpu_max', '?')} "
+    f"cgroup_mem_max={headers.get('cgroup_mem_max', '?')} "
+    f"loadavg_start={headers.get('loadavg_1_5_15_at_start', '?')} "
+    f"docker={headers.get('docker_server', '?')}",
+    file=sys.stderr,
+)
+if skipped:
+    print("[autoresearch] skipped combinations:", file=sys.stderr)
+    for note in skipped:
+        print(f"[autoresearch]   {note}", file=sys.stderr)
+print(
+    "[autoresearch] run config: "
+    f"modes={','.join(modes)} runs={runs} duration={duration}s warmup={warmup}s "
+    f"clients={clients} jobs={jobs} scale={scale} poolers={poolers_raw}",
+    file=sys.stderr,
+)
+PY
 }
 
 build_pooler
@@ -451,7 +456,6 @@ run_unit_tests
 start_postgres
 run_feature_probes
 run_performance_benchmark
-emit_perf_metrics
-emit_cpu_metrics
+emit_metrics
 
 printf '[autoresearch] harness complete\n' >&2
