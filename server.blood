@@ -88,6 +88,7 @@ pub struct Client {
 pub struct BackendConn {
     pub id: u64,
     pub fd: i32,
+    pub fd_key: i32,
     pub upstream: bloodpool.upstream.Upstream,
     pub relay_back: bloodpool.relay.RelayParser,
     pub prepared: bloodpool.prepared.BackendPrepared,
@@ -115,6 +116,8 @@ pub struct Server {
     pub cancel: bloodpool.pool.CancelRouter,
     pub clients: Vec<Client>,
     pub backends: Vec<BackendConn>,
+    pub client_slots: Vec<u32>,
+    pub backend_slots: Vec<u32>,
     pub shutting_down: bool,
     pub shutdown_deadline_ms: u64,
     pub exit_now: bool,
@@ -217,18 +220,6 @@ fn send_slice_or_buffer(fd: i32, data: [u8], mut outbox: std.bytes.Bytes) -> boo
     true
 }
 
-fn set_tcp_nodelay(fd: i32) needs { std.os.Libc } {
-    let f = std.os.from_raw(fd)
-    let ok: bool = try {
-        std.os.set_option(f, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)?
-        true
-    } catch {
-        _ => false,
-    }
-    let _ = std.os.into_raw(move f)
-    let _ = ok
-}
-
 pub fn constant_time_eq(a: str, b: str) -> bool {
     let diff: u64 = a.len() ^ b.len()
     let max = if a.len() > b.len() { a.len() } else { b.len() }
@@ -256,22 +247,79 @@ pub fn backend_token(fd: i32) -> u64 {
     BACKEND_TAG | (fd.to_u64() + 1)
 }
 
+priv fn slot_set(mut slots: Vec<u32>, key: u64, value: u32) {
+    while slots.len() <= key {
+        slots.push(0)
+    }
+    slots[key] = value
+}
+
+priv fn slot_get(slots: Vec<u32>, key: u64) -> Option<u64> {
+    if key >= slots.len() {
+        return .None
+    }
+    let value = slots[key]
+    if value == 0 {
+        .None
+    } else {
+        .Some(value.to_u64() - 1)
+    }
+}
+
+priv fn slot_clear(mut slots: Vec<u32>, key: u64) {
+    if key < slots.len() {
+        slots[key] = 0
+    }
+}
+
 priv fn take_client_at(mut s: Server, i: u64) -> Option<Client> {
+    if i >= s.clients.len() {
+        return .None
+    }
+    let key = s.clients[i].id
     let c = try {
         s.clients.swap_remove(i)?
     } catch {
         std.NotFound { .. } => return .None,
     }
+    slot_clear(mut s.client_slots, key)
+    if i < s.clients.len() {
+        let moved_key = s.clients[i].id
+        slot_set(mut s.client_slots, moved_key, (i + 1).to_u32())
+    }
     .Some(c)
 }
 
 priv fn take_backend_at(mut s: Server, i: u64) -> Option<BackendConn> {
+    if i >= s.backends.len() {
+        return .None
+    }
+    let key = s.backends[i].fd_key.to_u64()
     let b = try {
         s.backends.swap_remove(i)?
     } catch {
         std.NotFound { .. } => return .None,
     }
+    slot_clear(mut s.backend_slots, key)
+    if i < s.backends.len() {
+        let moved_key = s.backends[i].fd_key.to_u64()
+        slot_set(mut s.backend_slots, moved_key, (i + 1).to_u32())
+    }
     .Some(b)
+}
+
+priv fn push_client(mut s: Server, move c: Client) {
+    let key = c.id
+    let idx = s.clients.len()
+    s.clients.push(c)
+    slot_set(mut s.client_slots, key, (idx + 1).to_u32())
+}
+
+priv fn push_backend(mut s: Server, move b: BackendConn) {
+    let key = b.fd_key.to_u64()
+    let idx = s.backends.len()
+    s.backends.push(b)
+    slot_set(mut s.backend_slots, key, (idx + 1).to_u32())
 }
 
 pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u64) -> Client {
@@ -321,6 +369,7 @@ pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstr
     BackendConn {
         id: id,
         fd: fd,
+        fd_key: fd,
         upstream: upstream,
         relay_back: bloodpool.relay.RelayParser.new(true),
         prepared: bloodpool.prepared.BackendPrepared.new(),
@@ -1411,7 +1460,7 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
         return
     }
     let .Some(b) = take_backend_at(mut s, b_idx) else {
-        s.clients.push(c)
+        push_client(mut s, move c)
         return
     }
     let deferred_session = c.deferred_session
@@ -1425,8 +1474,8 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
         let real_secret = b.upstream.backend_secret
         let key_ok = generate_unique_key(mut s, mut c, real_pid, real_secret, b.route_id, b.addr_index)
         if !key_ok {
-            s.backends.push(b)
-            s.clients.push(c)
+            push_backend(mut s, move b)
+            push_client(mut s, move c)
             let _ = s.pool.discard_backend(backend_id)
             close_backend_conn(mut s, backend_id)
             drop_client_by_id(mut s, client_id, true, "08006", "could not allocate session cancel key", true, now)
@@ -1452,8 +1501,8 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
             c.input_buf.clear()
         }
     }
-    s.backends.push(b)
-    s.clients.push(c)
+    push_backend(mut s, move b)
+    push_client(mut s, move c)
     let new_ci = s.clients.len() - 1
     let new_bi = s.backends.len() - 1
     if feed_event != bloodpool.relay.RelayResult.Ok {
@@ -1514,23 +1563,6 @@ fn build_route_addrs(fallback_port: u16, hosts: Vec<str>) -> Vec<std.sys.SocketA
     addrs
 }
 
-fn configure_upstream_fd(move fd_lin: std.os.Fd) -> Option<i32> needs { std.sys.Net } {
-    let raw = std.os.into_raw(move fd_lin)
-    let cf = std.os.from_raw(raw)
-    let nb = try {
-        std.sys.Net.set_nonblocking(cf, true)?
-        true
-    } catch {
-        _ => false,
-    }
-    let _ = std.os.into_raw(move cf)
-    if !nb {
-        close_fd(raw)
-        return .None
-    }
-    .Some(raw)
-}
-
 fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Waiter, now: u64, start_index: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     let ci = client_index(s, waiter.client_id)
     let .Some(c_idx) = ci else {
@@ -1562,27 +1594,13 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
             .Some(start) => {
                 match start {
                     .Connected { fd: fd } => {
-                        match configure_upstream_fd(move fd) {
-                            .Some(raw) => {
-                                chosen_fd = .Some(raw)
-                                chosen_index = attempt
-                                connected_now = true
-                            },
-                            .None => {
-                                attempt += 1
-                            },
-                        }
+                        chosen_fd = .Some(std.os.into_raw(move fd))
+                        chosen_index = attempt
+                        connected_now = true
                     },
                     .InProgress { fd: fd } => {
-                        match configure_upstream_fd(move fd) {
-                            .Some(raw) => {
-                                chosen_fd = .Some(raw)
-                                chosen_index = attempt
-                            },
-                            .None => {
-                                attempt += 1
-                            },
-                        }
+                        chosen_fd = .Some(std.os.into_raw(move fd))
+                        chosen_index = attempt
                     },
                 }
             },
@@ -1597,7 +1615,7 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
     u.fd = raw
     u.phase = bloodpool.upstream.Phase.Connecting
     let b = BackendConn.new(backend_id, raw, move u, chosen_index, route_id)
-    s.backends.push(b)
+    push_backend(mut s, move b)
     let bi = s.backends.len() - 1
     if connected_now {
         let _ = s.pool.mark_probing(backend_id)
@@ -2949,7 +2967,6 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
             break
         }
         let raw = std.os.into_raw(move client)
-        set_tcp_nodelay(raw)
         if s.clients.len() >= s.cfg.max_client_conn {
             close_fd(raw)
             log_event(s, .Warn, "client rejected at max_client_conn")
@@ -2957,7 +2974,7 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
         }
         s.connection_seq += 1
         let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq)
-        s.clients.push(c)
+        push_client(mut s, move c)
         let ci = s.clients.len() - 1
         update_client_watch(mut s, ci)
         if log_enabled(s, .Debug) {
@@ -3418,6 +3435,8 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         cancel: bloodpool.pool.CancelRouter.new(),
         clients: Vec.new<Client>(),
         backends: Vec.new<BackendConn>(),
+        client_slots: Vec.new<u32>(),
+        backend_slots: Vec.new<u32>(),
         shutting_down: false,
         shutdown_deadline_ms: 0,
         exit_now: false,
@@ -3521,21 +3540,17 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
 }
 
 fn client_index_by_fd(s: Server, fd: i32) -> Option<u64> {
-    for i in 0..s.clients.len() {
-        if s.clients[i].fd == fd {
-            return .Some(i)
-        }
+    if fd < 0 {
+        return .None
     }
-    .None
+    slot_get(s.client_slots, fd.to_u64())
 }
 
 fn backend_index_by_fd(s: Server, fd: i32) -> Option<u64> {
-    for i in 0..s.backends.len() {
-        if s.backends[i].fd == fd {
-            return .Some(i)
-        }
+    if fd < 0 {
+        return .None
     }
-    .None
+    slot_get(s.backend_slots, fd.to_u64())
 }
 
 test "constant time password equality handles wrong lengths and chars" {
