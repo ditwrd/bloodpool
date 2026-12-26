@@ -70,6 +70,7 @@ pub struct Client {
     pub scram_active: bool,
     pub key: bloodpool.pool.PoolKey,
     pub backend_id: Option<u64>,
+    pub backend_fd: Option<i32>,
     pub relay_front: bloodpool.relay.RelayParser,
     pub relay_state: bloodpool.pool.RelayState,
     pub prepared: bloodpool.prepared.ClientPrepared,
@@ -89,6 +90,7 @@ pub struct BackendConn {
     pub id: u64,
     pub fd: i32,
     pub fd_key: i32,
+    pub owner_client: u64,
     pub upstream: bloodpool.upstream.Upstream,
     pub relay_back: bloodpool.relay.RelayParser,
     pub prepared: bloodpool.prepared.BackendPrepared,
@@ -349,6 +351,7 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u6
         scram_active: false,
         key: bloodpool.pool.PoolKey { user_id: 0, database_id: 0 },
         backend_id: .None,
+        backend_fd: .None,
         relay_front: bloodpool.relay.RelayParser.new(false),
         relay_state: bloodpool.pool.RelayState.new(),
         prepared: bloodpool.prepared.ClientPrepared.new(connection_seq),
@@ -370,6 +373,7 @@ pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstr
         id: id,
         fd: fd,
         fd_key: fd,
+        owner_client: 0,
         upstream: upstream,
         relay_back: bloodpool.relay.RelayParser.new(true),
         prepared: bloodpool.prepared.BackendPrepared.new(),
@@ -897,7 +901,14 @@ fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
     let read_ok = if c.phase == ClientPhase.Active {
         match c.backend_id {
             .Some(bid) => {
-                match backend_index(s, bid) {
+                let found: Option<u64> = match c.backend_fd {
+                    .Some(fd) => match backend_index_by_fd(s, fd) {
+                        .Some(bi) => if s.backends[bi].id == bid { .Some(bi) } else { backend_index(s, bid) },
+                        .None => backend_index(s, bid),
+                    },
+                    .None => backend_index(s, bid),
+                }
+                match found {
                     .Some(bi) => s.backends[bi].upstream.outbox.len() < HIGH_WATER
                     .None => false,
                 }
@@ -965,6 +976,47 @@ pub fn update_client_watch(mut s: Server, ci: u64) needs { std.sys.Poll } {
     }
 }
 
+fn frontend_for_backend(s: Server, b: BackendConn) -> Option<u64> {
+    if b.owner_client != 0 {
+        match slot_get(s.client_slots, b.owner_client) {
+            .Some(ci) => {
+                if ci < s.clients.len()
+                    && s.clients[ci].id == b.owner_client
+                    && s.clients[ci].phase == ClientPhase.Active
+                    && s.clients[ci].backend_id == .Some(b.id)
+                {
+                    return .Some(ci)
+                }
+            },
+            .None => {},
+        }
+    }
+    find_client_for_backend(s, b.id)
+}
+
+fn frontend_for_backend_index(s: Server, bi: u64) -> Option<u64> {
+    if bi >= s.backends.len() {
+        return .None
+    }
+    let owner = s.backends[bi].owner_client
+    let backend_id = s.backends[bi].id
+    if owner != 0 {
+        match slot_get(s.client_slots, owner) {
+            .Some(ci) => {
+                if ci < s.clients.len()
+                    && s.clients[ci].id == owner
+                    && s.clients[ci].phase == ClientPhase.Active
+                    && s.clients[ci].backend_id == .Some(backend_id)
+                {
+                    return .Some(ci)
+                }
+            },
+            .None => {},
+        }
+    }
+    find_client_for_backend(s, backend_id)
+}
+
 fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
     match b.upstream.phase {
         .Connecting => Poll.interest(false, true),
@@ -973,7 +1025,7 @@ fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
             let read_ok = match b.upstream.pool_id {
                 0 => false,
                 _ => {
-                    let owner = find_client_for_backend(s, b.id)
+                    let owner = frontend_for_backend(s, b)
                     match owner {
                         .Some(ci) => s.clients[ci].outbox.len() < HIGH_WATER
                         .None => false,
@@ -1195,6 +1247,7 @@ fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs 
     let .Some(idx) = bi else {
         return
     }
+    s.backends[idx].owner_client = 0
     let outcome = s.pool.begin_release(backend_id, clean, s.shutting_down, now)
     match outcome {
         .CloseBackend { backend_id: closed_id } => {
@@ -1401,7 +1454,7 @@ fn handle_active_backend_failure(mut s: Server, backend_id: u64, now: u64) needs
     kill_active_backend(mut s, backend_id, "08006", "upstream connection lost", now)
 }
 
-pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool needs { std.sys.Random } {
+pub fn generate_unique_key(mut s: Server, ci: u64, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool needs { std.sys.Random } {
     let attempt: u64 = 0
     while attempt < 32 {
         let rnd = try {
@@ -1421,9 +1474,9 @@ pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backe
         }
         if pid != 0 && secret != 0 {
             if s.cancel.register(pid, secret, backend_pid, backend_secret, route_id, addr_index) {
-                c.synth_pid = pid
-                c.synth_secret = secret
-                c.cancel_registered = true
+                s.clients[ci].synth_pid = pid
+                s.clients[ci].synth_secret = secret
+                s.clients[ci].cancel_registered = true
                 return true
             }
         }
@@ -1433,12 +1486,12 @@ pub fn generate_unique_key(mut s: Server, mut c: Client, backend_pid: u32, backe
     while fallback < 32 {
         s.synth_counter += 1
         let pid: u32 = (s.synth_counter & 0x7fff_ffff).to_u32()
-        let secret: u32 = (fnv1a64(c.user_name) ^ std.u64.wrapping_mul(s.synth_counter, 2654435761)).to_u32()
+        let secret: u32 = (fnv1a64(s.clients[ci].user_name) ^ std.u64.wrapping_mul(s.synth_counter, 2654435761)).to_u32()
         if pid != 0 && secret != 0 {
             if s.cancel.register(pid, secret, backend_pid, backend_secret, route_id, addr_index) {
-                c.synth_pid = pid
-                c.synth_secret = secret
-                c.cancel_registered = true
+                s.clients[ci].synth_pid = pid
+                s.clients[ci].synth_secret = secret
+                s.clients[ci].cancel_registered = true
                 return true
             }
         }
@@ -1456,74 +1509,73 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
         release_backend(mut s, backend_id, true, now)
         return
     }
-    let .Some(c) = take_client_at(mut s, c_idx) else {
-        return
-    }
-    let .Some(b) = take_backend_at(mut s, b_idx) else {
-        push_client(mut s, move c)
-        return
-    }
-    let deferred_session = c.deferred_session
+    let deferred_session = s.clients[c_idx].deferred_session
     let pooled = s.cfg.pool_mode != "session"
-    b.upstream.enter_active()
-    b.relay_back = bloodpool.relay.RelayParser.new(true)
-    c.relay_front = bloodpool.relay.RelayParser.new(false)
-    c.relay_state = bloodpool.pool.RelayState.new()
+    s.backends[b_idx].upstream.enter_active()
+    s.backends[b_idx].relay_back = bloodpool.relay.RelayParser.new(true)
+    s.backends[b_idx].owner_client = s.clients[c_idx].id
+    s.clients[c_idx].relay_front = bloodpool.relay.RelayParser.new(false)
+    s.clients[c_idx].relay_state = bloodpool.pool.RelayState.new()
     if !pooled {
-        let real_pid = b.upstream.backend_pid
-        let real_secret = b.upstream.backend_secret
-        let key_ok = generate_unique_key(mut s, mut c, real_pid, real_secret, b.route_id, b.addr_index)
+        let real_pid = s.backends[b_idx].upstream.backend_pid
+        let real_secret = s.backends[b_idx].upstream.backend_secret
+        let route_id = s.backends[b_idx].route_id
+        let addr_index = s.backends[b_idx].addr_index
+        let key_ok = generate_unique_key(mut s, c_idx, real_pid, real_secret, route_id, addr_index)
         if !key_ok {
-            push_backend(mut s, move b)
-            push_client(mut s, move c)
+            s.backends[b_idx].owner_client = 0
             let _ = s.pool.discard_backend(backend_id)
             close_backend_conn(mut s, backend_id)
-            drop_client_by_id(mut s, client_id, true, "08006", "could not allocate session cancel key", true, now)
+            drop_client(mut s, c_idx, true, "08006", "could not allocate session cancel key", true, now)
             return
         }
     }
-    c.phase = ClientPhase.Active
-    c.deadline_ms = 0
-    c.backend_id = .Some(backend_id)
+    let backend_fd = s.backends[b_idx].fd_key
+    s.clients[c_idx].phase = ClientPhase.Active
+    s.clients[c_idx].deadline_ms = 0
+    s.clients[c_idx].backend_id = .Some(backend_id)
+    s.clients[c_idx].backend_fd = .Some(backend_fd)
     if !pooled {
-        b.upstream.push_param_messages(mut c.outbox)
-        bloodpool.protocol.push_backend_key_data(mut c.outbox, c.synth_pid, c.synth_secret)
+        s.backends[b_idx].upstream.push_param_messages(mut s.clients[c_idx].outbox)
+        bloodpool.protocol.push_backend_key_data(mut s.clients[c_idx].outbox, s.clients[c_idx].synth_pid, s.clients[c_idx].synth_secret)
         if deferred_session {
-            c.deferred_session = false
+            s.clients[c_idx].deferred_session = false
         } else {
-            bloodpool.protocol.push_ready_for_query(mut c.outbox, 'I')
+            bloodpool.protocol.push_ready_for_query(mut s.clients[c_idx].outbox, 'I')
         }
     }
     let feed_event = bloodpool.relay.RelayResult.Ok
-    if pooled || deferred_session {
-        if c.input_buf.len() > 0 {
-            feed_event = bloodpool.relay.RelayParser.feed_frontend(mut c.relay_front, mut c.relay_state, c.input_buf.view_of(), mut b.upstream.outbox, mut c.prepared, mut b.prepared, s.cfg.max_prepared_statements)
-            c.input_buf.clear()
-        }
+    if (pooled || deferred_session) && s.clients[c_idx].input_buf.len() > 0 {
+        feed_event = bloodpool.relay.RelayParser.feed_frontend(
+            mut s.clients[c_idx].relay_front,
+            mut s.clients[c_idx].relay_state,
+            s.clients[c_idx].input_buf.view_of(),
+            mut s.backends[b_idx].upstream.outbox,
+            mut s.clients[c_idx].prepared,
+            mut s.backends[b_idx].prepared,
+            s.cfg.max_prepared_statements,
+        )
+        s.clients[c_idx].input_buf.clear()
     }
-    push_backend(mut s, move b)
-    push_client(mut s, move c)
-    let new_ci = s.clients.len() - 1
-    let new_bi = s.backends.len() - 1
     if feed_event != bloodpool.relay.RelayResult.Ok {
         let _ = s.pool.discard_backend(backend_id)
         close_backend_conn(mut s, backend_id)
         if feed_event == bloodpool.relay.RelayResult.Terminate {
-            let .Some(early_client) = take_client_at(mut s, new_ci) else {
+            let .Some(early_client) = take_client_at(mut s, c_idx) else {
                 return
             }
             consume_client_conn(move early_client)
         } else {
             let sqlstate = if feed_event == bloodpool.relay.RelayResult.CopyBoth { "0A000" } else { "08P01" }
             let msg = if feed_event == bloodpool.relay.RelayResult.CopyBoth { "COPY BOTH is not supported" } else { "frontend protocol error" }
-            drop_client(mut s, new_ci, true, sqlstate, msg, true, now)
+            drop_client(mut s, c_idx, true, sqlstate, msg, true, now)
         }
         return
     }
-    let _ = flush_client(mut s, new_ci)
-    let _ = flush_backend(mut s, new_bi)
-    update_client_watch(mut s, new_ci)
-    update_backend_watch(mut s, new_bi)
+    let _ = flush_client(mut s, c_idx)
+    let _ = flush_backend(mut s, b_idx)
+    update_client_watch(mut s, c_idx)
+    update_backend_watch(mut s, b_idx)
     if log_enabled(s, .Info) {
         log_event(s, .Info, "backend assigned backend_id=${backend_id}")
     }
@@ -1975,7 +2027,7 @@ fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, 
 
 fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     let backend_id = s.backends[bi].id
-    let owner_opt = find_client_for_backend(s, backend_id)
+    let owner_opt = frontend_for_backend_index(s, bi)
     let .Some(owner_idx) = owner_opt else {
         let _ = s.pool.discard_backend(backend_id)
         close_backend_conn(mut s, backend_id)
@@ -2029,6 +2081,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                 s.clients[owner_idx].last_activity_ms = now
                 if s.cfg.pool_mode != "session" && bloodpool.pool.RelayState.is_clean(s.clients[owner_idx].relay_state) {
                     s.clients[owner_idx].backend_id = .None
+                    s.clients[owner_idx].backend_fd = .None
                     s.clients[owner_idx].relay_state = bloodpool.pool.RelayState.new()
                     s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
                     release_backend(mut s, backend_id, true, now)
@@ -2089,7 +2142,7 @@ pub fn on_backend_event(mut s: Server, bi: u64, readable: bool, writable: bool, 
         }
         update_backend_watch(mut s, bi)
         if s.backends[bi].upstream.phase == bloodpool.upstream.Phase.Active {
-            let owner = find_client_for_backend(s, backend_id)
+            let owner = frontend_for_backend_index(s, bi)
             match owner {
                 .Some(ci) => update_client_watch(mut s, ci),
                 .None => {},
@@ -2384,6 +2437,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         s.clients[ci].is_admin = true
         s.clients[ci].phase = ClientPhase.Active
         s.clients[ci].backend_id = .None
+        s.clients[ci].backend_fd = .None
         s.clients[ci].deadline_ms = 0
         bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
         bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
@@ -2398,6 +2452,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         s.clients[ci].deferred_session = true
         s.clients[ci].phase = ClientPhase.Active
         s.clients[ci].backend_id = .None
+        s.clients[ci].backend_fd = .None
         s.clients[ci].deadline_ms = 0
         bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
         bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
@@ -2428,6 +2483,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
     } else {
         s.clients[ci].phase = ClientPhase.Active
         s.clients[ci].backend_id = .None
+        s.clients[ci].backend_fd = .None
         s.clients[ci].deadline_ms = 0
         bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
         let _ = flush_client(mut s, ci)
