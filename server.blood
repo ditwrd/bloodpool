@@ -179,6 +179,56 @@ pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.o
     put
 }
 
+fn write_slice_some(fd: i32, data: [u8], from: u64) -> Step needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved { n: std.os.send(f, data[from..])? }
+    } catch {
+        err => step_of_errno(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+// Sends a read buffer directly; only a partial or blocked write pays for the
+// outbox copy, after which the normal watcher/flush path resumes.
+fn send_slice_or_buffer(fd: i32, data: [u8], mut outbox: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let n = data.len()
+    let from: u64 = 0
+    while from < n {
+        match write_slice_some(fd, data, from) {
+            .Moved { n: moved } => {
+                if moved == 0 {
+                    outbox.push_bytes(data[from..])
+                    return false
+                }
+                from += moved
+            },
+            .Blocked => {
+                outbox.push_bytes(data[from..])
+                return true
+            },
+            _ => {
+                outbox.push_bytes(data[from..])
+                return false
+            },
+        }
+    }
+    true
+}
+
+fn set_tcp_nodelay(fd: i32) needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let ok: bool = try {
+        std.os.set_option(f, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = std.os.into_raw(move f)
+    let _ = ok
+}
+
 pub fn constant_time_eq(a: str, b: str) -> bool {
     let diff: u64 = a.len() ^ b.len()
     let max = if a.len() > b.len() { a.len() } else { b.len() }
@@ -1916,16 +1966,48 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
     s.read_scratch.clear()
     match read_backend_conn_some(mut s.backends[bi], mut s.read_scratch, READ_CHUNK) {
         .Moved { n: _ } => {
-            let ev = bloodpool.relay.RelayParser.feed_backend(
-                mut s.backends[bi].relay_back,
-                mut s.clients[owner_idx].relay_state,
-                s.read_scratch.view_of(),
-                mut s.clients[owner_idx].outbox,
-                mut s.backends[bi].upstream,
-                mut s.backends[bi].prepared,
-            )
+            let ev = bloodpool.relay.RelayResult.Ok
+            let fast_done = false
+            let plain = !s.clients[owner_idx].tls_active
+                && !s.clients[owner_idx].tls_pending_write
+                && !s.backends[bi].tls_active
+                && !s.backends[bi].tls_pending_write
+                && s.clients[owner_idx].outbox.len() == 0
+            if plain {
+                let pass = bloodpool.relay.RelayParser.pass_backend(
+                    mut s.backends[bi].relay_back,
+                    mut s.clients[owner_idx].relay_state,
+                    s.read_scratch.view_of(),
+                    mut s.backends[bi].upstream,
+                    s.backends[bi].prepared,
+                )
+                match pass {
+                    .Ok => {
+                        let fd = s.clients[owner_idx].fd
+                        let _ = send_slice_or_buffer(fd, s.read_scratch.view_of(), mut s.clients[owner_idx].outbox)
+                        fast_done = true
+                    },
+                    .Fatal => {
+                        ev = bloodpool.relay.RelayResult.Fatal
+                        fast_done = true
+                    },
+                    .Fallback => {},
+                }
+            }
+            if !fast_done {
+                ev = bloodpool.relay.RelayParser.feed_backend(
+                    mut s.backends[bi].relay_back,
+                    mut s.clients[owner_idx].relay_state,
+                    s.read_scratch.view_of(),
+                    mut s.clients[owner_idx].outbox,
+                    mut s.backends[bi].upstream,
+                    mut s.backends[bi].prepared,
+                )
+            }
             if ev == bloodpool.relay.RelayResult.Ok {
-                let _ = flush_client(mut s, owner_idx)
+                if !fast_done {
+                    let _ = flush_client(mut s, owner_idx)
+                }
                 s.clients[owner_idx].last_activity_ms = now
                 if s.cfg.pool_mode != "session" && bloodpool.pool.RelayState.is_clean(s.clients[owner_idx].relay_state) {
                     s.clients[owner_idx].backend_id = .None
@@ -2568,22 +2650,58 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
     s.read_scratch.clear()
     match read_client_conn_some(mut s.clients[ci], mut s.read_scratch, READ_CHUNK) {
         .Moved { n: _ } => {
-            let ev = bloodpool.relay.RelayParser.feed_frontend(
-                mut s.clients[ci].relay_front,
-                mut s.clients[ci].relay_state,
-                s.read_scratch.view_of(),
-                mut s.backends[bi].upstream.outbox,
-                mut s.clients[ci].prepared,
-                mut s.backends[bi].prepared,
-                s.cfg.max_prepared_statements,
-            )
+            let ev = bloodpool.relay.RelayResult.Ok
+            let fast_done = false
+            let plain = !s.clients[ci].tls_active
+                && !s.clients[ci].tls_pending_write
+                && !s.backends[bi].tls_active
+                && !s.backends[bi].tls_pending_write
+                && s.backends[bi].upstream.outbox.len() == 0
+            if plain {
+                let pass = bloodpool.relay.RelayParser.pass_frontend(
+                    mut s.clients[ci].relay_front,
+                    mut s.clients[ci].relay_state,
+                    s.read_scratch.view_of(),
+                    s.cfg.max_prepared_statements,
+                )
+                match pass {
+                    .Ok => {
+                        let fd = s.backends[bi].fd
+                        let sent = send_slice_or_buffer(fd, s.read_scratch.view_of(), mut s.backends[bi].upstream.outbox)
+                        if !sent {
+                            let bid = s.backends[bi].id
+                            handle_active_backend_failure(mut s, bid, now)
+                            return
+                        }
+                        fast_done = true
+                    },
+                    .Fatal => {
+                        ev = bloodpool.relay.RelayResult.Fatal
+                        fast_done = true
+                    },
+                    .Fallback => {},
+                }
+            }
+            if !fast_done {
+                ev = bloodpool.relay.RelayParser.feed_frontend(
+                    mut s.clients[ci].relay_front,
+                    mut s.clients[ci].relay_state,
+                    s.read_scratch.view_of(),
+                    mut s.backends[bi].upstream.outbox,
+                    mut s.clients[ci].prepared,
+                    mut s.backends[bi].prepared,
+                    s.cfg.max_prepared_statements,
+                )
+            }
             match ev {
                 .Ok => {
-                    let flushed = flush_backend(mut s, bi)
-                    if !flushed {
-                        let bid = s.backends[bi].id
-                        handle_active_backend_failure(mut s, bid, now)
-                        return
+                    if !fast_done {
+                        let flushed = flush_backend(mut s, bi)
+                        if !flushed {
+                            let bid = s.backends[bi].id
+                            handle_active_backend_failure(mut s, bid, now)
+                            return
+                        }
                     }
                     if !active_pair_watches_are_readable_only(s, ci, bi) {
                         update_backend_watch(mut s, bi)
@@ -2815,7 +2933,7 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
     }
 }
 
-pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     if !s.listener_active {
         return
     }
@@ -2831,6 +2949,7 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Stdio, s
             break
         }
         let raw = std.os.into_raw(move client)
+        set_tcp_nodelay(raw)
         if s.clients.len() >= s.cfg.max_client_conn {
             close_fd(raw)
             log_event(s, .Warn, "client rejected at max_client_conn")
