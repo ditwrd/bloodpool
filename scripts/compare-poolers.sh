@@ -21,6 +21,12 @@ IFS=$'\n\t'
 #/   --scale N           pgbench scale factor (default: 5)
 #/   --clients N         pgbench clients for --connect churn workload (default: 20)
 #/   --jobs N            pgbench threads (default: clients)
+#/   --cpu-limit CORES   CPU quota per pooler target (default: 1)
+#/                       Docker targets use --cpus; host bloodpool uses a
+#/                       systemd user scope CPUQuota.
+#/   --memory-limit MIB  Memory limit per pooler target in MiB (default: 512)
+#/                       Docker targets use --memory/--memory-swap; host
+#/                       bloodpool uses a systemd user scope MemoryMax.
 #/   --baseline FILE     Compare this TSV results file with the new results
 #/   --results-out FILE  Write raw TSV rows to FILE
 #/   --markdown-out FILE Write the Markdown report to FILE (also printed)
@@ -29,7 +35,8 @@ IFS=$'\n\t'
 #/ Environment overrides:
 #/   POSTGRES_IMAGE, PGBOUNCER_IMAGE, PGDOG_IMAGE, PGPOOL_IMAGE, ODYSSEY_IMAGE,
 #/   PGCAT_IMAGE, PGAGROAL_IMAGE, POOLER_BIN, POOL_SIZE, MAX_CLIENT_CONN,
-#/   MAX_SERVER_CONNS, POOLER_CPU_LOG (optional TSV path for per-run pooler CPU accounting)
+#/   MAX_SERVER_CONNS, POOLER_CPU_LOG (optional TSV path for per-run pooler CPU accounting),
+#/   POOLER_CPU_LIMIT (cores), POOLER_MEMORY_LIMIT_MIB
 #/
 #/ Results are machine-specific. Use --baseline on the same host to detect
 #/ regressions; do not compare absolute TPS across different hosts.
@@ -46,6 +53,9 @@ PGCAT_IMAGE="${PGCAT_IMAGE:-ghcr.io/postgresml/pgcat@sha256:627761f6dcbc8c0d1780
 PGAGROAL_IMAGE="${PGAGROAL_IMAGE:-elevarq/pgagroal@sha256:36017745ebd98816c9adac5868965f32b06f72a4049b5fb107cd5bef629fbfcb}"
 POOLER_BIN="${POOLER_BIN:-${REPO_ROOT}/bloodpool}"
 POOLER_CPU_LOG="${POOLER_CPU_LOG:-}"
+CPU_LIMIT="${POOLER_CPU_LIMIT:-1}"
+MEMORY_LIMIT_MIB="${POOLER_MEMORY_LIMIT_MIB:-512}"
+CPU_QUOTA_PERCENT=""
 CLK_TCK="$(getconf CLK_TCK 2>/dev/null || printf '100')"
 
 SCALE="${SCALE:-5}"
@@ -99,6 +109,8 @@ SAMPLE_STOP_FILE=""
 CONTAINERS=()
 TARGETS=()
 PGBENCH_ARGS=()
+POOLER_SCOPE_CMD=()
+DOCKER_CONSTRAINT_ARGS=()
 
 info() { printf '[INFO] %s\n' "$*" >&2; }
 error() { printf '[ERROR] %s\n' "$*" >&2; }
@@ -128,7 +140,7 @@ parse_args() {
         esac
         shift 2
         ;;
-      --runs|--duration|--warmup|--scale|--clients|--jobs)
+      --runs|--duration|--warmup|--scale|--clients|--jobs|--cpu-limit|--memory-limit)
         if (( $# < 2 )); then
           fatal "missing value for $1"
         fi
@@ -139,6 +151,8 @@ parse_args() {
           --scale) SCALE="$2" ;;
           --clients) CLIENTS="$2" ;;
           --jobs) JOBS="$2" ;;
+          --cpu-limit) CPU_LIMIT="$2" ;;
+          --memory-limit) MEMORY_LIMIT_MIB="$2" ;;
         esac
         shift 2
         ;;
@@ -268,6 +282,15 @@ validate_options() {
   require_positive_int "POOL_SIZE" "$POOL_SIZE"
   require_positive_int "MAX_CLIENT_CONN" "$MAX_CLIENT_CONN"
   require_positive_int "MAX_SERVER_CONNS" "$MAX_SERVER_CONNS"
+  if [[ ! "$CPU_LIMIT" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ ! "$CPU_LIMIT" =~ [1-9] ]]; then
+    fatal "--cpu-limit must be a positive decimal, got '${CPU_LIMIT}'"
+  fi
+  require_positive_int "--memory-limit" "$MEMORY_LIMIT_MIB"
+  CPU_QUOTA_PERCENT="$(awk -v cores="$CPU_LIMIT" 'BEGIN { printf "%.0f", cores * 100 }')"
+  if [[ ! "$CPU_QUOTA_PERCENT" =~ ^[1-9][0-9]*$ ]]; then
+    fatal "--cpu-limit '${CPU_LIMIT}' produced invalid CPUQuota percent '${CPU_QUOTA_PERCENT}'"
+  fi
+  DOCKER_CONSTRAINT_ARGS=(--cpus "$CPU_LIMIT" --memory "${MEMORY_LIMIT_MIB}m" --memory-swap "${MEMORY_LIMIT_MIB}m")
   if (( JOBS > CLIENTS )); then
     fatal "--jobs (${JOBS}) cannot exceed --clients (${CLIENTS})"
   fi
@@ -305,6 +328,31 @@ validate_options() {
   if [[ "$QUERY_MODE" == "prepared" ]] && (( JOBS != CLIENTS )); then
     fatal "prepared query mode requires --jobs equal to --clients (got jobs=${JOBS}, clients=${CLIENTS}); pgbench -M prepared can hang when a thread blocks on a queued client"
   fi
+}
+
+configure_pooler_limits() {
+  if ! has_target bloodpool; then
+    return 0
+  fi
+  if ! command -v systemd-run >/dev/null 2>&1; then
+    fatal "systemd-run is required to enforce CPU/memory limits on host bloodpool"
+  fi
+  if systemd-run --user --scope --quiet \
+    -p "CPUQuota=${CPU_QUOTA_PERCENT}%" \
+    -p "MemoryMax=${MEMORY_LIMIT_MIB}M" \
+    -- true >/dev/null 2>&1; then
+    POOLER_SCOPE_CMD=(systemd-run --user --scope --quiet)
+    return 0
+  fi
+  if command -v sudo >/dev/null 2>&1 && sudo -n systemd-run --scope --quiet \
+    --uid "$(id -u)" --gid "$(id -g)" \
+    -p "CPUQuota=${CPU_QUOTA_PERCENT}%" \
+    -p "MemoryMax=${MEMORY_LIMIT_MIB}M" \
+    -- true >/dev/null 2>&1; then
+    POOLER_SCOPE_CMD=(sudo -n systemd-run --scope --quiet --uid "$(id -u)" --gid "$(id -g)")
+    return 0
+  fi
+  fatal "could not create a constrained systemd scope for pooler CPU/memory limits"
 }
 
 parse_targets() {
@@ -520,6 +568,7 @@ collect_machine_info() {
   MACHINE_KERNEL="$(uname -sr)"
   MACHINE_ARCH="$(uname -m)"
   MACHINE_CPUS="$(nproc 2>/dev/null || printf '?')"
+  # shellcheck disable=SC1091
   MACHINE_OS="$( (. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}") || printf 'unknown' )"
   MACHINE_CPU_MODEL="$(awk -F: '/^Model name:|^Hardware:|^Processor:/ {gsub(/^[ \t]+/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
   lscpu_out="$(lscpu 2>/dev/null || true)"
@@ -653,6 +702,9 @@ write_results_header() {
     printf '# cgroup_mem_max=%s\n' "$MACHINE_CGROUP_MEM_MAX"
     printf '# loadavg_1_5_15_at_start=%s\n' "$MACHINE_LOADAVG"
     printf '# docker_server=%s\n' "$DOCKER_VERSION"
+    printf '# pooler_cpu_limit_cores=%s\n' "$CPU_LIMIT"
+    printf '# pooler_cpu_quota_percent=%s\n' "$CPU_QUOTA_PERCENT"
+    printf '# pooler_memory_limit_mib=%s\n' "$MEMORY_LIMIT_MIB"
     printf '# postgres_image=%s\n' "$POSTGRES_IMAGE"
     printf '# pgbouncer_image=%s\n' "$PGBOUNCER_IMAGE"
     printf '# pgdog_image=%s\n' "$PGDOG_IMAGE"
@@ -941,7 +993,10 @@ start_target() {
       cfg="${target_dir}/bloodpool-${port}.toml"
       log="${target_dir}/bloodpool-${port}.log"
       write_bloodpool_config "$cfg" "$port"
-      "$POOLER_BIN" --config "$cfg" >"$log" 2>&1 &
+      "${POOLER_SCOPE_CMD[@]}" \
+        -p "CPUQuota=${CPU_QUOTA_PERCENT}%" \
+        -p "MemoryMax=${MEMORY_LIMIT_MIB}M" \
+        -- "$POOLER_BIN" --config "$cfg" >"$log" 2>&1 &
       pid_cfg=$!
       CURRENT_POOLER_PID="$pid_cfg"
       CURRENT_POOLER_LOG="$log"
@@ -953,6 +1008,7 @@ start_target() {
       name="compare-pgb-$$-${RANDOM}"
       CURRENT_POOLER_CONTAINER="$name"
       if ! docker run --detach --name "$name" \
+        "${DOCKER_CONSTRAINT_ARGS[@]}" \
         --network host \
         --user "$(id -u):$(id -g)" \
         --volume "${cfg}:/etc/pgbouncer:ro" \
@@ -968,6 +1024,7 @@ start_target() {
       name="compare-pgdog-$$-${RANDOM}"
       CURRENT_POOLER_CONTAINER="$name"
       if ! docker run --detach --name "$name" \
+        "${DOCKER_CONSTRAINT_ARGS[@]}" \
         --network host \
         --volume "${cfg}:/pgdog:ro" \
         --env RUST_LOG=warn \
@@ -988,6 +1045,7 @@ start_target() {
       name="compare-pgpool-$$-${RANDOM}"
       CURRENT_POOLER_CONTAINER="$name"
       if ! docker run --detach --name "$name" \
+        "${DOCKER_CONSTRAINT_ARGS[@]}" \
         --network host \
         --volume "${cfg}:/config:ro" \
         --env "POSTGRES_USERNAME=${PG_USER}" \
@@ -1002,6 +1060,7 @@ start_target() {
       name="compare-odyssey-$$-${RANDOM}"
       CURRENT_POOLER_CONTAINER="$name"
       if ! docker run --detach --name "$name" \
+        "${DOCKER_CONSTRAINT_ARGS[@]}" \
         --network host \
         --env LISTEN_HOST=127.0.0.1 \
         --env "LISTEN_PORT=${port}" \
@@ -1032,6 +1091,7 @@ start_target() {
       name="compare-pgcat-$$-${RANDOM}"
       CURRENT_POOLER_CONTAINER="$name"
       if ! docker run --detach --name "$name" \
+        "${DOCKER_CONSTRAINT_ARGS[@]}" \
         --network host \
         --volume "${cfg}:/etc/pgcat:ro" \
         "$PGCAT_IMAGE" pgcat /etc/pgcat/pgcat.toml -l WARN >/dev/null; then
@@ -1056,6 +1116,7 @@ start_target() {
       name="compare-pgagroal-$$-${RANDOM}"
       CURRENT_POOLER_CONTAINER="$name"
       if ! docker run --detach --name "$name" \
+        "${DOCKER_CONSTRAINT_ARGS[@]}" \
         --network host \
         --user "$(id -u):$(id -g)" \
         --env HOME=/config \
@@ -1669,9 +1730,9 @@ emit_report() {
       "$MACHINE_CGROUP_CPU_MAX" "$MACHINE_LOADAVG" "$DOCKER_VERSION"
     printf '## Setup\n\n'
     if [[ "$MODE" == "session" ]]; then
-      printf -- '- Pooling mode: `session`; pgbench query protocol: `prepared` for steady, `extended` for churn (Odyssey cannot run prepared `--connect`).\n'
+      printf -- "- Pooling mode: \`session\`; pgbench query protocol: \`prepared\` for steady, \`extended\` for churn (Odyssey cannot run prepared \`--connect\`).\n"
     else
-      printf -- '- Pooling mode: `%s`; pgbench query protocol: `extended` for both workloads.\n' "$MODE"
+      printf -- "- Pooling mode: \`%s\`; pgbench query protocol: \`extended\` for both workloads.\n" "$MODE"
     fi
     printf -- "- PostgreSQL: \`%s\`\n" "$POSTGRES_IMAGE"
     printf -- "- PgBouncer: \`%s\`\n" "$PGBOUNCER_IMAGE"
@@ -1685,6 +1746,8 @@ emit_report() {
       "$SCALE" "$POOL_SIZE" "$MAX_CLIENT_CONN" "$MAX_SERVER_CONNS"
     printf -- '- Runs: %s measured runs per target/workload; warmup: %ss; duration: %ss\n' \
       "$RUNS" "$WARMUP" "$DURATION"
+    printf -- "- Pooler resource limits: every pooler target is capped at %s CPU core(s) (CPUQuota=%s%%) and %s MiB memory; Docker targets use \`--cpus\`/\`--memory\`, host Bloodpool uses a systemd user scope.\n" \
+      "$CPU_LIMIT" "$CPU_QUOTA_PERCENT" "$MEMORY_LIMIT_MIB"
     printf -- '- Target order rotates each round to reduce ordering bias.\n'
     printf -- '- Upstream PostgreSQL auth: SCRAM-SHA-256 for every target.\n'
     printf -- "- Client auth: Bloodpool cleartext password, PgBouncer \`auth_type=plain\`, PgDog MD5, Pgpool-II SCRAM-SHA-256, Odyssey clear-text, PgCat MD5, pgagroal SCRAM-SHA-256.\n"
@@ -1811,6 +1874,7 @@ emit_report() {
     printf -- '- Unsupported pooler/mode/workload combinations are listed under Skipped combinations and are not run or scored.\n'
     printf -- '- Latency percentiles are computed from pgbench client transaction logs for each run, then median across runs.\n'
     printf -- "- \`CPU µs/tx\` is median pooler CPU time per transaction over the measured pgbench window from container cgroup v2 \`cpu.stat usage_usec\` for container targets (including exited workers) or \`/proc\` process-tree ticks (including reaped children) for host binaries; direct PostgreSQL has no pooler process.\n"
+    printf -- "- Pooler CPU/completion throughput is bounded by the per-target resource caps above; PostgreSQL and pgbench are not capped so the pooler remains the measured subject under a consistent envelope.\n"
     printf -- "- \`Max upstream conns\` is sampled every %ss from \`pg_stat_activity\`.\n" "$SAMPLE_INTERVAL"
     printf -- "- Validation rejects a run whose raw sampled maximum exceeds \`pool_size\` by more than two connections, or that stays above \`pool_size\` for more than 50%% of samples; transient \`starting\` upstream connections during reconnects are included in the raw maximum.\n"
   } >"$report_file"
@@ -1824,6 +1888,7 @@ main() {
   parse_args "$@"
   validate_options
   parse_targets "$POOLERS_RAW"
+  configure_pooler_limits
 
   trap cleanup EXIT
   trap 'exit 130' INT
@@ -1831,7 +1896,7 @@ main() {
 
   require_docker
   collect_machine_info
-  info "Machine: ${MACHINE_HOST} | ${MACHINE_CPU_MODEL} | ${MACHINE_CPUS} CPUs | ${MACHINE_MEM_TOTAL_MIB} MiB RAM | cgroup_cpu=${MACHINE_CGROUP_CPU_MAX} cgroup_mem=${MACHINE_CGROUP_MEM_MAX} | load=${MACHINE_LOADAVG}"
+  info "Machine: ${MACHINE_HOST} | ${MACHINE_CPU_MODEL} | ${MACHINE_CPUS} CPUs | ${MACHINE_MEM_TOTAL_MIB} MiB RAM | cgroup_cpu=${MACHINE_CGROUP_CPU_MAX} cgroup_mem=${MACHINE_CGROUP_MEM_MAX} | load=${MACHINE_LOADAVG} | pooler_cpu_limit=${CPU_LIMIT} core(s) (${CPU_QUOTA_PERCENT}%) | pooler_memory_limit=${MEMORY_LIMIT_MIB} MiB"
 
   SKIPPED_NOTES=()
   for workload in churn steady; do

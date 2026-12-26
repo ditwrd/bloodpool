@@ -11,32 +11,38 @@ IFS=$'\n\t'
 #
 # Primary metric: market_cpu_goal_ratio (higher is better). Each scenario's
 # goal is the best external pooler's CPU microseconds per transaction from the
-# one-time full all-pooler baseline (run #36, 2026-12-26, 3 runs x 10s, 20
-# clients, 20 jobs; PgBouncer was best in every scenario). The metric is the
-# minimum goal / Bloodpool CPU-us across all measured scenarios: 1.0 means
-# matching the market leader in every mode and workload; >1.0 beats it.
+# one-time full all-pooler baseline measured with this harness under the same
+# resource limits and duration. The metric is the minimum goal / Bloodpool
+# CPU-us across all measured scenarios: 1.0 means matching the market leader
+# in every mode and workload; >1.0 beats it.
 #
 # One-time full market baseline (run once, not each iteration):
 #   AUTORESEARCH_POOLERS=direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal \
 #     bash autoresearch.sh
 # The per-iteration default is AUTORESEARCH_POOLERS=bloodpool.
 #
+# Resource limits isolate performance measurements from host CPU/memory
+# contention: every pooler target is capped at AUTORESEARCH_CPU_LIMIT cores
+# (default 1) and AUTORESEARCH_MEMORY_LIMIT_MIB MiB (default 512).
+#
 # Benchmark coverage:
 #   modes: session (pgbench -M prepared), transaction (extended), statement (extended)
 #   workloads: steady (persistent clients), churn (pgbench --connect)
 #   target: bloodpool (default); full pooler set available via AUTORESEARCH_POOLERS
-#   defaults: 3 runs, 10s measured + 2s warmup, scale 1, 20 clients, 20 jobs
+#   defaults: 3 runs, 180s measured + 5s warmup, scale 1, 20 clients, 20 jobs
 #
-# Secondary metrics: feature_score (gated at 100), bloodpool per-mode and
-# per-workload CPU us/tx and TPS, optional competitor ratios when
-# AUTORESEARCH_POOLERS includes them, and machine metadata. Deterministic
-# workload: fixed pgbench parameters, fresh PostgreSQL data dir, local pinned
-# Docker images only, no network/time-of-day inputs.
+# Secondary metrics: bloodpool per-mode and per-workload CPU us/tx and TPS,
+# optional competitor ratios when AUTORESEARCH_POOLERS includes them, and
+# machine metadata. Correctness is gated by unit tests and feature probes but
+# feature counts are not emitted as benchmark metrics. Deterministic workload:
+# fixed pgbench parameters, fresh PostgreSQL data dir, local pinned Docker
+# images only, no network/time-of-day inputs.
 #
 # Diagnostic environment variables (canonical defaults used when unset):
 #   AUTORESEARCH_MODES, AUTORESEARCH_RUNS, AUTORESEARCH_DURATION,
 #   AUTORESEARCH_WARMUP, AUTORESEARCH_SCALE, AUTORESEARCH_CLIENTS,
-#   AUTORESEARCH_JOBS, AUTORESEARCH_POOLERS
+#   AUTORESEARCH_JOBS, AUTORESEARCH_POOLERS,
+#   AUTORESEARCH_CPU_LIMIT, AUTORESEARCH_MEMORY_LIMIT_MIB
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
@@ -44,12 +50,14 @@ cd "$REPO_ROOT"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
 MODES="${AUTORESEARCH_MODES:-session,transaction,statement}"
 RUNS="${AUTORESEARCH_RUNS:-3}"
-DURATION="${AUTORESEARCH_DURATION:-10}"
-WARMUP="${AUTORESEARCH_WARMUP:-2}"
+DURATION="${AUTORESEARCH_DURATION:-180}"
+WARMUP="${AUTORESEARCH_WARMUP:-5}"
 SCALE="${AUTORESEARCH_SCALE:-1}"
 CLIENTS="${AUTORESEARCH_CLIENTS:-20}"
 JOBS="${AUTORESEARCH_JOBS:-$CLIENTS}"
 POOLERS="${AUTORESEARCH_POOLERS:-bloodpool}"
+CPU_LIMIT="${AUTORESEARCH_CPU_LIMIT:-1}"
+MEMORY_LIMIT_MIB="${AUTORESEARCH_MEMORY_LIMIT_MIB:-512}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodpool-autoresearch.XXXXXX")"
 PG_CONTAINER="autoresearch-pg-$$"
 CERT_DIR="${WORK_DIR}/certs"
@@ -112,20 +120,22 @@ EOF
 
 resolve_toolchain() {
   if ! command -v clang >/dev/null 2>&1; then
-    local clang_bin
+    local clang_bin clang_dir
     for clang_bin in "$HOME"/.local/share/mise/installs/clang/*/bin/clang; do
       if [[ -x "$clang_bin" ]]; then
-        export PATH="$(dirname "$clang_bin"):$PATH"
+        clang_dir="$(dirname "$clang_bin")"
+        export PATH="${clang_dir}:${PATH}"
         export BLOOD_CC="$clang_bin"
         break
       fi
     done
   fi
   if ! command -v blood >/dev/null 2>&1; then
-    local blood_bin
+    local blood_bin blood_dir
     for blood_bin in "$HOME"/.local/share/mise/installs/github-anomalyco-blood/*/blood; do
       if [[ -x "$blood_bin" ]]; then
-        export PATH="$(dirname "$blood_bin"):$PATH"
+        blood_dir="$(dirname "$blood_bin")"
+        export PATH="${blood_dir}:${PATH}"
         break
       fi
     done
@@ -194,7 +204,7 @@ start_postgres() {
 }
 
 run_feature_probes() {
-  python3 scripts/parity_probe.py \
+  if ! python3 scripts/parity_probe.py \
     --binary "$POOLER_BIN" \
     --pg-container "$PG_CONTAINER" \
     --pg-port "$PG_PORT" \
@@ -203,7 +213,11 @@ run_feature_probes() {
     --server-cert "${CERT_DIR}/server.crt" \
     --server-key "${CERT_DIR}/server.key" \
     --work-dir "${WORK_DIR}/probe" \
-    | tee "${WORK_DIR}/probe.out"
+    >"${WORK_DIR}/probe.out" 2>"${WORK_DIR}/probe.err"; then
+    cat "${WORK_DIR}/probe.out" >&2
+    cat "${WORK_DIR}/probe.err" >&2
+    die "feature probe failed"
+  fi
   grep -q '^METRIC feature_score=' "${WORK_DIR}/probe.out" \
     || die "feature probe did not emit feature_score"
   awk -F= '
@@ -211,6 +225,7 @@ run_feature_probes() {
     END { exit(ok ? 0 : 1) }
   ' "${WORK_DIR}/probe.out" \
     || die "feature_score dropped below 100"
+  printf '[autoresearch] feature probes passed\n' >&2
 }
 
 validate_modes() {
@@ -234,8 +249,8 @@ run_performance_benchmark() {
   validate_modes
   IFS=',' read -r -a modes <<< "$MODES"
   for mode in "${modes[@]}"; do
-    printf '[autoresearch] running mode=%s runs=%s duration=%ss warmup=%ss clients=%s jobs=%s scale=%s\n' \
-      "$mode" "$RUNS" "$DURATION" "$WARMUP" "$CLIENTS" "$JOBS" "$SCALE" >&2
+    printf '[autoresearch] running mode=%s runs=%s duration=%ss warmup=%ss clients=%s jobs=%s scale=%s cpu_limit=%s memory_limit_mib=%s\n' \
+      "$mode" "$RUNS" "$DURATION" "$WARMUP" "$CLIENTS" "$JOBS" "$SCALE" "$CPU_LIMIT" "$MEMORY_LIMIT_MIB" >&2
     POSTGRES_IMAGE="$POSTGRES_IMAGE" \
     POOLER_BIN="$POOLER_BIN" \
     POOLER_CPU_LOG="${WORK_DIR}/pooler-cpu-${mode}.tsv" \
@@ -248,6 +263,8 @@ run_performance_benchmark() {
       --scale "$SCALE" \
       --clients "$CLIENTS" \
       --jobs "$JOBS" \
+      --cpu-limit "$CPU_LIMIT" \
+      --memory-limit "$MEMORY_LIMIT_MIB" \
       --results-out "${WORK_DIR}/bench-${mode}.tsv" \
       --markdown-out "${WORK_DIR}/bench-${mode}.md" \
       >"${WORK_DIR}/bench-${mode}.stdout" 2>"${WORK_DIR}/bench-${mode}.stderr" \
@@ -261,7 +278,7 @@ run_performance_benchmark() {
 }
 
 emit_metrics() {
-  python3 - "$WORK_DIR" "$MODES" "$RUNS" "$DURATION" "$WARMUP" "$CLIENTS" "$JOBS" "$SCALE" "$POOLERS" <<'PY'
+  python3 - "$WORK_DIR" "$MODES" "$RUNS" "$DURATION" "$WARMUP" "$CLIENTS" "$JOBS" "$SCALE" "$POOLERS" "$CPU_LIMIT" "$MEMORY_LIMIT_MIB" <<'PY'
 import statistics
 import sys
 from pathlib import Path
@@ -275,6 +292,8 @@ clients = sys.argv[6]
 jobs = sys.argv[7]
 scale = sys.argv[8]
 poolers_raw = sys.argv[9]
+cpu_limit = sys.argv[10]
+memory_limit_mib = sys.argv[11]
 workloads = ["steady", "churn"]
 
 # One-time full all-pooler baseline (run #36, 2026-12-26, commit ae3c55d):
@@ -451,7 +470,8 @@ for key in (
     "cpu_sockets", "cpu_cores_per_socket", "cpu_threads_per_core",
     "mem_total_mib", "mem_available_mib_at_start", "swap_total_mib",
     "cgroup_cpu_max", "cgroup_mem_max", "loadavg_1_5_15_at_start",
-    "docker_server",
+    "docker_server", "pooler_cpu_limit_cores", "pooler_cpu_quota_percent",
+    "pooler_memory_limit_mib",
 ):
     if key in headers:
         value = headers[key]
@@ -473,7 +493,9 @@ print(
     f"cgroup_cpu_max={headers.get('cgroup_cpu_max', '?')} "
     f"cgroup_mem_max={headers.get('cgroup_mem_max', '?')} "
     f"loadavg_start={headers.get('loadavg_1_5_15_at_start', '?')} "
-    f"docker={headers.get('docker_server', '?')}",
+    f"docker={headers.get('docker_server', '?')} "
+    f"pooler_cpu_limit={headers.get('pooler_cpu_limit_cores', '?')} "
+    f"pooler_memory_limit_mib={headers.get('pooler_memory_limit_mib', '?')}",
     file=sys.stderr,
 )
 if skipped:
@@ -483,7 +505,8 @@ if skipped:
 print(
     "[autoresearch] run config: "
     f"modes={','.join(modes)} runs={runs} duration={duration}s warmup={warmup}s "
-    f"clients={clients} jobs={jobs} scale={scale} poolers={poolers_raw}",
+    f"clients={clients} jobs={jobs} scale={scale} poolers={poolers_raw} "
+    f"cpu_limit={cpu_limit} memory_limit_mib={memory_limit_mib}",
     file=sys.stderr,
 )
 PY
