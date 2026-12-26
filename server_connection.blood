@@ -170,13 +170,23 @@ pub fn close_backend_conn(mut s: Server, backend_id: u64) needs { std.sys.Net, s
     }
 }
 
-fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
-    let bi = backend_index(s, backend_id)
-    let .Some(idx) = bi else {
+fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if idx >= s.backends.len() {
         return
     }
+    let backend_id = s.backends[idx].id
     s.backends[idx].owner_client = 0
     let needs_reset = s.backends[idx].needs_reset
+    if clean && !s.shutting_down && !needs_reset {
+        if !s.pool.release_clean_idle(backend_id, s.shutting_down, now) {
+            close_backend_conn(mut s, backend_id)
+            return
+        }
+        s.backends[idx].needs_reset = false
+        s.backends[idx].upstream.enter_idle()
+        update_backend_watch(mut s, idx)
+        return
+    }
     let outcome = s.pool.begin_release(backend_id, clean, s.shutting_down, now)
     match outcome {
         .CloseBackend { backend_id: closed_id } => {
@@ -205,7 +215,14 @@ fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs 
             }
         },
     }
-    let _ = idx
+}
+
+fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let bi = backend_index(s, backend_id)
+    let .Some(idx) = bi else {
+        return
+    }
+    release_backend_at(mut s, idx, clean, now)
 }
 
 fn cancel_pending_backends(mut s: Server, client_id: u64) needs { std.sys.Net, std.sys.Stdio } {

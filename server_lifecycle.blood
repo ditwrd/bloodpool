@@ -22,7 +22,6 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
             continue
         }
         s.connection_seq += 1
-        set_tcp_nodelay(raw)
         let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq)
         push_client(mut s, move c)
         let ci = s.clients.len() - 1

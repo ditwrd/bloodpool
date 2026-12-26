@@ -73,12 +73,14 @@ pub fn set_watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.
 }
 
 pub fn client_index(s: Server, client_id: u64) -> Option<u64> {
-    for i in 0..s.clients.len() {
-        if s.clients[i].id == client_id {
-            return .Some(i)
-        }
+    match s.client_slots.get(client_id) {
+        .Some(idx) => if idx < s.clients.len() && s.clients[idx].id == client_id {
+            .Some(idx)
+        } else {
+            .None
+        },
+        .None => .None,
     }
-    .None
 }
 
 pub fn backend_index(s: Server, backend_id: u64) -> Option<u64> {

@@ -99,7 +99,7 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
     }
     let ci = client_index(s, client_id)
     let .Some(c_idx) = ci else {
-        release_backend(mut s, backend_id, true, now)
+        release_backend_at(mut s, b_idx, true, now)
         return
     }
     let deferred_session = s.clients[c_idx].deferred_session
@@ -139,16 +139,53 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
     }
     let feed_event = bloodpool.relay.RelayResult.Ok
     if (pooled || deferred_session) && s.clients[c_idx].input_buf.len() > 0 {
-        feed_event = bloodpool.relay.RelayParser.feed_frontend(
-            mut s.clients[c_idx].relay_front,
-            mut s.clients[c_idx].relay_state,
-            s.clients[c_idx].input_buf.view_of(),
-            mut s.backends[b_idx].upstream.outbox,
-            mut s.clients[c_idx].prepared,
-            mut s.backends[b_idx].prepared,
-            s.cfg.max_prepared_statements,
-        )
-        s.clients[c_idx].input_buf.clear()
+        let plain_backend = !s.backends[b_idx].tls.active
+            && !s.backends[b_idx].tls.pending_write
+            && s.backends[b_idx].upstream.outbox.len() == 0
+        let handled_fast = false
+        if plain_backend {
+            let pass = bloodpool.relay.RelayParser.pass_frontend(
+                mut s.clients[c_idx].relay_front,
+                mut s.clients[c_idx].relay_state,
+                s.clients[c_idx].input_buf.view_of(),
+                s.cfg.max_prepared_statements,
+            )
+            match pass {
+                .Ok => {
+                    let sent = send_slice_or_buffer(
+                        s.backends[b_idx].fd,
+                        s.clients[c_idx].input_buf.view_of(),
+                        mut s.backends[b_idx].upstream.outbox,
+                    )
+                    s.clients[c_idx].input_buf.clear()
+                    handled_fast = true
+                    if !sent {
+                        let _ = s.pool.discard_backend(backend_id)
+                        close_backend_conn(mut s, backend_id)
+                        drop_client(mut s, c_idx, true, "08006", "upstream connection lost", true, now)
+                        return
+                    }
+                },
+                .Fatal => {
+                    s.clients[c_idx].input_buf.clear()
+                    feed_event = bloodpool.relay.RelayResult.Fatal
+                    handled_fast = true
+                },
+                .Fallback => {},
+            }
+        }
+        if !handled_fast {
+            feed_event = bloodpool.relay.RelayParser.feed_frontend(
+                mut s.clients[c_idx].relay_front,
+                mut s.clients[c_idx].relay_state,
+                s.clients[c_idx].input_buf.view_of(),
+                mut s.backends[b_idx].upstream.outbox,
+                mut s.clients[c_idx].prepared,
+                mut s.backends[b_idx].prepared,
+                s.cfg.max_prepared_statements,
+            )
+            s.clients[c_idx].input_buf.clear()
+        }
         if s.clients[c_idx].relay_front.state_dirty {
             s.backends[b_idx].needs_reset = true
             s.clients[c_idx].relay_front.state_dirty = false
@@ -686,7 +723,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                     s.clients[owner_idx].backend_fd = .None
                     s.clients[owner_idx].relay_state = bloodpool.pool.RelayState.new()
                     s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
-                    release_backend(mut s, backend_id, true, now)
+                    release_backend_at(mut s, bi, true, now)
                     update_client_watch(mut s, owner_idx)
                 } else if !fast_stable && !active_pair_watches_are_readable_only(s, owner_idx, bi) {
                     update_client_watch(mut s, owner_idx)

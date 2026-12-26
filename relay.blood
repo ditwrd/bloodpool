@@ -318,15 +318,58 @@ pub fn RelayParser.is_idle(p: RelayParser) -> bool {
     p.payload_rem == 0 && p.header_len == 0
 }
 
+// True when the prepared-statement rewriter would pass this frame through
+// unchanged. Named statement frames still need the rewrite path.
+priv fn frontend_frame_passable(tag: u8, payload: [u8], max_prepared: u64) -> bool {
+    if max_prepared == 0 {
+        return true
+    }
+    if tag == 'Q' {
+        return false
+    }
+    if tag == 'P' {
+        let name_end = relay_find_nul(payload, 0)
+        match name_end {
+            .None => return true,
+            .Some(end) => return end == 0,
+        }
+    }
+    if tag == 'B' {
+        let portal_end = match relay_find_nul(payload, 0) {
+            .Some(i) => i,
+            .None => return true,
+        }
+        let stmt_start = portal_end + 1
+        let stmt_end = match relay_find_nul(payload, stmt_start) {
+            .Some(i) => i,
+            .None => return true,
+        }
+        return stmt_end == stmt_start
+    }
+    if tag == 'D' || tag == 'C' {
+        if payload.len() < 2 || payload[0] != 'S' {
+            return true
+        }
+        let name_end = match relay_find_nul(payload, 1) {
+            .Some(i) => i,
+            .None => return true,
+        }
+        return name_end == 1
+    }
+    true
+}
+
 // Validates complete plaintext frontend frames and updates RelayState without
-// copying. Partial reads and frame rewriting fall back to the buffered parser.
+// copying. Partial reads, named statement frames, simple queries with a
+// prepared-statement cache, and frame rewriting fall back to the buffered
+// parser.
 pub fn RelayParser.pass_frontend(
     mut p: RelayParser,
     mut st: bloodpool.pool.RelayState,
     data: [u8],
     max_prepared: u64,
 ) -> RelayPass {
-    if max_prepared != 0 || !RelayParser.is_idle(p) {
+    if !RelayParser.is_idle(p) {
         return .Fallback
     }
     let n = data.len()
@@ -357,6 +400,11 @@ pub fn RelayParser.pass_frontend(
         }
         let tag = data[pos]
         if tag == 'X' {
+            st = saved
+            p.state_dirty = saved_dirty
+            return .Fallback
+        }
+        if !frontend_frame_passable(tag, data[pos + 5..pos + total], max_prepared) {
             st = saved
             p.state_dirty = saved_dirty
             return .Fallback
@@ -415,6 +463,10 @@ pub fn RelayParser.pass_backend(
                 return .Fatal
             }
             bloodpool.pool.RelayState.on_backend_ready(mut st, data[pos + bloodpool.protocol.FRAME_HEADER_LEN])
+        } else if tag == 'D' || tag == 'C' || tag == 'T' || tag == 'I' || tag == 'N' || tag == 'A' {
+            if tag == 'N' || tag == 'A' {
+                bloodpool.pool.RelayState.on_backend_tag(mut st, tag)
+            }
         } else {
             bloodpool.pool.RelayState.on_backend_tag(mut st, tag)
         }
