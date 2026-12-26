@@ -11,6 +11,7 @@ pub fn main() -> u8 needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Net,
+    std.os.Libc,
     std.sys.Poll,
     std.sys.Random,
     std.sys.Signals,

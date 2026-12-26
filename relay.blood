@@ -174,9 +174,8 @@ priv fn complete_frontend(
     max_prepared: u64,
 ) -> RelayResult {
     let tag = frame[0]
-    let payload = frame[5..]
     if tag == 'X' {
-        if payload.len() != 0 {
+        if frame.len() != 5 {
             return .Fatal
         }
         bloodpool.pool.RelayState.on_frontend_tag(mut st, tag)
@@ -184,7 +183,7 @@ priv fn complete_frontend(
     }
     if max_prepared > 0 && (tag == 'P' || tag == 'B' || tag == 'D' || tag == 'C' || tag == 'Q') {
         bloodpool.pool.RelayState.on_frontend_tag(mut st, tag)
-        bloodpool.prepared.rewrite_frame(tag, payload, mut cp, mut bp, mut out, max_prepared)
+        bloodpool.prepared.rewrite_frame(tag, frame[5..], mut cp, mut bp, mut out, max_prepared)
         return .Ok
     }
     bloodpool.pool.RelayState.on_frontend_tag(mut st, tag)
@@ -200,7 +199,6 @@ priv fn complete_backend(
     mut bp: bloodpool.prepared.BackendPrepared,
 ) -> RelayResult {
     let tag = frame[0]
-    let payload = frame[5..]
     if tag == '1' && bp.swallow_parse > 0 {
         bp.swallow_parse -= 1
         return .Ok
@@ -218,6 +216,7 @@ priv fn complete_backend(
         return .Ok
     }
     if tag == 'S' {
+        let payload = frame[5..]
         if payload.len() < 2 || payload.len() > bloodpool.upstream.PARAM_MAX_VALUE_BYTES {
             return .Fatal
         }
@@ -229,6 +228,7 @@ priv fn complete_backend(
         return .Ok
     }
     if tag == 'Z' {
+        let payload = frame[5..]
         if payload.len() != 1 {
             return .Fatal
         }
@@ -261,14 +261,18 @@ pub fn RelayParser.feed_frontend(
 ) -> RelayResult {
     let n = data.len()
     let pos: u64 = 0
-    let dummy = bloodpool.upstream.Upstream.placeholder()
     while pos < n {
         if p.payload_rem == 0 && p.header_len == 0 && n - pos >= bloodpool.protocol.FRAME_HEADER_LEN {
             let header = data[pos..pos + bloodpool.protocol.FRAME_HEADER_LEN]
-            if !validate_header_slice(header) {
+            let len32 = std.bytes.load_u32_be(header, 1)
+            if len32 < 4 {
                 return .Fatal
             }
-            let total = frame_total_len(header)
+            let payload_len = len32.to_u64()
+            let total = payload_len + 1
+            if total > bloodpool.protocol.MAX_TYPED_FRAME {
+                return .Fatal
+            }
             if n - pos >= total {
                 let ev = complete_frontend(mut st, data[pos..pos + total], mut out, mut cp, mut bp, max_prepared)
                 if ev != .Ok {
@@ -290,6 +294,7 @@ pub fn RelayParser.feed_frontend(
             pos += take
             p.payload_rem -= take
             if p.payload_rem == 0 {
+                let dummy = bloodpool.upstream.Upstream.placeholder()
                 let ev = finish_frame(mut p, mut st, mut dummy, mut out, mut cp, mut bp, max_prepared)
                 if ev != .Ok {
                     return ev
@@ -310,6 +315,7 @@ pub fn RelayParser.feed_frontend(
                 if !validate_header(p) {
                     return .Fatal
                 }
+                let dummy = bloodpool.upstream.Upstream.placeholder()
                 let ev = start_frame(mut p, mut st, data, pos, mut out, mut dummy, mut cp, mut bp, max_prepared)
                 if ev != .Ok {
                     return ev
@@ -330,14 +336,18 @@ pub fn RelayParser.feed_backend(
 ) -> RelayResult {
     let n = data.len()
     let pos: u64 = 0
-    let dummy_cp = bloodpool.prepared.ClientPrepared.new(0)
     while pos < n {
         if p.payload_rem == 0 && p.header_len == 0 && n - pos >= bloodpool.protocol.FRAME_HEADER_LEN {
             let header = data[pos..pos + bloodpool.protocol.FRAME_HEADER_LEN]
-            if !validate_header_slice(header) {
+            let len32 = std.bytes.load_u32_be(header, 1)
+            if len32 < 4 {
                 return .Fatal
             }
-            let total = frame_total_len(header)
+            let payload_len = len32.to_u64()
+            let total = payload_len + 1
+            if total > bloodpool.protocol.MAX_TYPED_FRAME {
+                return .Fatal
+            }
             if n - pos >= total {
                 let ev = complete_backend(mut st, data[pos..pos + total], mut out, mut u, mut bp)
                 if ev != .Ok {
@@ -363,6 +373,7 @@ pub fn RelayParser.feed_backend(
             pos += take
             p.payload_rem -= take
             if p.payload_rem == 0 {
+                let dummy_cp = bloodpool.prepared.ClientPrepared.new(0)
                 let ev = finish_frame(mut p, mut st, mut u, mut out, mut dummy_cp, mut bp, 0)
                 if ev != .Ok {
                     return ev
@@ -383,6 +394,7 @@ pub fn RelayParser.feed_backend(
                 if !validate_header(p) {
                     return .Fatal
                 }
+                let dummy_cp = bloodpool.prepared.ClientPrepared.new(0)
                 let ev = start_frame(mut p, mut st, data, pos, mut out, mut u, mut dummy_cp, mut bp, 0)
                 if ev != .Ok {
                     return ev

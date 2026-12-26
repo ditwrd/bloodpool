@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     entry: "bloodpool.main"
     toolchain: "0.0.22"
+    ffi: Ffi {}
     deps: [
         Dep { name: "toml", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
