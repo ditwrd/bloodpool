@@ -1,0 +1,49 @@
+namespace bloodpool.server
+
+fn metrics_body(s: Server) -> str {
+    let clients = s.clients.len()
+    let backends = s.backends.len()
+    let paused: u64 = if s.paused { 1 } else { 0 }
+    "# HELP bloodpool_clients_active Active client connections\n# TYPE bloodpool_clients_active gauge\nbloodpool_clients_active ${clients}\n# HELP bloodpool_backends_active Active upstream backend connections\n# TYPE bloodpool_backends_active gauge\nbloodpool_backends_active ${backends}\n# HELP bloodpool_paused Whether the pool is paused\n# TYPE bloodpool_paused gauge\nbloodpool_paused ${paused}\n"
+}
+
+fn accept_metrics(mut s: Server) needs { std.sys.Net, std.os.Libc, std.sys.Poll } {
+    if !s.metrics_active {
+        return
+    }
+    loop {
+        let l = std.os.from_raw(s.metrics_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            _ => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else {
+            break
+        }
+        let raw = std.os.into_raw(move client)
+        let _ = set_watch(mut s.poll, raw, 0x5000_0000_0000_0000, std.sys.Interest.of(.Readable), false)
+        let ready_conn = Vec.with_capacity(std.sys.Poll.batch_capacity())
+        let waited: u64 = try {
+            std.sys.Poll.wait(mut s.poll, mut ready_conn, Option.Some(200_000_000))?
+        } catch {
+            _ => 0
+        }
+        let _ = waited
+        let req = std.bytes.Bytes.with_capacity(4096)
+        let _ = read_some(raw, mut req, 4096)
+        std.sys.Poll.deregister(mut s.poll, raw) ?? ()
+        let body = metrics_body(s)
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let outbox = std.bytes.Bytes.with_capacity(response.len())
+        outbox.push_str(response)
+        while outbox.len() > 0 {
+            match write_some(raw, outbox, 0) {
+                .Moved { n: n } => outbox.consume(n),
+                _ => break,
+            }
+        }
+        close_fd(raw)
+    }
+}

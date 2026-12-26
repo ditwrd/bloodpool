@@ -1,0 +1,391 @@
+namespace bloodpool.server
+
+fn ensure_stream_slot(mut slots: Vec<Option<tls.io.Stream>>) {
+    if slots.len() == 0 {
+        slots.push_linear(Option<tls.io.Stream>.None)
+    }
+}
+
+fn ensure_hs_slot(mut slots: Vec<Option<tls.io.Handshake>>) {
+    if slots.len() == 0 {
+        slots.push_linear(Option<tls.io.Handshake>.None)
+    }
+}
+
+fn close_stream_slots(move slots: Vec<Option<tls.io.Stream>>) -> bool needs { std.sys.Net } {
+    let closed = false
+    std.Vec.drain_with(move slots, { move x =>
+        match x {
+            .Some(st) => {
+                st.close()
+                closed = true
+            },
+            .None => {},
+        }
+    })
+    closed
+}
+
+fn close_hs_slots(move slots: Vec<Option<tls.io.Handshake>>) -> bool needs { std.sys.Net } {
+    let closed = false
+    std.Vec.drain_with(move slots, { move x =>
+        match x {
+            .Some(hs) => {
+                hs.close()
+                closed = true
+            },
+            .None => {},
+        }
+    })
+    closed
+}
+
+pub fn TlsState.take_stream(mut t: TlsState) -> Option<tls.io.Stream> {
+    if t.streams.len() == 0 {
+        return Option<tls.io.Stream>.None
+    }
+    std.mem.replace(mut t.streams[0], Option<tls.io.Stream>.None)
+}
+
+pub fn TlsState.take_handshake(mut t: TlsState) -> Option<tls.io.Handshake> {
+    if t.handshakes.len() == 0 {
+        return Option<tls.io.Handshake>.None
+    }
+    std.mem.replace(mut t.handshakes[0], Option<tls.io.Handshake>.None)
+}
+
+pub fn TlsState.put_stream(mut t: TlsState, move v: Option<tls.io.Stream>) needs { std.sys.Net } {
+    ensure_stream_slot(mut t.streams)
+    let old = std.mem.replace(mut t.streams[0], move v)
+    match old {
+        .Some(st) => st.close(),
+        .None => {},
+    }
+}
+
+pub fn TlsState.put_handshake(mut t: TlsState, move v: Option<tls.io.Handshake>) needs { std.sys.Net } {
+    ensure_hs_slot(mut t.handshakes)
+    let old = std.mem.replace(mut t.handshakes[0], move v)
+    match old {
+        .Some(hs) => hs.close(),
+        .None => {},
+    }
+}
+
+pub fn TlsState.close_and_clear(mut t: TlsState) -> bool needs { std.sys.Net } {
+    t.active = false
+    let streams = std.mem.replace(mut t.streams, Vec.new_linear<Option<tls.io.Stream>>())
+    let hss = std.mem.replace(mut t.handshakes, Vec.new_linear<Option<tls.io.Handshake>>())
+    let sc = close_stream_slots(move streams)
+    let hc = close_hs_slots(move hss)
+    sc || hc
+}
+
+fn close_client_transport(mut c: Client) needs { std.sys.Net } {
+    let tls_closed = c.tls.close_and_clear()
+    if !tls_closed && c.fd >= 0 {
+        close_fd(c.fd)
+    }
+    c.fd = -1
+}
+
+fn close_backend_transport(mut b: BackendConn) needs { std.sys.Net } {
+    let tls_closed = b.tls.close_and_clear()
+    if !tls_closed && b.fd >= 0 {
+        close_fd(b.fd)
+    }
+    b.fd = -1
+}
+
+fn consume_client_conn(move c: Client) needs { std.sys.Net } {
+    let Client { fd, tls, .. } = move c
+    let TlsState { handshakes, streams, .. } = move tls
+    let sc = close_stream_slots(move streams)
+    let hc = close_hs_slots(move handshakes)
+    if !sc && !hc && fd >= 0 {
+        close_fd(fd)
+    }
+}
+
+fn consume_backend_conn(move b: BackendConn) needs { std.sys.Net } {
+    let BackendConn { fd, tls, .. } = move b
+    let TlsState { handshakes, streams, .. } = move tls
+    let sc = close_stream_slots(move streams)
+    let hc = close_hs_slots(move handshakes)
+    if !sc && !hc && fd >= 0 {
+        close_fd(fd)
+    }
+}
+
+fn random_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        _ => return .None,
+    }
+    if raw.len() != 32 {
+        return .None
+    }
+    .Some([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ])
+}
+
+fn read_client_conn_some(mut c: Client, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net, std.os.Libc } {
+    if !c.tls.active {
+        return read_some(c.fd, mut into, max_bytes)
+    }
+    let got: u64 = 0
+    loop {
+        let st_opt = c.tls.take_stream()
+        match st_opt {
+            .None => {
+                if got > 0 {
+                    return .Moved { n: got }
+                }
+                return read_some(c.fd, mut into, max_bytes)
+            },
+            .Some(st) => {
+                let (st2, flow) = st.read(mut into)
+                let pw = tls.io.Stream.wants_write(st2)
+                c.tls.put_stream(Option.Some(st2))
+                c.tls.pending_write = pw
+                match flow {
+                    .Moved { n: n } => {
+                        got += n
+                        if n == 0 {
+                            if got > 0 { return .Moved { n: got } }
+                            return .Blocked
+                        }
+                        if got >= max_bytes {
+                            return .Moved { n: got }
+                        }
+                    },
+                    .Blocked => {
+                        if got > 0 { return .Moved { n: got } }
+                        return .Blocked
+                    },
+                    .Ended => {
+                        if got > 0 { return .Moved { n: got } }
+                        return .Ended
+                    },
+                    .Failed { error: _ } => return .Failed,
+                }
+            },
+        }
+    }
+}
+
+fn read_client_some(mut s: Server, ci: u64, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net, std.os.Libc } {
+    read_client_conn_some(mut s.clients[ci], mut into, max_bytes)
+}
+
+fn read_backend_conn_some(mut b: BackendConn, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net, std.os.Libc } {
+    if !b.tls.active {
+        return read_some(b.fd, mut into, max_bytes)
+    }
+    let got: u64 = 0
+    loop {
+        let st_opt = b.tls.take_stream()
+        match st_opt {
+            .None => {
+                if got > 0 {
+                    return .Moved { n: got }
+                }
+                return read_some(b.fd, mut into, max_bytes)
+            },
+            .Some(st) => {
+                let (st2, flow) = st.read(mut into)
+                let pw = tls.io.Stream.wants_write(st2)
+                b.tls.put_stream(Option.Some(st2))
+                b.tls.pending_write = pw
+                match flow {
+                    .Moved { n: n } => {
+                        got += n
+                        if n == 0 {
+                            if got > 0 { return .Moved { n: got } }
+                            return .Blocked
+                        }
+                        if got >= max_bytes {
+                            return .Moved { n: got }
+                        }
+                    },
+                    .Blocked => {
+                        if got > 0 { return .Moved { n: got } }
+                        return .Blocked
+                    },
+                    .Ended => {
+                        if got > 0 { return .Moved { n: got } }
+                        return .Ended
+                    },
+                    .Failed { error: _ } => return .Failed,
+                }
+            },
+        }
+    }
+}
+
+fn read_backend_some(mut s: Server, bi: u64, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net, std.os.Libc } {
+    read_backend_conn_some(mut s.backends[bi], mut into, max_bytes)
+}
+
+fn start_client_tls(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.sys.Random } {
+    let seed_opt = random_seed32()
+    let .Some(seed) = seed_opt else {
+        return false
+    }
+    let names: Vec<str> = []
+    names.push(s.cfg.client_tls_server_name.clone())
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(s.client_tls_cert_pem.view_of(), s.client_tls_key_pem.view_of(), names)?
+    } catch {
+        _ => return false,
+    }
+    let server_cfg = tls.ServerConfig {
+        identities: [identity],
+        fallback: .Some(0),
+    }
+    let server: tls.TlsServer = try {
+        tls.TlsServer.from_config(server_cfg)?
+    } catch {
+        _ => return false,
+    }
+    let fd_lin = std.os.from_raw(s.clients[ci].fd)
+    let hs = tls.io.Handshake.server_manual(server, move fd_lin, seed)
+    server.close()
+    let pw = tls.io.Handshake.wants_write(hs)
+    s.clients[ci].tls.active = true
+    s.clients[ci].tls.put_handshake(Option.Some(hs))
+    s.clients[ci].tls.pending_write = pw
+    s.clients[ci].phase = ClientPhase.Tls
+    true
+}
+
+fn start_upstream_tls(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let roots: tls.TrustStore = try {
+        tls.TrustStore.from_pem(s.upstream_tls_ca_pem.view_of())?
+    } catch {
+        _ => return false,
+    }
+    let server_name: tls.ServerName = try {
+        tls.ServerName.parse(s.cfg.upstream_tls_server_name)?
+    } catch {
+        _ => return false,
+    }
+    let seed_opt = random_seed32()
+    let .Some(seed) = seed_opt else {
+        return false
+    }
+    let client_cfg = tls.ClientConfig {
+        server_name: server_name,
+        roots: roots,
+    }
+    let now_ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let fd_lin = std.os.from_raw(s.backends[bi].fd)
+    let hs = tls.io.Handshake.client_manual(client_cfg, move fd_lin, seed, now_ts)
+    let pw = tls.io.Handshake.wants_write(hs)
+    s.backends[bi].tls.active = true
+    s.backends[bi].tls.put_handshake(Option.Some(hs))
+    s.backends[bi].tls.pending_write = pw
+    s.backends[bi].upstream.phase = bloodpool.upstream.Phase.TlsHandshake
+    true
+}
+
+fn advance_client_tls_handshake(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let hs_opt = s.clients[ci].tls.take_handshake()
+    let .Some(hs) = hs_opt else {
+        return
+    }
+    let res: Result<tls.io.Drive, tls.Error> = try {
+        .Ok(tls.io.Handshake.advance(move hs)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Err(e) => {
+            let _ = e
+            s.clients[ci].fd = -1
+            s.clients[ci].tls.pending_write = false
+            close_client_on_disconnect(mut s, ci, now)
+        },
+        .Ok(drive) => {
+            match drive {
+                .Waiting { hs: next } => {
+                    let pw = tls.io.Handshake.wants_write(next)
+                    s.clients[ci].tls.put_handshake(Option.Some(next))
+                    s.clients[ci].tls.pending_write = pw
+                    update_client_watch(mut s, ci)
+                },
+                .Open { stream } => {
+                    let pw = tls.io.Stream.wants_write(stream)
+                    s.clients[ci].tls.put_stream(Option.Some(stream))
+                    s.clients[ci].tls.pending_write = pw
+                    s.clients[ci].phase = ClientPhase.Startup
+                    update_client_watch(mut s, ci)
+                    log_event(s, .Debug, "client TLS established id=${s.clients[ci].id}")
+                    process_client_startup(mut s, ci, now)
+                },
+            }
+        },
+    }
+}
+
+fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let hs_opt = s.backends[bi].tls.take_handshake()
+    let .Some(hs) = hs_opt else {
+        return
+    }
+    let res: Result<tls.io.Drive, tls.Error> = try {
+        .Ok(tls.io.Handshake.advance(move hs)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Err(e) => {
+            let _ = e
+            let backend_id = s.backends[bi].id
+            s.backends[bi].fd = -1
+            s.backends[bi].tls.pending_write = false
+            handle_control_failure(mut s, backend_id, bloodpool.upstream.Phase.TlsHandshake, now)
+        },
+        .Ok(drive) => {
+            match drive {
+                .Waiting { hs: next } => {
+                    let pw = tls.io.Handshake.wants_write(next)
+                    s.backends[bi].tls.put_handshake(Option.Some(next))
+                    s.backends[bi].tls.pending_write = pw
+                    update_backend_watch(mut s, bi)
+                },
+                .Open { stream } => {
+                    let pw = tls.io.Stream.wants_write(stream)
+                    s.backends[bi].tls.put_stream(Option.Some(stream))
+                    s.backends[bi].tls.pending_write = pw
+                    s.backends[bi].upstream.begin_startup(now)
+                    let _ = flush_backend(mut s, bi)
+                    update_backend_watch(mut s, bi)
+                    log_event(s, .Debug, "backend TLS established backend_id=${s.backends[bi].id}")
+                },
+            }
+        },
+    }
+}
+
+fn begin_backend_transport(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if s.cfg.upstream_tls_mode != "disable" {
+        s.backends[bi].upstream.phase = bloodpool.upstream.Phase.TlsRequest
+        s.backends[bi].upstream.inbox.clear()
+        s.backends[bi].upstream.outbox.clear()
+        s.backends[bi].upstream.deadline_ms = std.u64.saturating_add(now, s.backends[bi].upstream.timeout_ms)
+        s.backends[bi].upstream.outbox.push_bytes(bloodpool.protocol.ssl_request())
+        let _ = flush_backend(mut s, bi)
+        update_backend_watch(mut s, bi)
+        log_event(s, .Debug, "backend SSLRequest sent backend_id=${s.backends[bi].id}")
+        return
+    }
+    s.backends[bi].upstream.begin_startup(now)
+    let _ = flush_backend(mut s, bi)
+    update_backend_watch(mut s, bi)
+}

@@ -1,0 +1,116 @@
+namespace bloodpool.server
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn step_of_errno(err: std.os.Errno) -> Step {
+    let name = err.name()
+    if name == "EAGAIN" || name == "EWOULDBLOCK" || name == "EINTR" {
+        .Blocked
+    } else {
+        .Failed
+    }
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.bytes.Bytes.read_from_fd_upto(mut into, f, max_bytes)?
+        if n == 0 { .Ended } else { .Moved { n: n } }
+    } catch {
+        err => step_of_errno(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let all = tx.view_of()
+    let put: Step = try {
+        .Moved { n: std.os.send(f, all[from..])? }
+    } catch {
+        err => step_of_errno(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn write_slice_some(fd: i32, data: [u8], from: u64) -> Step needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved { n: std.os.send(f, data[from..])? }
+    } catch {
+        err => step_of_errno(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+// Sends a read buffer directly; only a partial or blocked write pays for the
+// outbox copy, after which the normal watcher/flush path resumes.
+fn send_slice_or_buffer(fd: i32, data: [u8], mut outbox: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let n = data.len()
+    let from: u64 = 0
+    while from < n {
+        match write_slice_some(fd, data, from) {
+            .Moved { n: moved } => {
+                if moved == 0 {
+                    outbox.push_bytes(data[from..])
+                    return false
+                }
+                from += moved
+            },
+            .Blocked => {
+                outbox.push_bytes(data[from..])
+                return true
+            },
+            _ => {
+                outbox.push_bytes(data[from..])
+                return false
+            },
+        }
+    }
+    true
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let diff: u64 = a.len() ^ b.len()
+    let max = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0..max {
+        let ca = if i < a.len() { a.byte(i).to_u64() } else { 0 }
+        let cb = if i < b.len() { b.byte(i).to_u64() } else { 0 }
+        diff |= ca ^ cb
+    }
+    diff == 0
+}
+
+pub fn fnv1a64(text: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = std.u64.wrapping_mul(h ^ text.byte(i).to_u64(), 1099511628211)
+    }
+    h
+}
+
+pub fn client_token(fd: i32) -> u64 {
+    CLIENT_TOKEN_BASE + fd.to_u64() + 1
+}
+
+pub fn backend_token(fd: i32) -> u64 {
+    BACKEND_TAG | (fd.to_u64() + 1)
+}

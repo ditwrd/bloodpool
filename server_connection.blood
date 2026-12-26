@@ -1,0 +1,310 @@
+namespace bloodpool.server
+
+pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.os.Libc } {
+    if ci >= s.clients.len() {
+        return false
+    }
+    if !s.clients[ci].tls.active {
+        let fd = s.clients[ci].fd
+        loop {
+            let len = s.clients[ci].outbox.len()
+            if len == 0 {
+                return true
+            }
+            match write_some(fd, s.clients[ci].outbox, 0) {
+                .Moved { n: n } => {
+                    s.clients[ci].outbox.consume(n)
+                },
+                .Blocked => return true,
+                _ => return false,
+            }
+        }
+    }
+    let st_opt = s.clients[ci].tls.take_stream()
+    match st_opt {
+        .Some(st0) => {
+            let st1 = if s.clients[ci].outbox.len() > 0 {
+                let (st_next, flow) = st0.write(s.clients[ci].outbox.view_of())
+                match flow {
+                    .Moved { n: _ } => {
+                        s.clients[ci].outbox.clear()
+                        st_next
+                    },
+                    .Failed { error: _ } => {
+                        let pw = tls.io.Stream.wants_write(st_next)
+                        s.clients[ci].tls.put_stream(Option.Some(st_next))
+                        s.clients[ci].tls.pending_write = pw
+                        return false
+                    },
+                    _ => st_next,
+                }
+            } else {
+                st0
+            }
+            let flush_res = st1.flush()
+            let pw = tls.io.Stream.wants_write(st1)
+            s.clients[ci].tls.put_stream(Option.Some(st1))
+            s.clients[ci].tls.pending_write = pw
+            match flush_res {
+                .Failed { error: _ } => false,
+                _ => true,
+            }
+        },
+        .None => {
+            let fd = s.clients[ci].fd
+            loop {
+                let len = s.clients[ci].outbox.len()
+                if len == 0 {
+                    return true
+                }
+                match write_some(fd, s.clients[ci].outbox, 0) {
+                    .Moved { n: n } => {
+                        s.clients[ci].outbox.consume(n)
+                    },
+                    .Blocked => return true,
+                    _ => return false,
+                }
+            }
+        },
+    }
+}
+
+pub fn flush_backend(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.os.Libc } {
+    if bi >= s.backends.len() {
+        return false
+    }
+    if !s.backends[bi].tls.active {
+        let fd = s.backends[bi].fd
+        loop {
+            let len = s.backends[bi].upstream.outbox.len()
+            if len == 0 {
+                return true
+            }
+            match write_some(fd, s.backends[bi].upstream.outbox, 0) {
+                .Moved { n: n } => {
+                    s.backends[bi].upstream.outbox.consume(n)
+                },
+                .Blocked => return true,
+                _ => return false,
+            }
+        }
+    }
+    let st_opt = s.backends[bi].tls.take_stream()
+    match st_opt {
+        .Some(st0) => {
+            let st1 = if s.backends[bi].upstream.outbox.len() > 0 {
+                let (st_next, flow) = st0.write(s.backends[bi].upstream.outbox.view_of())
+                match flow {
+                    .Moved { n: _ } => {
+                        s.backends[bi].upstream.outbox.clear()
+                        st_next
+                    },
+                    .Failed { error: _ } => {
+                        let pw = tls.io.Stream.wants_write(st_next)
+                        s.backends[bi].tls.put_stream(Option.Some(st_next))
+                        s.backends[bi].tls.pending_write = pw
+                        return false
+                    },
+                    _ => st_next,
+                }
+            } else {
+                st0
+            }
+            let flush_res = st1.flush()
+            let pw = tls.io.Stream.wants_write(st1)
+            s.backends[bi].tls.put_stream(Option.Some(st1))
+            s.backends[bi].tls.pending_write = pw
+            match flush_res {
+                .Failed { error: _ } => false,
+                _ => true,
+            }
+        },
+        .None => {
+            let fd = s.backends[bi].fd
+            loop {
+                let len = s.backends[bi].upstream.outbox.len()
+                if len == 0 {
+                    return true
+                }
+                match write_some(fd, s.backends[bi].upstream.outbox, 0) {
+                    .Moved { n: n } => {
+                        s.backends[bi].upstream.outbox.consume(n)
+                    },
+                    .Blocked => return true,
+                    _ => return false,
+                }
+            }
+        },
+    }
+}
+
+pub fn send_best_effort(fd: i32, bytes: Vec<u8>) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let result: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(f, bytes)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    let _ = result
+}
+
+pub fn send_fatal_detached(c: Client, sqlstate: str, message: str) needs { std.sys.Net } {
+    let msg = bloodpool.protocol.error_response(sqlstate, message)
+    send_best_effort(c.fd, msg)
+}
+
+pub fn close_backend_conn(mut s: Server, backend_id: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let bi = backend_index(s, backend_id)
+    let .Some(idx) = bi else {
+        let _ = backend_id
+        return
+    }
+    let .Some(b) = take_backend_at(mut s, idx) else {
+        return
+    }
+    consume_backend_conn(move b)
+    if log_enabled(s, .Debug) {
+        log_event(s, .Debug, "backend closed id=${backend_id}")
+    }
+}
+
+fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let bi = backend_index(s, backend_id)
+    let .Some(idx) = bi else {
+        return
+    }
+    s.backends[idx].owner_client = 0
+    let outcome = s.pool.begin_release(backend_id, clean, s.shutting_down, now)
+    match outcome {
+        .CloseBackend { backend_id: closed_id } => {
+            close_backend_conn(mut s, closed_id)
+        },
+        .ResetBackend { backend_id: reset_id } => {
+            let ri = backend_index(s, reset_id)
+            let .Some(ri_idx) = ri else {
+                return
+            }
+            s.backends[ri_idx].upstream.begin_reset(now)
+            let _ = flush_backend(mut s, ri_idx)
+            update_backend_watch(mut s, ri_idx)
+            if log_enabled(s, .Info) {
+                log_event(s, .Info, "backend reset started id=${reset_id}")
+            }
+        },
+    }
+    let _ = idx
+}
+
+fn cancel_pending_backends(mut s: Server, client_id: u64) needs { std.sys.Net, std.sys.Stdio } {
+    let ids = s.pool.cancel_pending_for_client(client_id)
+    for i in 0..ids.len() {
+        close_backend_conn(mut s, ids[i])
+    }
+}
+
+fn remove_cancel_if_registered(mut s: Server, c: Client) {
+    if c.cancel_registered {
+        let _ = s.cancel.remove(c.synth_pid, c.synth_secret)
+    }
+}
+
+fn send_client_error_best_effort(mut c: Client, msg: Vec<u8>) needs { std.sys.Net } {
+    if c.tls.active {
+        if c.phase == ClientPhase.Tls {
+            return
+        }
+        let st_opt = c.tls.take_stream()
+        match st_opt {
+            .Some(st0) => {
+                let (st1, flow) = st0.write(msg)
+                let _ = flow
+                let _ = st1.flush()
+                c.tls.put_stream(Option.Some(st1))
+            },
+            .None => {},
+        }
+        return
+    }
+    if c.fd >= 0 {
+        send_best_effort(c.fd, msg)
+    }
+}
+
+pub fn close_client_detached(
+    mut s: Server,
+    move c: Client,
+    force_discard: bool,
+    sqlstate: str,
+    message: str,
+    send_error: bool,
+    now: u64,
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    remove_cancel_if_registered(mut s, c)
+    let clean = bloodpool.pool.RelayState.is_clean(c.relay_state) && !force_discard
+    let _ = s.pool.remove_waiter(c.id)
+    if c.phase == ClientPhase.Waiting {
+        cancel_pending_backends(mut s, c.id)
+    } else if c.phase == ClientPhase.Active {
+        match c.backend_id {
+            .Some(bid) => release_backend(mut s, bid, clean, now),
+            .None => cancel_pending_backends(mut s, c.id),
+        }
+    }
+    if send_error {
+        let msg = bloodpool.protocol.error_response(sqlstate, message)
+        send_client_error_best_effort(mut c, msg)
+    }
+    let cid = c.id
+    consume_client_conn(move c)
+    if log_enabled(s, .Info) {
+        log_event(s, .Info, "client closed id=${cid}")
+    }
+}
+
+pub fn drop_client(
+    mut s: Server,
+    ci: u64,
+    force_discard: bool,
+    sqlstate: str,
+    message: str,
+    send_error: bool,
+    now: u64,
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if ci >= s.clients.len() {
+        return
+    }
+    let .Some(c) = take_client_at(mut s, ci) else {
+        return
+    }
+    close_client_detached(mut s, move c, force_discard, sqlstate, message, send_error, now)
+}
+
+fn drop_client_by_id(
+    mut s: Server,
+    client_id: u64,
+    force_discard: bool,
+    sqlstate: str,
+    message: str,
+    send_error: bool,
+    now: u64,
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let ci = client_index(s, client_id)
+    match ci {
+        .Some(idx) => drop_client(mut s, idx, force_discard, sqlstate, message, send_error, now),
+        .None => {
+            let _ = client_id
+        },
+    }
+}
+
+pub fn close_client_on_disconnect(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if ci >= s.clients.len() {
+        return
+    }
+    let .Some(c) = take_client_at(mut s, ci) else {
+        return
+    }
+    close_client_detached(mut s, move c, false, "", "", false, now)
+}

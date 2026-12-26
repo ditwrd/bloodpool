@@ -1,0 +1,327 @@
+namespace bloodpool.server
+
+fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let backend_id_opt = s.clients[ci].backend_id
+    if backend_id_opt is .None {
+        s.read_scratch.clear()
+        match read_client_conn_some(mut s.clients[ci], mut s.read_scratch, READ_CHUNK) {
+            .Moved { n: _ } => {
+                s.clients[ci].input_buf.push_bytes(s.read_scratch.view_of())
+                if s.clients[ci].input_buf.len() == 5 {
+                    let view = s.clients[ci].input_buf.view_of()
+                    if view[0] == 'X' && std.bytes.load_u32_be(view, 1) == 4 {
+                        close_client_on_disconnect(mut s, ci, now)
+                        return
+                    }
+                }
+                if !s.pool.has_waiter(s.clients[ci].id) {
+                    let key = s.clients[ci].key
+                    let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
+                    log_event(s, .Debug, "client waiting for transaction backend id=${s.clients[ci].id}")
+                }
+                update_client_watch(mut s, ci)
+            },
+            .Blocked => {},
+            .Ended => {
+                close_client_on_disconnect(mut s, ci, now)
+            },
+            .Failed => {
+                close_client_on_disconnect(mut s, ci, now)
+            },
+        }
+        return
+    }
+    let .Some(backend_id) = backend_id_opt else {
+        drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
+        return
+    };
+    let bi_opt = backend_index(s, backend_id)
+    let .Some(bi) = bi_opt else {
+        drop_client(mut s, ci, true, "08006", "upstream connection lost", true, now)
+        return
+    };
+    s.read_scratch.clear()
+    match read_client_conn_some(mut s.clients[ci], mut s.read_scratch, READ_CHUNK) {
+        .Moved { n: _ } => {
+            let ev = bloodpool.relay.RelayResult.Ok
+            let fast_done = false
+            let plain = !s.clients[ci].tls.active
+                && !s.clients[ci].tls.pending_write
+                && !s.backends[bi].tls.active
+                && !s.backends[bi].tls.pending_write
+                && s.backends[bi].upstream.outbox.len() == 0
+            if plain {
+                let pass = bloodpool.relay.RelayParser.pass_frontend(
+                    mut s.clients[ci].relay_front,
+                    mut s.clients[ci].relay_state,
+                    s.read_scratch.view_of(),
+                    s.cfg.max_prepared_statements,
+                )
+                match pass {
+                    .Ok => {
+                        let fd = s.backends[bi].fd
+                        let sent = send_slice_or_buffer(fd, s.read_scratch.view_of(), mut s.backends[bi].upstream.outbox)
+                        if !sent {
+                            let bid = s.backends[bi].id
+                            handle_active_backend_failure(mut s, bid, now)
+                            return
+                        }
+                        fast_done = true
+                    },
+                    .Fatal => {
+                        ev = bloodpool.relay.RelayResult.Fatal
+                        fast_done = true
+                    },
+                    .Fallback => {},
+                }
+            }
+            if !fast_done {
+                ev = bloodpool.relay.RelayParser.feed_frontend(
+                    mut s.clients[ci].relay_front,
+                    mut s.clients[ci].relay_state,
+                    s.read_scratch.view_of(),
+                    mut s.backends[bi].upstream.outbox,
+                    mut s.clients[ci].prepared,
+                    mut s.backends[bi].prepared,
+                    s.cfg.max_prepared_statements,
+                )
+            }
+            match ev {
+                .Ok => {
+                    if !fast_done {
+                        let flushed = flush_backend(mut s, bi)
+                        if !flushed {
+                            let bid = s.backends[bi].id
+                            handle_active_backend_failure(mut s, bid, now)
+                            return
+                        }
+                    }
+                    if !active_pair_watches_are_readable_only(s, ci, bi) {
+                        update_backend_watch(mut s, bi)
+                        update_client_watch(mut s, ci)
+                    }
+                },
+                .Terminate => {
+                    let clean = bloodpool.pool.RelayState.is_clean(s.clients[ci].relay_state)
+                    if !clean {
+                        let _ = s.pool.mark_discard(backend_id)
+                    }
+                    drop_client(mut s, ci, !clean, "", "", false, now)
+                },
+                .Fatal => {
+                    drop_client(mut s, ci, true, "08P01", "frontend protocol error", true, now)
+                },
+                .CopyBoth => {
+                    drop_client(mut s, ci, true, "0A000", "COPY BOTH is not supported", true, now)
+                },
+            }
+        },
+        .Blocked => {},
+        .Ended => {
+            close_client_on_disconnect(mut s, ci, now)
+        },
+        .Failed => {
+            close_client_on_disconnect(mut s, ci, now)
+        },
+    }
+}
+
+fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sys.Stdio } {
+    let _ = now
+    let trimmed = sql.trim()
+    let command = if trimmed.ends_with(";") {
+        trimmed[0..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+    let upper = std.text.upper(command)
+    if upper == "SHOW POOLS" {
+        let rows: Vec<AdminPoolRow> = []
+        for i in 0..s.clients.len() {
+            let c = s.clients[i]
+            if c.is_admin || c.phase != ClientPhase.Active {
+                continue
+            }
+            let active: u64 = if c.backend_id is .Some(_) { 1 } else { 0 }
+            let idle: u64 = if active == 0 { 1 } else { 0 }
+            let found: Option<u64> = .None
+            for j in 0..rows.len() {
+                if rows[j].user == c.user_name && rows[j].database == c.database {
+                    found = .Some(j)
+                    break
+                }
+            }
+            match found {
+                .Some(j) => {
+                    rows[j].active += active
+                    rows[j].idle += idle
+                },
+                .None => {
+                    rows.push(AdminPoolRow {
+                        user: c.user_name.clone(),
+                        database: c.database.clone(),
+                        active: active,
+                        idle: idle,
+                    })
+                },
+            }
+        }
+        let fields: Vec<str> = []
+        fields.push("user")
+        fields.push("database")
+        fields.push("active")
+        fields.push("idle")
+        fields.push("waiting")
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.row_description(fields))
+        for row in rows {
+            let values: Vec<str> = []
+            values.push(row.user.clone())
+            values.push(row.database.clone())
+            values.push(std.text.show(row.active))
+            values.push(std.text.show(row.idle))
+            values.push("0")
+            s.clients[ci].outbox.push_bytes(bloodpool.protocol.data_row(values))
+        }
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.command_complete("SHOW"))
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+        return
+    }
+    if upper == "PAUSE" {
+        s.paused = true
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.command_complete("PAUSE"))
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+        log_event(s, .Info, "pool paused")
+        return
+    }
+    if upper == "RESUME" {
+        s.paused = false
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.command_complete("RESUME"))
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+        log_event(s, .Info, "pool resumed")
+        return
+    }
+    s.clients[ci].outbox.push_bytes(bloodpool.protocol.query_error_response("0A000", "unsupported admin command"))
+    s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
+}
+
+fn process_admin_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
+    temp.clear()
+    match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            s.clients[ci].frame_buf.push_bytes(temp.view_of())
+            s.read_scratch = temp
+        },
+        .Blocked => {
+            s.read_scratch = temp
+            return
+        },
+        .Ended => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        },
+        .Failed => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        },
+    }
+    loop {
+        let frame = take_auth_frame(mut s.clients[ci].frame_buf)
+        match frame {
+            .NeedMore => return,
+            .Fatal => {
+                drop_client(mut s, ci, true, "08P01", "invalid admin protocol frame", true, now)
+                return
+            },
+            .Frame { tag: tag, payload: payload } => {
+                if tag == 'X' {
+                    close_client_on_disconnect(mut s, ci, now)
+                    return
+                }
+                if tag != 'Q' {
+                    drop_client(mut s, ci, true, "08P01", "invalid admin protocol frame", true, now)
+                    return
+                }
+                let sql: str = try {
+                    bloodpool.protocol.parse_cstring_payload(payload, MAX_AUTH_FRAME)?
+                } catch {
+                    _ => {
+                        drop_client(mut s, ci, true, "08P01", "invalid admin query", true, now)
+                        return
+                    },
+                }
+                handle_admin_query(mut s, ci, sql, now)
+                let _ = flush_client(mut s, ci)
+                update_client_watch(mut s, ci)
+            },
+        }
+    }
+}
+
+pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, hangup: bool, error: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    if ci >= s.clients.len() {
+        return
+    }
+    if readable || writable {
+        s.clients[ci].last_activity_ms = now
+    }
+    let phase = s.clients[ci].phase
+    if phase == ClientPhase.Active {
+        if writable {
+            let ok = flush_client(mut s, ci)
+            if !ok {
+                close_client_on_disconnect(mut s, ci, now)
+                return
+            }
+            update_client_watch(mut s, ci)
+            match s.clients[ci].backend_id {
+                .Some(bid) => {
+                    match backend_index(s, bid) {
+                        .Some(bi) => update_backend_watch(mut s, bi),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        if readable {
+            if s.clients[ci].is_admin {
+                process_admin_read(mut s, ci, now)
+            } else {
+                process_client_active_read(mut s, ci, now)
+            }
+        } else if hangup || error {
+            close_client_on_disconnect(mut s, ci, now)
+        }
+        return
+    }
+    if phase == ClientPhase.Tls {
+        if readable || writable {
+            advance_client_tls_handshake(mut s, ci, now)
+        } else if hangup || error {
+            close_client_on_disconnect(mut s, ci, now)
+        }
+        return
+    }
+    if writable {
+        let ok = flush_client(mut s, ci)
+        if !ok {
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        }
+        update_client_watch(mut s, ci)
+    }
+    if readable {
+        match phase {
+            .Startup => process_client_startup(mut s, ci, now),
+            .Password => process_client_password(mut s, ci, now),
+            .Waiting => process_client_waiting(mut s, ci, now),
+            .Tls => {},
+            .Active => {},
+        }
+    } else if hangup || error {
+        close_client_on_disconnect(mut s, ci, now)
+    }
+}

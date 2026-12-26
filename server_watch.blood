@@ -1,0 +1,266 @@
+namespace bloodpool.server
+
+priv fn level_rank(level: bloodpool.config.LogLevel) -> u64 {
+    match level {
+        .Error => 0,
+        .Warn => 1,
+        .Info => 2,
+        .Debug => 3,
+    }
+}
+
+priv fn level_name(level: bloodpool.config.LogLevel) -> str {
+    match level {
+        .Error => "error",
+        .Warn => "warn",
+        .Info => "info",
+        .Debug => "debug",
+    }
+}
+
+pub fn log_enabled(s: Server, level: bloodpool.config.LogLevel) -> bool {
+    level_rank(level) <= level_rank(s.cfg.log_level)
+}
+
+pub fn log_event(s: Server, level: bloodpool.config.LogLevel, message: str) needs { std.sys.Stdio } {
+    if log_enabled(s, level) {
+        let line = "[bloodpool ${level_name(level)}] ${message}"
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+pub fn Poll.interest(readable: bool, writable: bool) -> std.sys.Interest {
+    let interest = std.sys.Interest.empty()
+    if readable {
+        interest = interest.union(std.sys.Interest.of(.Readable))
+    }
+    if writable {
+        interest = interest.union(std.sys.Interest.of(.Writable))
+    }
+    interest
+}
+
+pub fn set_watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest, registered: bool) -> bool needs { std.sys.Poll } {
+    if interest.is_empty() {
+        if registered {
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+        }
+        return true
+    }
+    let token = std.sys.Token { raw: raw }
+    if !registered {
+        try {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    } else {
+        try {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                try {
+                    std.sys.Poll.register(mut poll, fd, token, interest)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+            },
+        }
+    }
+}
+
+pub fn client_index(s: Server, client_id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].id == client_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn backend_index(s: Server, backend_id: u64) -> Option<u64> {
+    for i in 0..s.backends.len() {
+        if s.backends[i].id == backend_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
+    let read_ok = if c.phase == ClientPhase.Active {
+        match c.backend_id {
+            .Some(bid) => {
+                let found: Option<u64> = match c.backend_fd {
+                    .Some(fd) => match backend_index_by_fd(s, fd) {
+                        .Some(bi) => if s.backends[bi].id == bid { .Some(bi) } else { backend_index(s, bid) },
+                        .None => backend_index(s, bid),
+                    },
+                    .None => backend_index(s, bid),
+                }
+                match found {
+                    .Some(bi) => s.backends[bi].upstream.outbox.len() < HIGH_WATER
+                    .None => false,
+                }
+            },
+            .None => c.input_buf.len() < HIGH_WATER,
+        }
+    } else {
+        true
+    }
+    let write_ok = c.phase != ClientPhase.Waiting && (c.outbox.len() > 0 || c.tls.pending_write)
+    Poll.interest(read_ok, write_ok)
+}
+
+fn same_interest(a: std.sys.Interest, b: std.sys.Interest) -> bool {
+    a.is_empty() == b.is_empty()
+        && a.contains(.Readable) == b.contains(.Readable)
+        && a.contains(.Writable) == b.contains(.Writable)
+        && a.contains(.Edge) == b.contains(.Edge)
+}
+
+priv fn active_pair_watches_are_readable_only(s: Server, ci: u64, bi: u64) -> bool {
+    if ci >= s.clients.len() || bi >= s.backends.len() {
+        return false
+    }
+    if s.clients[ci].tls.active || s.backends[bi].tls.active || s.clients[ci].tls.pending_write || s.backends[bi].tls.pending_write {
+        return false
+    }
+    if s.clients[ci].phase != ClientPhase.Active || s.clients[ci].backend_id != .Some(s.backends[bi].id) || s.clients[ci].outbox.len() != 0 {
+        return false
+    }
+    if s.backends[bi].upstream.phase != bloodpool.upstream.Phase.Active || s.backends[bi].upstream.pool_id == 0 || s.backends[bi].upstream.outbox.len() != 0 {
+        return false
+    }
+    if !s.clients[ci].watch_registered || !s.backends[bi].watch_registered {
+        return false
+    }
+    let cw = s.clients[ci].watch_interest
+    if !cw.contains(.Readable) || cw.contains(.Writable) || cw.contains(.Edge) {
+        return false
+    }
+    let bw = s.backends[bi].watch_interest
+    if !bw.contains(.Readable) || bw.contains(.Writable) || bw.contains(.Edge) {
+        return false
+    }
+    true
+}
+
+pub fn update_client_watch(mut s: Server, ci: u64) needs { std.sys.Poll } {
+    if ci >= s.clients.len() {
+        return
+    }
+    let fd = s.clients[ci].fd
+    let token = client_token(fd)
+    let interest = client_watch_interest(s, s.clients[ci])
+    if !s.clients[ci].watch_registered && interest.is_empty() {
+        return
+    }
+    if s.clients[ci].watch_registered && same_interest(s.clients[ci].watch_interest, interest) {
+        return
+    }
+    let ok = set_watch(mut s.poll, fd, token, interest, s.clients[ci].watch_registered)
+    if ok {
+        s.clients[ci].watch_interest = interest
+        s.clients[ci].watch_registered = !interest.is_empty()
+    }
+}
+
+fn frontend_for_backend(s: Server, b: BackendConn) -> Option<u64> {
+    if b.owner_client != 0 {
+        match s.client_slots.get(b.owner_client) {
+            .Some(ci) => {
+                if ci < s.clients.len()
+                    && s.clients[ci].id == b.owner_client
+                    && s.clients[ci].phase == ClientPhase.Active
+                    && s.clients[ci].backend_id == .Some(b.id)
+                {
+                    return .Some(ci)
+                }
+            },
+            .None => {},
+        }
+    }
+    find_client_for_backend(s, b.id)
+}
+
+fn frontend_for_backend_index(s: Server, bi: u64) -> Option<u64> {
+    if bi >= s.backends.len() {
+        return .None
+    }
+    let owner = s.backends[bi].owner_client
+    let backend_id = s.backends[bi].id
+    if owner != 0 {
+        match s.client_slots.get(owner) {
+            .Some(ci) => {
+                if ci < s.clients.len()
+                    && s.clients[ci].id == owner
+                    && s.clients[ci].phase == ClientPhase.Active
+                    && s.clients[ci].backend_id == .Some(backend_id)
+                {
+                    return .Some(ci)
+                }
+            },
+            .None => {},
+        }
+    }
+    find_client_for_backend(s, backend_id)
+}
+
+fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
+    match b.upstream.phase {
+        .Connecting => Poll.interest(false, true),
+        .Idle => Poll.interest(true, false),
+        .Active => {
+            let read_ok = match b.upstream.pool_id {
+                0 => false,
+                _ => {
+                    let owner = frontend_for_backend(s, b)
+                    match owner {
+                        .Some(ci) => s.clients[ci].outbox.len() < HIGH_WATER
+                        .None => false,
+                    }
+                },
+            }
+            let write_ok = b.upstream.outbox.len() > 0 || b.tls.pending_write
+            Poll.interest(read_ok, write_ok)
+        },
+        .TlsHandshake => Poll.interest(true, b.tls.pending_write),
+        _ => {
+            let write_ok = b.upstream.outbox.len() > 0 || b.tls.pending_write
+            Poll.interest(true, write_ok)
+        },
+    }
+}
+
+fn find_client_for_backend(s: Server, backend_id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].phase == ClientPhase.Active && s.clients[i].backend_id == .Some(backend_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn update_backend_watch(mut s: Server, bi: u64) needs { std.sys.Poll } {
+    if bi >= s.backends.len() {
+        return
+    }
+    let fd = s.backends[bi].fd
+    let token = backend_token(fd)
+    let interest = backend_watch_interest(s, s.backends[bi])
+    if !s.backends[bi].watch_registered && interest.is_empty() {
+        return
+    }
+    if s.backends[bi].watch_registered && same_interest(s.backends[bi].watch_interest, interest) {
+        return
+    }
+    let ok = set_watch(mut s.poll, fd, token, interest, s.backends[bi].watch_registered)
+    if ok {
+        s.backends[bi].watch_interest = interest
+        s.backends[bi].watch_registered = !interest.is_empty()
+    }
+}

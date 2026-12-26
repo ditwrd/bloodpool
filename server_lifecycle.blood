@@ -1,0 +1,206 @@
+namespace bloodpool.server
+
+pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if !s.listener_active {
+        return
+    }
+    loop {
+        let l = std.os.from_raw(s.listener_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            _ => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else {
+            break
+        }
+        let raw = std.os.into_raw(move client)
+        if s.clients.len() >= s.cfg.max_client_conn {
+            close_fd(raw)
+            log_event(s, .Warn, "client rejected at max_client_conn")
+            continue
+        }
+        s.connection_seq += 1
+        let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq)
+        push_client(mut s, move c)
+        let ci = s.clients.len() - 1
+        update_client_watch(mut s, ci)
+        if log_enabled(s, .Debug) {
+            log_event(s, .Debug, "client accepted fd=${raw}")
+        }
+    }
+}
+
+fn close_listener(mut s: Server) needs { std.sys.Poll, std.sys.Net } {
+    if !s.listener_active {
+        return
+    }
+    std.sys.Poll.deregister(mut s.poll, s.listener_fd) ?? ()
+    close_fd(s.listener_fd)
+    s.listener_active = false
+}
+
+fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if s.shutting_down {
+        s.shutdown_deadline_ms = now
+        return
+    }
+    s.shutting_down = true
+    s.shutdown_deadline_ms = std.u64.saturating_add(now, s.cfg.shutdown_timeout_ms)
+    log_event(s, .Info, "graceful shutdown started: ${reason}")
+    close_listener(mut s)
+    // Reject queued and not-yet-active clients.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.clients.len() {
+            if s.clients[i].phase != ClientPhase.Active {
+                found = .Some(i)
+                break
+            }
+        }
+        let idx_opt = found
+        let .Some(idx) = idx_opt else {
+            break
+        }
+        drop_client(mut s, idx, true, "57P01", "terminating connection due to administrator command", true, now)
+    }
+    // Close every non-active backend immediately.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.pool.backends.len() {
+            let b = s.pool.backends[i]
+            if b.state != bloodpool.pool.BackendState.Active {
+                found = .Some(b.id)
+                break
+            }
+        }
+        let bid_opt = found
+        let .Some(bid) = bid_opt else {
+            break
+        }
+        let _ = s.pool.discard_backend(bid)
+        close_backend_conn(mut s, bid)
+    }
+}
+
+fn force_shutdown(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    log_event(s, .Warn, "shutdown grace expired; closing remaining sessions")
+    while s.clients.len() > 0 {
+        drop_client(mut s, 0, true, "57P01", "terminating connection due to administrator command", true, now)
+    }
+    while s.backends.len() > 0 {
+        let .Some(b) = take_backend_at(mut s, 0) else {
+            break
+        }
+        consume_backend_conn(move b)
+    }
+    for i in 0..s.pool.backends.len() {
+        let b = s.pool.backends[i]
+        let _ = s.pool.discard_backend(b.id)
+    }
+    s.exit_now = true
+}
+
+pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if s.shutting_down {
+        if now >= s.shutdown_deadline_ms {
+            force_shutdown(mut s, now)
+        }
+        return
+    }
+    // Client startup/auth deadlines.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.clients.len() {
+            let c = s.clients[i]
+            if (c.phase == ClientPhase.Startup || c.phase == ClientPhase.Password) && c.deadline_ms != 0 && c.deadline_ms <= now {
+                found = .Some(i)
+                break
+            }
+        }
+        let idx_opt = found
+        let .Some(idx) = idx_opt else {
+            break
+        }
+        let code = if s.clients[idx].phase == ClientPhase.Password { "28P01" } else { "08P01" }
+        drop_client(mut s, idx, true, code, "client startup or authentication timed out", true, now)
+    }
+    // Wait queue deadlines.
+    let expired = s.pool.expire_waiters(now)
+    for i in 0..expired.len() {
+        let w = expired[i]
+        match client_index(s, w.client_id) {
+            .Some(ci) => {
+                drop_client(mut s, ci, true, "53300", "too many clients and wait queue timeout expired", true, now)
+            },
+            .None => {},
+        }
+    }
+    // Idle transaction deadlines.
+    if s.cfg.idle_transaction_timeout_ms > 0 {
+        loop {
+            let found: Option<u64> = .None
+            for i in 0..s.clients.len() {
+                let c = s.clients[i]
+                let in_txn = c.relay_state.last_ready_status == 'T' || c.relay_state.last_ready_status == 'E'
+                if c.phase == ClientPhase.Active && c.backend_id is .Some(_) && c.relay_state.pending == 0 && !bloodpool.pool.RelayState.is_clean(c.relay_state) && in_txn && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.idle_transaction_timeout_ms {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let idx_opt = found
+            let .Some(idx) = idx_opt else {
+                break
+            }
+            drop_client(mut s, idx, true, "25P03", "terminating connection due to idle transaction timeout", true, now)
+        }
+    }
+    // Client idle deadlines.
+    if s.cfg.client_idle_timeout_ms > 0 {
+        loop {
+            let found: Option<u64> = .None
+            for i in 0..s.clients.len() {
+                let c = s.clients[i]
+                let idle_no_backend = c.backend_id is .None && c.relay_state.pending == 0 && c.input_buf.len() == 0
+                let idle_clean = bloodpool.pool.RelayState.is_clean(c.relay_state)
+                if c.phase == ClientPhase.Active && (idle_clean || idle_no_backend) && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.client_idle_timeout_ms {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let idx_opt = found
+            let .Some(idx) = idx_opt else {
+                break
+            }
+            close_client_on_disconnect(mut s, idx, now)
+        }
+    }
+    // Upstream control phase deadlines.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.backends.len() {
+            let b = s.backends[i]
+            let phase = b.upstream.phase
+            if phase != bloodpool.upstream.Phase.Idle && phase != bloodpool.upstream.Phase.Active {
+                let deadline = b.upstream.deadline_ms
+                if deadline != 0 && deadline <= now {
+                    found = .Some(b.id)
+                    break
+                }
+            }
+        }
+        let bid_opt = found
+        let .Some(bid) = bid_opt else {
+            break
+        }
+        log_event(s, .Warn, "backend phase timed out backend_id=${bid}")
+        after_backend_timeout(mut s, bid, now)
+    }
+    // Idle expiry.
+    let idle_ids = s.pool.expire_idle(now)
+    for i in 0..idle_ids.len() {
+        let _ = s.pool.discard_backend(idle_ids[i])
+        close_backend_conn(mut s, idle_ids[i])
+    }
+}

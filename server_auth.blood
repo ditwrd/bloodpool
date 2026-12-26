@@ -1,0 +1,539 @@
+namespace bloodpool.server
+
+pub fn take_auth_frame(mut buf: std.bytes.Bytes) -> AuthFrameRead {
+    if buf.len() < 5 {
+        return .NeedMore
+    }
+    let view = buf.view_of()
+    let tag = view[0]
+    let len32 = std.bytes.load_u32_be(view, 1)
+    if len32 < 4 {
+        return .Fatal
+    }
+    let payload_len = len32.to_u64() - 4
+    if payload_len > MAX_AUTH_FRAME {
+        return .Fatal
+    }
+    let total = 5 + payload_len
+    if buf.len() < total {
+        return .NeedMore
+    }
+    let payload = Vec.with_capacity<u8>(payload_len)
+    for i in 5..total {
+        payload.push(view[i])
+    }
+    buf.consume(total)
+    AuthFrameRead.Frame { tag: tag, payload: payload }
+}
+priv fn random_bytes_count(count: u64) -> Option<Vec<u8>> needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(count)?
+    } catch {
+        _ => return .None,
+    }
+    if raw.len() != count {
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn md5_hex(bytes: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16 {
+        let b = bytes[i].to_u64()
+        let hi = b >> 4
+        let lo = b & 15
+        let hi_byte: u8 = if hi < 10 { '0' + hi.to_u8() } else { 'a' + (hi - 10).to_u8() }
+        let lo_byte: u8 = if lo < 10 { '0' + lo.to_u8() } else { 'a' + (lo - 10).to_u8() }
+        out.push_byte(hi_byte)
+        out.push_byte(lo_byte)
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn md5_password_response(password: str, username: str, salt: [u8]) -> str {
+    let inner_input: str = "${password}${username}"
+    let inner_hex = md5_hex(std.crypto.md5(inner_input))
+    let buf = std.bytes.Bytes.with_capacity(inner_hex.len() + 4)
+    buf.push_str(inner_hex)
+    buf.push_bytes(salt)
+    let outer_hex = md5_hex(std.crypto.md5(buf.view_of()))
+    "md5${outer_hex}"
+}
+
+fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
+    temp.clear()
+    match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            s.clients[ci].startup_buf.push_bytes(temp.view_of())
+            s.read_scratch = temp
+            if s.clients[ci].startup_buf.len() > bloodpool.protocol.MAX_STARTUP_PACKET + 1024 {
+                drop_client(mut s, ci, true, "08P01", "startup packet too large", true, now)
+                return
+            }
+            loop {
+                if s.clients[ci].startup_buf.len() < 4 {
+                    break
+                }
+                let total: u64 = try {
+                    let hdr = s.clients[ci].startup_buf.view_of()[0..4]
+                    bloodpool.protocol.parse_startup_length(hdr)?
+                } catch {
+                    e => {
+                        drop_client(mut s, ci, true, e.sqlstate, e.msg, true, now)
+                        return
+                    },
+                }
+                if s.clients[ci].startup_buf.len() < total {
+                    break
+                }
+                let packet: Option<bloodpool.protocol.StartupPacket> = try {
+                    let raw = s.clients[ci].startup_buf.view_of()[0..total]
+                    .Some(bloodpool.protocol.parse_startup_packet(raw)?)
+                } catch {
+                    e => {
+                        drop_client(mut s, ci, true, e.sqlstate, e.msg, true, now)
+                        return
+                    },
+                }
+                s.clients[ci].startup_buf.consume(total)
+                let .Some(pkt) = packet else {
+                    return
+                }
+                match pkt {
+                    .SslRequest => {
+                        if s.clients[ci].refusals >= 2 {
+                            drop_client(mut s, ci, true, "08P01", "too many SSL negotiation attempts", true, now)
+                            return
+                        }
+                        if s.cfg.client_tls_mode == "disable" {
+                            s.clients[ci].refusals += 1
+                            s.clients[ci].outbox.push_byte('N')
+                            let _ = flush_client(mut s, ci)
+                            update_client_watch(mut s, ci)
+                        } else {
+                            s.clients[ci].outbox.push_byte('S')
+                            let flushed = flush_client(mut s, ci)
+                            if !flushed || s.clients[ci].outbox.len() > 0 {
+                                close_client_on_disconnect(mut s, ci, now)
+                                return
+                            }
+                            if start_client_tls(mut s, ci) {
+                                update_client_watch(mut s, ci)
+                                log_event(s, .Debug, "client SSLRequest accepted id=${s.clients[ci].id}")
+                            } else {
+                                drop_client(mut s, ci, true, "08P01", "could not start TLS", true, now)
+                            }
+                        }
+                        return
+                    },
+                    .GssencRequest => {
+                        if s.clients[ci].refusals >= 2 {
+                            drop_client(mut s, ci, true, "08P01", "too many GSS negotiation attempts", true, now)
+                            return
+                        }
+                        s.clients[ci].refusals += 1
+                        s.clients[ci].outbox.push_byte('N')
+                        let _ = flush_client(mut s, ci)
+                        update_client_watch(mut s, ci)
+                    },
+                    .CancelRequest { pid: pid, secret: secret } => {
+                        propose_cancel(mut s, pid, secret, now)
+                        close_client_on_disconnect(mut s, ci, now)
+                        return
+                    },
+                    .Startup { user: user, database: db_opt, application_name: app_opt, client_encoding: enc_opt, extra: extra_params } => {
+                        if s.cfg.client_tls_mode == "require" && !s.clients[ci].tls.active {
+                            drop_client(mut s, ci, true, "28000", "SSL connection is required", true, now)
+                            return
+                        }
+                        let extra_ok = for j in 0..extra_params.len() {
+                            if !bloodpool.config.ignores_startup_parameter(s.cfg, extra_params[j].key) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if !extra_ok {
+                            drop_client(mut s, ci, true, "0A000", "unsupported startup parameter", true, now)
+                            return
+                        }
+                        let candidate_db: str = match db_opt {
+                            .Some(name) => name.clone(),
+                            .None => user.clone(),
+                        }
+                        let auth_port: u16 = match bloodpool.config.find_database_index(s.cfg, candidate_db) {
+                            .Some(idx) => bloodpool.config.database_upstream_port(s.cfg, idx),
+                            .None => s.cfg.upstream_port,
+                        }
+                        let found: Option<bloodpool.config.UserConfig> = match bloodpool.config.find_user(s.cfg, user) {
+                            .Some(u) => .Some(u),
+                            .None => {
+                                if s.cfg.auth_query.len() > 0 {
+                                    match bloodpool.authquery.lookup_password(s.cfg, user, "postgres", auth_port, now) {
+                                        .Some(password) => .Some(bloodpool.config.UserConfig {
+                                            name: user.clone(),
+                                            password: password,
+                                        }),
+                                        .None => .None,
+                                    }
+                                } else {
+                                    .None
+                                }
+                            },
+                        }
+                        match found {
+                            .None => {
+                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                return
+                            },
+                            .Some(u) => {
+                                let db = candidate_db
+                                let app_name: str = match app_opt {
+                                    .Some(name) => name,
+                                    .None => "bloodpool",
+                                }
+                                let route_id: u64 = match bloodpool.config.find_database_index(s.cfg, db) {
+                                    .Some(idx) => idx + 1,
+                                    .None => 0,
+                                }
+                                let backend_user: str = if route_id == 0 {
+                                    u.name.clone()
+                                } else if s.cfg.databases[route_id - 1].user.len() > 0 {
+                                    s.cfg.databases[route_id - 1].user.clone()
+                                } else {
+                                    u.name.clone()
+                                }
+                                let backend_password: str = if route_id == 0 {
+                                    u.password.clone()
+                                } else if s.cfg.databases[route_id - 1].user.len() > 0 {
+                                    s.cfg.databases[route_id - 1].password.clone()
+                                } else {
+                                    u.password.clone()
+                                }
+                                let backend_database: str = if route_id == 0 {
+                                    db.clone()
+                                } else if s.cfg.databases[route_id - 1].upstream_database.len() > 0 {
+                                    s.cfg.databases[route_id - 1].upstream_database.clone()
+                                } else {
+                                    db.clone()
+                                }
+                                s.clients[ci].user_name = u.name
+                                s.clients[ci].database = db
+                                s.clients[ci].backend_user = backend_user
+                                s.clients[ci].backend_database = backend_database
+                                s.clients[ci].route_id = route_id
+                                s.clients[ci].application_name = app_name
+                                s.clients[ci].client_encoding = enc_opt
+                                s.clients[ci].expected_password = u.password
+                                s.clients[ci].user_password = backend_password
+                                s.clients[ci].scram_active = false
+                                s.clients[ci].md5_salt = [0u8; 4]
+                                if s.clients[ci].startup_buf.len() > 0 {
+                                    let leftover = s.clients[ci].startup_buf.view_of()
+                                    for j in 0..leftover.len() {
+                                        s.clients[ci].frame_buf.push_byte(leftover[j])
+                                    }
+                                    s.clients[ci].startup_buf.clear()
+                                }
+                                if s.cfg.auth_type == "trust" {
+                                    complete_client_auth(mut s, ci, now)
+                                    log_event(s, .Debug, "trust authentication accepted fd=${s.clients[ci].fd}")
+                                    return
+                                }
+                                s.clients[ci].phase = ClientPhase.Password
+                                s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                                if s.cfg.auth_type == "md5" {
+                                    let salt_opt = random_bytes_count(4)
+                                    let .Some(salt_raw) = salt_opt else {
+                                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                        return
+                                    }
+                                    let salt: [u8; 4] = [salt_raw[0], salt_raw[1], salt_raw[2], salt_raw[3]]
+                                    s.clients[ci].md5_salt = salt
+                                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_md5(salt))
+                                } else if s.cfg.auth_type == "scram-sha-256" {
+                                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl())
+                                } else {
+                                    bloodpool.protocol.push_auth_cleartext(mut s.clients[ci].outbox)
+                                }
+                                let _ = flush_client(mut s, ci)
+                                update_client_watch(mut s, ci)
+                                if log_enabled(s, .Debug) {
+                                    log_event(s, .Debug, "client awaiting ${s.cfg.auth_type} authentication fd=${s.clients[ci].fd}")
+                                }
+                                return
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        .Blocked => {
+            s.read_scratch = temp
+        },
+        .Ended => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+        },
+        .Failed => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+        },
+    }
+}
+
+fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let is_admin_db = s.cfg.admin_db.len() > 0 && s.clients[ci].database == s.cfg.admin_db
+    if is_admin_db && !bloodpool.config.is_admin_user(s.cfg, s.clients[ci].user_name) {
+        drop_client(mut s, ci, true, "28P01", "not allowed to access admin database", true, now)
+        return
+    }
+    if is_admin_db {
+        s.clients[ci].is_admin = true
+        s.clients[ci].phase = ClientPhase.Active
+        s.clients[ci].backend_id = .None
+        s.clients[ci].backend_fd = .None
+        s.clients[ci].deadline_ms = 0
+        bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
+        bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
+        let _ = flush_client(mut s, ci)
+        update_client_watch(mut s, ci)
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "admin client authenticated id=${s.clients[ci].id}")
+        }
+        return
+    }
+    if s.cfg.pool_mode == "session" && s.paused {
+        s.clients[ci].deferred_session = true
+        s.clients[ci].phase = ClientPhase.Active
+        s.clients[ci].backend_id = .None
+        s.clients[ci].backend_fd = .None
+        s.clients[ci].deadline_ms = 0
+        bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
+        bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
+        let _ = flush_client(mut s, ci)
+        update_client_watch(mut s, ci)
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "client authenticated while paused id=${s.clients[ci].id}")
+        }
+        return
+    }
+    let uid = fnv1a64(s.clients[ci].backend_user)
+    let did = if s.clients[ci].route_id == 0 {
+        fnv1a64(s.clients[ci].backend_database)
+    } else {
+        fnv1a64("${s.clients[ci].route_id}:${s.clients[ci].backend_database}")
+    }
+    let key = bloodpool.pool.PoolKey { user_id: uid, database_id: did }
+    s.clients[ci].key = key
+    bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
+    if s.cfg.pool_mode == "session" {
+        s.clients[ci].phase = ClientPhase.Waiting
+        s.clients[ci].deadline_ms = 0
+        let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
+        update_client_watch(mut s, ci)
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "client authenticated and queued id=${s.clients[ci].id}")
+        }
+    } else {
+        s.clients[ci].phase = ClientPhase.Active
+        s.clients[ci].backend_id = .None
+        s.clients[ci].backend_fd = .None
+        s.clients[ci].deadline_ms = 0
+        bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
+        let _ = flush_client(mut s, ci)
+        update_client_watch(mut s, ci)
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "client authenticated in ${s.cfg.pool_mode} pool id=${s.clients[ci].id}")
+        }
+    }
+}
+
+fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
+    temp.clear()
+    match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            s.clients[ci].frame_buf.push_bytes(temp.view_of())
+            s.read_scratch = temp
+        },
+        .Blocked => {
+            s.read_scratch = temp
+            return
+        },
+        .Ended => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        },
+        .Failed => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+            return
+        },
+    }
+    loop {
+        let frame = take_auth_frame(mut s.clients[ci].frame_buf)
+        match frame {
+            .NeedMore => return,
+            .Fatal => {
+                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                return
+            },
+            .Frame { tag: tag, payload: payload } => {
+                if tag != 'p' {
+                    drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                    return
+                }
+                if s.cfg.auth_type == "md5" {
+                    let supplied: str = try {
+                        bloodpool.protocol.parse_cstring_payload(payload, bloodpool.protocol.MAX_PASSWORD_PAYLOAD)?
+                    } catch {
+                        _ => {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        },
+                    }
+                    let expected = md5_password_response(
+                        s.clients[ci].expected_password,
+                        s.clients[ci].user_name,
+                        s.clients[ci].md5_salt,
+                    )
+                    let user_ok = s.clients[ci].user_name.len() > 0
+                    if !user_ok || !constant_time_eq(supplied, expected) {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    }
+                    complete_client_auth(mut s, ci, now)
+                    return
+                }
+                if s.cfg.auth_type == "scram-sha-256" {
+                    if !s.clients[ci].scram_active {
+                        let parsed_opt = bloodpool.protocol.parse_sasl_initial(payload)
+                        let .Some(parsed) = parsed_opt else {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        if parsed.mechanism != "SCRAM-SHA-256" || parsed.data.len() == 0 || parsed.data.len() > 8192 {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        let client_first: str = try {
+                            std.bytes.to_str(parsed.data.view_of())?
+                        } catch {
+                            _ => {
+                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                return
+                            },
+                        }
+                        let salt_opt = random_bytes_count(16)
+                        let .Some(salt) = salt_opt else {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        let nonce: str = try {
+                            bloodpool.scram.random_nonce()?
+                        } catch {
+                            _ => {
+                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                return
+                            },
+                        }
+                        let server_opt: Option<bloodpool.scram.ScramServer> = try {
+                            .Some(bloodpool.scram.ScramServer.begin(
+                                s.clients[ci].expected_password,
+                                client_first,
+                                nonce,
+                                salt,
+                                4096,
+                            )?)
+                        } catch {
+                            _ => .None,
+                        }
+                        let .Some(server) = server_opt else {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        }
+                        s.clients[ci].scram = server
+                        s.clients[ci].scram_active = true
+                        let server_first = s.clients[ci].scram.server_first.clone()
+                        let challenge = bloodpool.protocol.auth_sasl_continue(server_first)
+                        s.clients[ci].outbox.push_bytes(challenge)
+                        s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                        let _ = flush_client(mut s, ci)
+                        update_client_watch(mut s, ci)
+                        log_event(s, .Debug, "client scram challenge sent fd=${s.clients[ci].fd}")
+                        return
+                    }
+                    if payload.len() == 0 || payload.len() > 8192 {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    }
+                    let client_final: str = try {
+                        std.bytes.to_str(payload.view_of())?
+                    } catch {
+                        _ => {
+                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                            return
+                        },
+                    }
+                    let server_final_opt: Option<str> = try {
+                        .Some(bloodpool.scram.ScramServer.finish(s.clients[ci].scram, client_final)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    let .Some(server_final) = server_final_opt else {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    }
+                    s.clients[ci].scram_active = false
+                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl_final(server_final))
+                    complete_client_auth(mut s, ci, now)
+                    log_event(s, .Debug, "scram authentication accepted fd=${s.clients[ci].fd}")
+                    return
+                }
+                let password: str = try {
+                    bloodpool.protocol.parse_cstring_payload(payload, bloodpool.protocol.MAX_PASSWORD_PAYLOAD)?
+                } catch {
+                    _ => {
+                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                        return
+                    },
+                }
+                let expected = s.clients[ci].expected_password.clone()
+                let user_ok = s.clients[ci].user_name.len() > 0
+                let match_ok = constant_time_eq(password, expected)
+                if !user_ok || !match_ok {
+                    drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                    return
+                }
+                complete_client_auth(mut s, ci, now)
+                return
+            },
+        }
+    }
+}
+
+fn process_client_waiting(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
+    temp.clear()
+    match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
+        .Moved { n: _ } => {
+            s.read_scratch = temp
+            drop_client(mut s, ci, true, "08P01", "unexpected data while waiting for backend", true, now)
+        },
+        .Blocked => {
+            s.read_scratch = temp
+        },
+        .Ended => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+        },
+        .Failed => {
+            s.read_scratch = temp
+            close_client_on_disconnect(mut s, ci, now)
+        },
+    }
+}

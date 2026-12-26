@@ -165,7 +165,17 @@ protocol_tests.blood
 relay.blood             bounded bidirectional relay and reuse checks
 scram.blood             SCRAM-SHA-256 server/client helpers
 scram_tests.blood
-server.blood            nonblocking event loop, auth, TLS, admin, metrics
+server.blood            serve loop, reload, shutdown, fd dispatch
+server_state.blood      shared connection/server state, TLS storage, fd slot map
+server_io.blood         nonblocking socket reads/writes and timing helpers
+server_transport.blood  TLS handshake/stream transport and TLS state methods
+server_watch.blood      poll registration, owner lookup, event logging
+server_connection.blood flush, close, and disconnect lifecycle
+server_auth.blood       startup/auth handshake and client waiting state
+server_backend.blood    backend acquisition, connection, release, and failures
+server_client.blood     active client relay and admin command handling
+server_lifecycle.blood  accept, listener, signals, and timers
+server_metrics.blood    Prometheus metrics endpoint
 upstream.blood          nonblocking upstream connect/startup/auth/TLS
 ```
 

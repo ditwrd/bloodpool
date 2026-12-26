@@ -1,0 +1,295 @@
+namespace bloodpool.server
+
+pub const LISTENER_TOKEN: u64 = 0x8000_0000_0000_0000
+priv const SIGNAL_TOKEN: u64 = 0x7000_0000_0000_0000
+priv const METRICS_TOKEN: u64 = 0x6000_0000_0000_0000
+priv const BACKEND_TAG: u64 = 0x4000_0000_0000_0000
+priv const CLIENT_TOKEN_BASE: u64 = 0x2000_0000_0000_0000
+pub const HIGH_WATER: u64 = 262_144
+pub const LOW_WATER: u64 = 131_072
+pub const READ_CHUNK: u64 = 16_384
+priv const MAX_AUTH_FRAME: u64 = 4_096
+priv const POLL_TIMEOUT_NS: u64 = 20_000_000
+priv const DUMMY_PASSWORD: str = "not-a-configured-user-password"
+
+@derive(Copy, Eq, Show)
+pub enum ClientPhase {
+    Startup,
+    Tls,
+    Password,
+    Waiting,
+    Active,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+@derive(Eq, Show)
+pub enum AuthFrameRead {
+    NeedMore,
+    Frame { tag: u8, payload: Vec<u8> }
+    Fatal
+}
+
+pub struct AdminPoolRow {
+    pub user: str,
+    pub database: str,
+    pub active: u64,
+    pub idle: u64,
+}
+
+pub struct TlsState {
+    pub handshakes: Vec<Option<tls.io.Handshake>>,
+    pub streams: Vec<Option<tls.io.Stream>>,
+    pub pending_write: bool,
+    pub active: bool,
+}
+
+pub fn TlsState.new() -> TlsState {
+    TlsState {
+        handshakes: Vec.new_linear<Option<tls.io.Handshake>>(),
+        streams: Vec.new_linear<Option<tls.io.Stream>>(),
+        pending_write: false,
+        active: false,
+    }
+}
+
+pub struct Client {
+    pub id: u64,
+    pub fd: i32,
+    pub phase: ClientPhase,
+    pub deadline_ms: u64,
+    pub startup_buf: std.bytes.Bytes,
+    pub frame_buf: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub refusals: u64,
+    pub user_name: str,
+    pub database: str,
+    pub backend_user: str,
+    pub backend_database: str,
+    pub route_id: u64,
+    pub application_name: str,
+    pub client_encoding: Option<str>,
+    pub last_activity_ms: u64,
+    pub is_admin: bool,
+    pub deferred_session: bool,
+    pub expected_password: str,
+    pub user_password: str,
+    pub md5_salt: [u8; 4],
+    pub scram: bloodpool.scram.ScramServer,
+    pub scram_active: bool,
+    pub key: bloodpool.pool.PoolKey,
+    pub backend_id: Option<u64>,
+    pub backend_fd: Option<i32>,
+    pub relay_front: bloodpool.relay.RelayParser,
+    pub relay_state: bloodpool.pool.RelayState,
+    pub prepared: bloodpool.prepared.ClientPrepared,
+    pub synth_pid: u32,
+    pub synth_secret: u32,
+    pub cancel_registered: bool,
+    pub input_buf: std.bytes.Bytes,
+    pub tls: TlsState,
+    pub watch_interest: std.sys.Interest,
+    pub watch_registered: bool,
+}
+
+pub struct BackendConn {
+    pub id: u64,
+    pub fd: i32,
+    pub fd_key: i32,
+    pub owner_client: u64,
+    pub upstream: bloodpool.upstream.Upstream,
+    pub relay_back: bloodpool.relay.RelayParser,
+    pub prepared: bloodpool.prepared.BackendPrepared,
+    pub addr_index: u64,
+    pub route_id: u64,
+    pub tls: TlsState,
+    pub watch_interest: std.sys.Interest,
+    pub watch_registered: bool,
+}
+
+pub struct UpstreamRoute {
+    pub addrs: Vec<std.sys.SocketAddr>,
+}
+
+// Sparse fd -> dense array index map. Stored values are index + 1 so zero
+// marks an unused fd without a separate occupancy bitmask.
+pub struct FdSlots {
+    pub entries: Vec<u32>,
+}
+
+pub fn FdSlots.new() -> FdSlots {
+    FdSlots { entries: Vec.new<u32>() }
+}
+
+pub fn FdSlots.set(mut f: FdSlots, key: u64, index: u64) {
+    let needed = key.saturating_add(1)
+    if needed > f.entries.len() {
+        let add = needed - f.entries.len()
+        f.entries.reserve(add)
+        let pushed: u64 = 0
+        while pushed < add {
+            f.entries.push(0)
+            pushed += 1
+        }
+    }
+    f.entries[key] = (index + 1).to_u32()
+}
+
+pub fn FdSlots.get(f: FdSlots, key: u64) -> Option<u64> {
+    if key >= f.entries.len() {
+        return .None
+    }
+    let value = f.entries[key]
+    if value == 0 {
+        .None
+    } else {
+        .Some(value.to_u64() - 1)
+    }
+}
+
+pub fn FdSlots.clear_at(mut f: FdSlots, key: u64) {
+    if key < f.entries.len() {
+        f.entries[key] = 0
+    }
+}
+
+pub struct Server {
+    pub cfg: bloodpool.config.Config,
+    pub poll: std.sys.Poller,
+    pub listener_fd: i32,
+    pub listener_active: bool,
+    pub routes: Vec<UpstreamRoute>,
+    pub pool: bloodpool.pool.PoolState,
+    pub cancel: bloodpool.pool.CancelRouter,
+    pub clients: Vec<Client>,
+    pub backends: Vec<BackendConn>,
+    pub client_slots: FdSlots,
+    pub backend_slots: FdSlots,
+    pub shutting_down: bool,
+    pub shutdown_deadline_ms: u64,
+    pub exit_now: bool,
+    pub paused: bool,
+    pub metrics_fd: i32,
+    pub metrics_active: bool,
+    pub synth_counter: u64,
+    pub connection_seq: u64,
+    pub client_tls_cert_pem: Vec<u8>,
+    pub client_tls_key_pem: Vec<u8>,
+    pub upstream_tls_ca_pem: Vec<u8>,
+    pub read_scratch: std.bytes.Bytes,
+}
+
+priv fn take_client_at(mut s: Server, i: u64) -> Option<Client> {
+    if i >= s.clients.len() {
+        return .None
+    }
+    let key = s.clients[i].id
+    let c = try {
+        s.clients.swap_remove(i)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    s.client_slots.clear_at(key)
+    if i < s.clients.len() {
+        let moved_key = s.clients[i].id
+        s.client_slots.set(moved_key, i)
+    }
+    .Some(c)
+}
+
+priv fn take_backend_at(mut s: Server, i: u64) -> Option<BackendConn> {
+    if i >= s.backends.len() {
+        return .None
+    }
+    let key = s.backends[i].fd_key.to_u64()
+    let b = try {
+        s.backends.swap_remove(i)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    s.backend_slots.clear_at(key)
+    if i < s.backends.len() {
+        let moved_key = s.backends[i].fd_key.to_u64()
+        s.backend_slots.set(moved_key, i)
+    }
+    .Some(b)
+}
+
+priv fn push_client(mut s: Server, move c: Client) {
+    let key = c.id
+    let idx = s.clients.len()
+    s.clients.push(c)
+    s.client_slots.set(key, idx)
+}
+
+priv fn push_backend(mut s: Server, move b: BackendConn) {
+    let key = b.fd_key.to_u64()
+    let idx = s.backends.len()
+    s.backends.push(b)
+    s.backend_slots.set(key, idx)
+}
+
+pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u64) -> Client {
+    Client {
+        id: fd.to_u64(),
+        fd: fd,
+        phase: ClientPhase.Startup,
+        deadline_ms: std.u64.saturating_add(now, connect_timeout_ms),
+        startup_buf: std.bytes.Bytes.with_capacity(512),
+        frame_buf: std.bytes.Bytes.with_capacity(128),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        refusals: 0,
+        user_name: "",
+        database: "",
+        backend_user: "",
+        backend_database: "",
+        route_id: 0,
+        application_name: "bloodpool",
+        client_encoding: Option<str>.None,
+        last_activity_ms: now,
+        is_admin: false,
+        deferred_session: false,
+        expected_password: DUMMY_PASSWORD,
+        user_password: "",
+        md5_salt: [0u8; 4],
+        scram: bloodpool.scram.ScramServer.empty(),
+        scram_active: false,
+        key: bloodpool.pool.PoolKey { user_id: 0, database_id: 0 },
+        backend_id: .None,
+        backend_fd: .None,
+        relay_front: bloodpool.relay.RelayParser.new(false),
+        relay_state: bloodpool.pool.RelayState.new(),
+        prepared: bloodpool.prepared.ClientPrepared.new(connection_seq),
+        synth_pid: 0,
+        synth_secret: 0,
+        cancel_registered: false,
+        input_buf: std.bytes.Bytes.new(),
+        tls: TlsState.new(),
+        watch_interest: std.sys.Interest.empty(),
+        watch_registered: false,
+    }
+}
+
+pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstream, addr_index: u64, route_id: u64) -> BackendConn {
+    BackendConn {
+        id: id,
+        fd: fd,
+        fd_key: fd,
+        owner_client: 0,
+        upstream: upstream,
+        relay_back: bloodpool.relay.RelayParser.new(true),
+        prepared: bloodpool.prepared.BackendPrepared.new(),
+        addr_index: addr_index,
+        route_id: route_id,
+        tls: TlsState.new(),
+        watch_interest: std.sys.Interest.empty(),
+        watch_registered: false,
+    }
+}
+
