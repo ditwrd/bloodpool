@@ -256,8 +256,12 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
             run_timers(mut s, now)
             last_timers_ms = now
         }
-        if s.pool.waiters.len() > 0 {
+        while s.pool.waiters.len() > 0 {
+            let waiters_before = s.pool.waiters.len()
             advance_waiters(mut s, now)
+            if s.pool.waiters.len() >= waiters_before {
+                break
+            }
         }
         if s.exit_now {
             break
