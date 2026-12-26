@@ -182,9 +182,9 @@ current_pooler_pid() {
 
 process_cpu_ticks() {
   local root="$1"
-  local d stat_file line rest pid ppid t tline trest cur depth
+  local d stat_file line rest pid ppid cur depth
   local total=0
-  local -a fields tfields
+  local -a fields
   local -A parent=() own_ticks=()
   if [[ ! "$root" =~ ^[1-9][0-9]*$ ]]; then
     printf '0\n'
@@ -197,20 +197,14 @@ process_cpu_ticks() {
     line="$(<"$stat_file")" || continue
     rest="${line##*) }"
     IFS=' ' read -r -a fields <<<"$rest" || true
-    if (( ${#fields[@]} < 13 )); then
+    if (( ${#fields[@]} < 15 )); then
       continue
     fi
     parent["$pid"]="${fields[1]}"
-    own_ticks["$pid"]=0
-    for t in "${d}"/task/[0-9]*/stat; do
-      [[ -r "$t" ]] || continue
-      tline="$(<"$t")" || continue
-      trest="${tline##*) }"
-      IFS=' ' read -r -a tfields <<<"$trest" || true
-      if (( ${#tfields[@]} >= 13 )); then
-        own_ticks["$pid"]=$(( own_ticks["$pid"] + tfields[11] + tfields[12] ))
-      fi
-    done
+    # Process-level utime/stime (fields 14-15) aggregate all threads.
+    # cutime/cstime (fields 16-17) account reaped children, capturing short-lived
+    # forked workers that are already gone by the end sample.
+    own_ticks["$pid"]=$(( fields[11] + fields[12] + fields[13] + fields[14] ))
   done
   for pid in "${!own_ticks[@]}"; do
     cur="$pid"
@@ -229,6 +223,39 @@ process_cpu_ticks() {
     done
   done
   printf '%s\n' "$total"
+}
+
+container_cgroup_cpu_usec() {
+  local container="$1" cid pid rel cg value
+  local cgroup_root="${CGROUP_ROOT:-/sys/fs/cgroup}"
+  cid="$(docker inspect --format '{{.Id}}' "$container" 2>/dev/null || true)"
+  [[ -n "$cid" ]] || return 1
+  pid="$(docker inspect --format '{{.State.Pid}}' "$container" 2>/dev/null || true)"
+  rel=""
+  if [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/${pid}/cgroup" ]]; then
+    rel="$(awk -F: '$1 == "0" { print $3; exit }' "/proc/${pid}/cgroup" 2>/dev/null || true)"
+  fi
+  if [[ -n "$rel" && -r "${cgroup_root}${rel}/cpu.stat" ]]; then
+    cg="${cgroup_root}${rel}"
+  else
+    cg="${cgroup_root}/system.slice/docker-${cid}.scope"
+  fi
+  [[ -r "${cg}/cpu.stat" ]] || return 1
+  value="$(awk '$1 == "usage_usec" { print $2; found = 1; exit } END { exit found ? 0 : 1 }' "${cg}/cpu.stat" 2>/dev/null || true)"
+  [[ "$value" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$value"
+}
+
+current_pooler_cpu_usec() {
+  local container="${CURRENT_POOLER_CONTAINER:-}"
+  local root ticks
+  if [[ -n "$container" ]] && container_cgroup_cpu_usec "$container"; then
+    return 0
+  fi
+  root="$(current_pooler_pid)"
+  [[ "$root" =~ ^[1-9][0-9]*$ ]] || return 1
+  ticks="$(process_cpu_ticks "$root")" || return 1
+  awk -v ticks="$ticks" -v hz="$CLK_TCK" 'BEGIN { printf "%.0f\n", ticks * 1000000 / hz }'
 }
 
 validate_options() {
@@ -322,7 +349,11 @@ target_supports_mode() {
   case "${target}:${mode}" in
     pgpool:transaction|pgpool:statement) return 1 ;;
     pgcat:statement) return 1 ;;
-    pgagroal:statement) return 1 ;;
+    # pgagroal 2.1.0 transaction workers all bind the shared MAIN_UDS path
+    # (/tmp/.s.pgagroal.<port>); concurrent clients hit EADDRINUSE/FATAL.
+    # Upstream fixed this after 2.1.0 in issue #946; the pinned release cannot
+    # run concurrent transaction-pipeline clients reliably.
+    pgagroal:transaction|pgagroal:statement) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -1323,7 +1354,7 @@ run_one_target() {
   local out_file err_file pg_name max_backends sampler_out
   local overage_count sample_count
   local rc tps pcts p50 p95 p99 label
-  local cpu_pid="" cpu_ticks_start=0 cpu_ticks_end=0 cpu_seconds="" tx_count=""
+  local cpu_usec_start="" cpu_usec_end="" cpu_seconds="" tx_count=""
 
   if [[ "$target" == "direct" ]]; then
     port="$PG_PORT"
@@ -1398,11 +1429,10 @@ run_one_target() {
   start_sampler "$sampler_out"
 
   if [[ -n "$POOLER_CPU_LOG" && "$target" != "direct" ]]; then
-    cpu_pid="$(current_pooler_pid)"
-    if [[ -z "$cpu_pid" ]]; then
-      fatal "${label}: could not determine ${target} process id for CPU accounting"
+    cpu_usec_start="$(current_pooler_cpu_usec || true)"
+    if [[ ! "$cpu_usec_start" =~ ^[0-9]+$ ]]; then
+      fatal "${label}: could not measure ${target} CPU time before measured run"
     fi
-    cpu_ticks_start="$(process_cpu_ticks "$cpu_pid")"
   fi
 
   pg_name="compare-pgbench-$$-${RANDOM}"
@@ -1411,8 +1441,11 @@ run_one_target() {
   rc=0
   run_pgbench_measured "$pg_name" "$port" "$run_dir" "$((DURATION + 60))" \
     "${PGBENCH_ARGS[@]}" >"$out_file" 2>"$err_file" || rc=$?
-  if [[ -n "$cpu_pid" ]]; then
-    cpu_ticks_end="$(process_cpu_ticks "$cpu_pid")"
+  if [[ -n "$cpu_usec_start" ]]; then
+    cpu_usec_end="$(current_pooler_cpu_usec || true)"
+    if [[ ! "$cpu_usec_end" =~ ^[0-9]+$ ]]; then
+      fatal "${label}: could not measure ${target} CPU time after measured run"
+    fi
   fi
   max_backends="$(stop_sampler "$sampler_out")"
 
@@ -1460,17 +1493,18 @@ run_one_target() {
   fi
   require_decimal "$tps" "${label} tps"
 
-  if [[ -n "$cpu_pid" ]]; then
-    if (( cpu_ticks_end < cpu_ticks_start )); then
-      fatal "${label}: pooler CPU ticks went backwards"
+  if [[ -n "$cpu_usec_start" ]]; then
+    if (( cpu_usec_end < cpu_usec_start )); then
+      fatal "${label}: pooler CPU usage went backwards"
     fi
     tx_count="$(awk '/number of transactions actually processed:/ { print $6; exit }' "$out_file")"
     if [[ ! "$tx_count" =~ ^[1-9][0-9]*$ ]]; then
       fatal "${label}: could not parse pgbench transaction count for CPU accounting"
     fi
-    cpu_seconds="$(awk -v ticks="$((cpu_ticks_end - cpu_ticks_start))" -v hz="$CLK_TCK" 'BEGIN { printf "%.6f", ticks / hz }')"
+    cpu_seconds="$(awk -v start="$cpu_usec_start" -v end="$cpu_usec_end" 'BEGIN { printf "%.6f", (end - start) / 1000000 }')"
     if [[ ! -e "$POOLER_CPU_LOG" || ! -s "$POOLER_CPU_LOG" ]]; then
       printf '# mode=%s\n' "$MODE" >"$POOLER_CPU_LOG"
+      printf '# cpu_accounting=container_cgroup_v2_usage_usec;host_proc_ticks_with_cutime_cstime\n' >>"$POOLER_CPU_LOG"
       printf 'target\tworkload\trun\tcpu_seconds\ttransactions\n' >>"$POOLER_CPU_LOG"
     fi
     printf '%s\t%s\t%s\t%s\t%s\n' \
@@ -1662,10 +1696,12 @@ emit_report() {
     fi
     printf -- "- Odyssey runs with \`pool=%s\`, \`pool_size=%s\`, and \`client_max=%s\`.\n" "$MODE" "$POOL_SIZE" "$MAX_CLIENT_CONN"
     printf -- "- PgCat runs \`pool_mode=%s\`, \`worker_threads=5\`, \`pool_size=%s\`, \`idle_timeout=30000\`, \`autoreload=15000\`, and \`prepared_statements_cache_size=100\`.\n" "$MODE" "$POOL_SIZE"
-    if [[ "$MODE" == "transaction" ]]; then
-      printf -- "- pgagroal runs \`pipeline=transaction\`, \`max_connections=%s\`, \`blocking_timeout=30\`, and pool limit max=%s initial=%s min=1.\n" "$MAX_CLIENT_CONN" "$POOL_SIZE" "$POOL_SIZE"
-    else
-      printf -- "- pgagroal runs \`pipeline=performance\`, \`max_connections=%s\`, \`blocking_timeout=30\`, and pool limit max=%s initial=1 min=1.\n" "$MAX_CLIENT_CONN" "$POOL_SIZE"
+    if has_target pgagroal && target_supports_mode pgagroal "$MODE"; then
+      if [[ "$MODE" == "transaction" ]]; then
+        printf -- "- pgagroal runs \`pipeline=transaction\`, \`max_connections=%s\`, \`blocking_timeout=30\`, and pool limit max=%s initial=%s min=1.\n" "$MAX_CLIENT_CONN" "$POOL_SIZE" "$POOL_SIZE"
+      else
+        printf -- "- pgagroal runs \`pipeline=performance\`, \`max_connections=%s\`, \`blocking_timeout=30\`, and pool limit max=%s initial=1 min=1.\n" "$MAX_CLIENT_CONN" "$POOL_SIZE"
+      fi
     fi
     printf -- '- PgBouncer, PgDog, Pgpool-II, Odyssey, PgCat, and pgagroal run in Docker containers; measurement is single-host loopback only.\n'
     if (( ${#SKIPPED_NOTES[@]} > 0 )); then
@@ -1774,7 +1810,7 @@ emit_report() {
     printf -- "- This report covers \`%s\` pooling mode only; pgbench query protocols are listed in Setup and every mode is measured separately.\n" "$MODE"
     printf -- '- Unsupported pooler/mode/workload combinations are listed under Skipped combinations and are not run or scored.\n'
     printf -- '- Latency percentiles are computed from pgbench client transaction logs for each run, then median across runs.\n'
-    printf -- "- \`CPU µs/tx\` is median pooler process-tree CPU time per transaction over the measured pgbench window from \`/proc\`; direct PostgreSQL has no pooler process.\n"
+    printf -- "- \`CPU µs/tx\` is median pooler CPU time per transaction over the measured pgbench window from container cgroup v2 \`cpu.stat usage_usec\` for container targets (including exited workers) or \`/proc\` process-tree ticks (including reaped children) for host binaries; direct PostgreSQL has no pooler process.\n"
     printf -- "- \`Max upstream conns\` is sampled every %ss from \`pg_stat_activity\`.\n" "$SAMPLE_INTERVAL"
     printf -- "- Validation rejects a run whose raw sampled maximum exceeds \`pool_size\` by more than two connections, or that stays above \`pool_size\` for more than 50%% of samples; transient \`starting\` upstream connections during reconnects are included in the raw maximum.\n"
   } >"$report_file"

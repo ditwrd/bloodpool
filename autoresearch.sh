@@ -23,7 +23,7 @@ IFS=$'\n\t'
 #   modes: session (pgbench -M prepared), transaction (extended), statement (extended)
 #   workloads: steady (persistent clients), churn (pgbench --connect)
 #   targets: direct, bloodpool, pgbouncer, pgdog, pgpool, odyssey, pgcat, pgagroal
-#   defaults: 3 runs, 5s measured + 1s warmup, scale 1, 20 clients, 20 jobs
+#   defaults: 3 runs, 10s measured + 2s warmup, scale 1, 20 clients, 20 jobs
 #
 # Secondary metrics: feature_score (gated at 100), perf_ratio, per-mode and
 # per-workload TPS/CPU ratios, per-competitor ratios, raw median TPS/CPU, and
@@ -42,8 +42,8 @@ cd "$REPO_ROOT"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
 MODES="${AUTORESEARCH_MODES:-session,transaction,statement}"
 RUNS="${AUTORESEARCH_RUNS:-3}"
-DURATION="${AUTORESEARCH_DURATION:-5}"
-WARMUP="${AUTORESEARCH_WARMUP:-1}"
+DURATION="${AUTORESEARCH_DURATION:-10}"
+WARMUP="${AUTORESEARCH_WARMUP:-2}"
 SCALE="${AUTORESEARCH_SCALE:-1}"
 CLIENTS="${AUTORESEARCH_CLIENTS:-20}"
 JOBS="${AUTORESEARCH_JOBS:-$CLIENTS}"
