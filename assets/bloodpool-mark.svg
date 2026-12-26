@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" role="img" aria-labelledby="bp-title bp-desc">
+  <title id="bp-title">bloodpool</title>
+  <desc id="bp-desc">A blood-red circular pool with a cream and teal lifebuoy floating in it</desc>
+  <circle cx="80" cy="80" r="74" fill="#D91F3A"/><circle cx="80" cy="80" r="43" fill="none" stroke="#F7F1E4" stroke-width="21"/><path d="M 96.46 40.27 A 43 43 0 0 1 119.73 63.54" fill="none" stroke="#0F8578" stroke-width="21.0" stroke-linecap="butt"/><path d="M 119.73 96.46 A 43 43 0 0 1 96.46 119.73" fill="none" stroke="#0F8578" stroke-width="21.0" stroke-linecap="butt"/><path d="M 63.54 119.73 A 43 43 0 0 1 40.27 96.46" fill="none" stroke="#0F8578" stroke-width="21.0" stroke-linecap="butt"/><path d="M 40.27 63.54 A 43 43 0 0 1 63.54 40.27" fill="none" stroke="#0F8578" stroke-width="21.0" stroke-linecap="butt"/>
+</svg>

@@ -1,6 +1,6 @@
 <div align="center">
 
-# bloodpool
+<img src="assets/bloodpool-logo.svg" alt="bloodpool logo" width="380">
 
 A compact PostgreSQL connection pooler written in Blood.
 
