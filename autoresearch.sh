@@ -19,17 +19,19 @@ IFS=$'\n\t'
 # One-time full market baseline (run once, not each iteration):
 #   AUTORESEARCH_POOLERS=direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal \
 #     bash autoresearch.sh
+# Canonical market baseline: 2026-12-26, all 3 modes, 1 run of 90s + 3s warmup per
+# target/workload, 2 CPU cores and 1024 MiB per pooler target.
 # The per-iteration default is AUTORESEARCH_POOLERS=bloodpool.
 #
 # Resource limits isolate performance measurements from host CPU/memory
 # contention: every pooler target is capped at AUTORESEARCH_CPU_LIMIT cores
-# (default 1) and AUTORESEARCH_MEMORY_LIMIT_MIB MiB (default 512).
+# (default 2) and AUTORESEARCH_MEMORY_LIMIT_MIB MiB (default 1024).
 #
 # Benchmark coverage:
 #   modes: session (pgbench -M prepared), transaction (extended), statement (extended)
 #   workloads: steady (persistent clients), churn (pgbench --connect)
 #   target: bloodpool (default); full pooler set available via AUTORESEARCH_POOLERS
-#   defaults: 3 runs, 180s measured + 5s warmup, scale 1, 20 clients, 20 jobs
+#   defaults: 1 run, 90s measured + 3s warmup, scale 1, 20 clients, 20 jobs
 #
 # Secondary metrics: bloodpool per-mode and per-workload CPU us/tx and TPS,
 # optional competitor ratios when AUTORESEARCH_POOLERS includes them, and
@@ -49,15 +51,15 @@ cd "$REPO_ROOT"
 
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
 MODES="${AUTORESEARCH_MODES:-session,transaction,statement}"
-RUNS="${AUTORESEARCH_RUNS:-3}"
-DURATION="${AUTORESEARCH_DURATION:-180}"
-WARMUP="${AUTORESEARCH_WARMUP:-5}"
+RUNS="${AUTORESEARCH_RUNS:-1}"
+DURATION="${AUTORESEARCH_DURATION:-90}"
+WARMUP="${AUTORESEARCH_WARMUP:-3}"
 SCALE="${AUTORESEARCH_SCALE:-1}"
 CLIENTS="${AUTORESEARCH_CLIENTS:-20}"
 JOBS="${AUTORESEARCH_JOBS:-$CLIENTS}"
 POOLERS="${AUTORESEARCH_POOLERS:-bloodpool}"
-CPU_LIMIT="${AUTORESEARCH_CPU_LIMIT:-1}"
-MEMORY_LIMIT_MIB="${AUTORESEARCH_MEMORY_LIMIT_MIB:-512}"
+CPU_LIMIT="${AUTORESEARCH_CPU_LIMIT:-2}"
+MEMORY_LIMIT_MIB="${AUTORESEARCH_MEMORY_LIMIT_MIB:-1024}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodpool-autoresearch.XXXXXX")"
 PG_CONTAINER="autoresearch-pg-$$"
 CERT_DIR="${WORK_DIR}/certs"
@@ -296,16 +298,17 @@ cpu_limit = sys.argv[10]
 memory_limit_mib = sys.argv[11]
 workloads = ["steady", "churn"]
 
-# One-time full all-pooler baseline (run #36, 2026-12-26, commit ae3c55d):
-# best external pooler CPU microseconds per transaction in each scenario.
+# Uniform all-pooler market baseline (2026-12-26):
+# 1 run of 90s + 3s warmup per target/workload, 2 CPU cores / 1024 MiB per pooler.
+# Best external pooler CPU microseconds per transaction in each scenario.
 # PgBouncer was the best external pooler in every baseline scenario.
 GOAL_CPU_US = {
-    ("session", "steady"): 150.998,
-    ("session", "churn"): 603.564,
-    ("transaction", "steady"): 147.119,
-    ("transaction", "churn"): 416.906,
-    ("statement", "steady"): 136.803,
-    ("statement", "churn"): 407.905,
+    ("session", "steady"): 166.167,
+    ("session", "churn"): 715.881,
+    ("transaction", "steady"): 194.743,
+    ("transaction", "churn"): 518.312,
+    ("statement", "steady"): 144.602,
+    ("statement", "churn"): 497.855,
 }
 
 tps = {}
