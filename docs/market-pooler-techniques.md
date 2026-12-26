@@ -6,10 +6,10 @@ low-level Linux/event-loop options. Use these notes to run focused Bloodpool
 experiments later; do not copy competitor source code. Implement every idea
 against Bloodpool's own state machines, tests, and safety invariants.
 
-Research status: gathered while the constrained full-market baseline was
-running. Treat expected-impact cells as hypotheses until measured against the
-paired baseline and held-out workloads. `[INFERENCE]` marks expectations that
-were not directly observed in a benchmark.
+Research status: gathered during the constrained full-market baseline run.
+Treat expected-impact cells as hypotheses until measured against the paired
+baseline and held-out workloads. `[INFERENCE]` marks expectations that were
+not directly observed in a benchmark.
 
 ## 1. Benchmark context and objective-measurement audit
 
@@ -23,26 +23,28 @@ and two workloads, and documents the one-time all-pooler invocation:
 - Workload: `pgbench -S -n` (select-only, no vacuum/truncate); session steady
   uses `-M prepared`; transaction/statement steady and all churn use
   `-M extended`; `--random-seed=42`.
-- Current full-baseline arguments in the running harness: `--runs 3
-  --duration 180 --warmup 5 --scale 1 --clients 20 --jobs 20 --cpu-limit 1
-  --memory-limit 512`.
+- Canonical full-baseline arguments: `--runs 1 --duration 90 --warmup 3
+  --scale 1 --clients 20 --jobs 20 --cpu-limit 2 --memory-limit 1024`.
+  The all-pooler market run and the default Bloodpool-only harness use these
+  same flags and limits.
 - Session steady runs `clients=pool_size` (10 clients for 10 backends);
   transaction/statement steady run 20 clients over 10 backends; churn uses 20
   clients with a new connection per transaction.
 - Primary metric (`autoresearch.sh`): `market_cpu_goal_ratio`, the minimum of
   `goal_cpu_us / Bloodpool median CPU-us/tx` over the six mode/workload
-  scenarios. Goals are hardcoded from one historical all-pooler run (`run #36,
-  2026-12-26, commit ae3c55d`: session 150.998/603.564, transaction
-  147.119/416.906, statement 136.803/407.905 for steady/churn). TPS, latency
-  percentiles, and memory are secondary; feature probes and unit tests gate
-  correctness.
+  scenarios. Goals are hardcoded from the canonical all-pooler baseline
+  (2026-12-26, 1 run of 90 s after 3 s warmup, 2 CPU / 1024 MiB):
+  PgBouncer was the best external pooler in every scenario at session
+  166.167/715.881, transaction 194.743/518.312, and statement
+  144.602/497.855 CPU-us/tx for steady/churn. TPS, latency percentiles, and
+  memory are secondary; feature probes and unit tests gate correctness.
 
 Measurement caveats verified in the harness and pgbench/PG18 docs:
 
 | Caveat | Evidence | Implication |
 |---|---|---|
-| Only the pooler is CPU/memory-capped; PostgreSQL and pgbench run uncapped. | `scripts/compare-poolers.sh` resource-limit setup and `autoresearch.sh`; research audit. | Results measure per-pooler one-core efficiency, not balanced end-to-end capacity. |
-| Pooler CPU accounting differs: Docker targets use cgroup v2 `usage_usec`; host Bloodpool sums `/proc` process ticks (typically 10 ms granularity). | `scripts/compare-poolers.sh` CPU sampling functions; research audit. | Short runs magnify host granularity; use paired runs and enough duration. |
+| Only the pooler is CPU/memory-capped; PostgreSQL and pgbench run uncapped. | `scripts/compare-poolers.sh` resource-limit setup and `autoresearch.sh`; research audit. | Results measure per-pooler two-core efficiency, not balanced end-to-end capacity. |
+| Pooler CPU accounting differs: Docker targets use cgroup v2 `usage_usec`; host Bloodpool sums `/proc` process ticks (typically 10 ms granularity). | `scripts/compare-poolers.sh` CPU sampling functions; research audit. | Short runs magnify host granularity; use paired runs and the canonical 90 s duration. |
 | Session steady is not shared-pool steady. | `STEADY_CLIENTS=min(CLIENTS,POOL_SIZE)` in `scripts/compare-poolers.sh`; 20 clients only in transaction/statement and churn. | LIFO idle reuse, queueing, and handoff are not exercised by session steady. |
 | Unnamed extended dominates five of six scenarios; transaction prepared caches are configured but not exercised by unnamed Parse every transaction. | `build_workload_args` in `scripts/compare-poolers.sh`; PostgreSQL 18 pgbench/libpq docs. | Avoid changes that only speed a synthetic unnamed/read-only path without held-out prepared/write/simple coverage. |
 | Select-only, tiny, unlogged scale-1 table with fixed seed measures protocol forwarding and cached reads. | `scripts/compare-poolers.sh` workload args; `autoresearch.sh`; PG18 pgbench docs. | No WAL, locks, writes, resets, temp tables, or multi-statement transactions; write/reset changes need separate tests. |
@@ -63,10 +65,10 @@ off for fairness.
 | Pooler | Architecture and benchmark config | Techniques worth studying | Dead ends / cautions |
 |---|---|---|---|
 | **PgBouncer** | Single-process libevent event loop; benchmark configures `pool_mode` per mode, `max_prepared_statements=100` only in transaction mode, `server_reset_query=DISCARD ALL`, `server_check_delay` default 30 s, `min_pool_size=0`, plain auth, logs off. | LIFO idle server reuse (`server_round_robin=0` default); cached startup parameter replay; global prepared-statement query cache with internal names and per-server LRU; small fixed packet buffer (`pkt_buf`) and `sbuf_loopcnt` per-event work cap; server check delay avoids validating freshly used backends; cancel-key mapping with peering for `SO_REUSEPORT`; configurable timeouts/reserve pool. | Multi-process peering only matters on multi-CPU; prepared global cache is not exercised by the benchmark's unnamed extended workload; cannot assume a read-only SELECT is side-effect-free. |
-| **PgDog** | Rust async; benchmark sets `workers=5`, `prepared_statements="extended"`, `query_parser="off"`, MD5 client auth, idle health check off. | Connection recovery on abrupt disconnect: rollback abandoned transaction, drain remaining DataRows and send Sync to preserve backend; session-parameter diffing (`SET` only when server value differs); global prepared-statement cache with LRU/TTL+jitter; two-tier health checks with ban; lazy session attach; optional query parser; load-balancing strategies. | 5 Tokio workers under a 1-CPU cap can add scheduling overhead; query parser disabled in harness; load balancing/sharding/replicas out of scope for single upstream. |
+| **PgDog** | Rust async; benchmark sets `workers=5`, `prepared_statements="extended"`, `query_parser="off"`, MD5 client auth, idle health check off. | Connection recovery on abrupt disconnect: rollback abandoned transaction, drain remaining DataRows and send Sync to preserve backend; session-parameter diffing (`SET` only when server value differs); global prepared-statement cache with LRU/TTL+jitter; two-tier health checks with ban; lazy session attach; optional query parser; load-balancing strategies. | 5 Tokio workers under a 2-CPU cap can add scheduling overhead; query parser disabled in harness; load balancing/sharding/replicas out of scope for single upstream. |
 | **Odyssey** | Multi-threaded workers sharing global server pools; benchmark `workers` default 1 in docs, clear-text client auth, `pool_reserve_prepared_statement=yes`; harness treats statement mode as supported (verify pinned image). | Transaction state tracking with cancel/rollback on unexpected disconnect; last-owner memory to reduce per-assignment setup; `maintain_params` versus `pool_discard`/smart discard; prepared reservation with per-server SIEVE cache; query parsing tiers (disabled/minimal/full); readahead/writebuf coalescing; auth_query cache TTL+jitter/stale-on-error; pool timeout/lifetime/validation knobs. | io_uring docs say not implemented; multi-host balancing/catchup out of scope; prepared reservation interacts with discard modes; verify Odyssey statement-mode semantics. |
-| **PgCat** | Tokio async; benchmark `worker_threads=5`, `query_parser_enabled=false`, `prepared_statements_cache_size=100` written under pool config (docs differ), MD5 auth, Prometheus disabled, single primary. | Optional SQL parser disabled when routing does not need it; comment/regex routing hints; prepared cache; healthcheck delay/ban; auth passthrough/auth_query; abandoned transaction handling; per-pool settings; statement mode unsupported in harness. | 5 runtime threads on 1 CPU is diagnostic only; transaction prepared/SET/advisory-lock support is limited per README; verify config path effectiveness. |
-| **Pgagroal** | Process-per-client with shared-memory/atomic pool state; io_uring/epoll/kqueue backend; benchmark uses `performance` pipeline for session, `transaction` pipeline for transaction (skipped due pinned 2.1.0 issue #946), validation off, `idle_timeout=30000`, prefill only in transaction lane; all churn skipped due bad-fd bug. | Fixed per-process network memory block (no per-message alloc/free); minimal performance pipeline scanning only Terminate/FATAL; transaction pipeline tracks ReadyForQuery and optional prepared tracking; prefill/min pool; validation/lifetime policy; bounded connection acquisition backoff. | Process-per-client plus shared-memory atomics is the opposite of a single-process 1-CPU efficiency model; performance pipeline lacks TLS/failover/disconnect-client; io_uring unsupported with TLS; prefill asymmetry must not be copied as a benchmark trick. |
+| **PgCat** | Tokio async; benchmark `worker_threads=5`, `query_parser_enabled=false`, `prepared_statements_cache_size=100` written under pool config (docs differ), MD5 auth, Prometheus disabled, single primary. | Optional SQL parser disabled when routing does not need it; comment/regex routing hints; prepared cache; healthcheck delay/ban; auth passthrough/auth_query; abandoned transaction handling; per-pool settings; statement mode unsupported in harness. | 5 runtime threads under a 2-CPU cap is diagnostic only; transaction prepared/SET/advisory-lock support is limited per README; verify config path effectiveness. |
+| **Pgagroal** | Process-per-client with shared-memory/atomic pool state; io_uring/epoll/kqueue backend; benchmark uses `performance` pipeline for session, `transaction` pipeline for transaction (skipped due pinned 2.1.0 issue #946), validation off, `idle_timeout=30000`, prefill only in transaction lane; all churn skipped due bad-fd bug. | Fixed per-process network memory block (no per-message alloc/free); minimal performance pipeline scanning only Terminate/FATAL; transaction pipeline tracks ReadyForQuery and optional prepared tracking; prefill/min pool; validation/lifetime policy; bounded connection acquisition backoff. | Process-per-client plus shared-memory atomics is the opposite of a single-process 2-CPU efficiency model; performance pipeline lacks TLS/failover/disconnect-client; io_uring unsupported with TLS; prefill asymmetry must not be copied as a benchmark trick. |
 | **Pgpool-II** | Preforked process-per-client (`num_init_children=pool_size`, `max_pool=1`); raw mode, load balancing/health checks off; session only in harness; `reset_query_list='ABORT; DISCARD ALL'`; connection cache on. | Per-child connection cache with bounded `max_pool` and oldest eviction; reset query list; health check/lifetime settings; shared-memory sizing docs; process-isolation rationale. | Process-per-client caps concurrency and adds scheduling/accept serialization; no transaction/statement support in matrix; SQL inspection for load balancing adds overhead; query cache disabled. |
 
 Primary docs for this section: PgBouncer
@@ -141,8 +143,8 @@ no benefit), `sendmmsg`/`recvmmsg` (TCP byte stream; adds buffering/latency),
 `TCP_CORK`/`MSG_MORE` on interactive traffic (latency risk), `TCP_QUICKACK`
 everywhere (not sticky, repeated syscalls), explicit socket buffers on loopback
 (disables autotuning, inflates RSS), edge-triggered epoll (current LT +
-high-water pause is safe), `SO_REUSEPORT`/multi-worker under a 1-CPU cap,
-unbounded buffer pooling under 512 MiB, or replacing the 20ms timeout with
+high-water pause is safe), `SO_REUSEPORT`/multi-worker under a 2-CPU cap,
+unbounded buffer pooling under 1024 MiB, or replacing the 20ms timeout with
 timeout 0 (busy loop). Further primary references:
 Linux `tcp(7)`, `socket(7)`, `send(2)`, `epoll(7)`, `io_uring(7)`,
 <https://docs.kernel.org/networking/ip-sysctl.html>,
@@ -205,19 +207,19 @@ and held-out gates.
 | 1 | Collapse pool/waiter scans and pass known indices through handoff, release, and assignment | `internal/pool/pool.blood`: `try_prepare_head`, `head_has_pending_backend`, `handoff_clean_head`; `server_backend.blood`; `server.blood` waiter loop | Medium transaction/statement steady, low-medium pooled churn; avoids O(pool_size) scans per transaction | Pool unit tests, fairness/timeout, clean/dirty release, session/transaction/statement integration |
 | 2 | Same-turn idle assignment without `input_buf` copy/waiter round-trip | `server_client.blood` queuing; `server_backend.blood` activate path | Medium transaction/statement churn when idle backend is available | Only when queue empty and backend fresh `AssignIdle`; startup/auth phases, buffered partial frames, shutdown/pause, partial overlap cases |
 | 3 | Remove redundant watcher/flush recomputation around clean handoff and activation | `server_backend.blood` activation/release; `server_watch.blood` interest recomputation | Medium pooled steady; low session/churn | Exact writable/readable interest under TLS, backpressure, auth/waiting phases, pending outbox |
-| 4 | Bounded buffer reuse/free-list plus head-offset partial flush instead of repeated `consume` memmove | `server_state.blood` `Client.new`; `server_connection.blood` outbox flush; `Bytes.consume` docs | All-mode churn allocator/copy reduction; steady mostly neutral | Partial writes/flush backpressure, alias/lifetime safety, TLS, RSS under 512 MiB |
+| 4 | Bounded buffer reuse/free-list plus head-offset partial flush instead of repeated `consume` memmove | `server_state.blood` `Client.new`; `server_connection.blood` outbox flush; `Bytes.consume` docs | All-mode churn allocator/copy reduction; steady mostly neutral | Partial writes/flush backpressure, alias/lifetime safety, TLS, RSS under 1024 MiB |
 | 5 | Reduce per-connection auth/startup allocations, copies, and duplicate lookups | `server_lifecycle.blood` client creation; `server_auth.blood` startup/password parsing | Low-medium all-mode churn if allocator/auth CPU visible | Partial frames, coalesced startup/password, SCRAM/TLS, hostile lengths, auth_query |
 | 6 | Gate unconditional `drain_worker_results` with pending-work count; keep waker/shutdown drain | `server.blood` loop; `server_workers.blood` drain | Small all-mode CPU savings; measure channel cost first | Auth_query success/failure, cancel jobs, shutdown/wakeup ordering |
 | 7 | Direct clean-backend handoff on session disconnect | `server_connection.blood` close/detach; `pool.blood` handoff | Low-medium session churn | Terminate/force-discard/open-transaction safety, wait timeout, session probes |
 | 8 | Cache `pool_mode` as boolean/enum in runtime config | `server_backend.blood`, `server_auth.blood`, reload path | Small all-mode micro cleanup; unlikely alone to beat noise | Config reload, mode tests |
-| 9 | TimerHeap/`Poll.wait_timers` deadline-driven timers and timer-scan reduction | `server.blood` poll loop; `server_lifecycle.blood` `run_timers` | Long-run/idle wakeup savings; negligible on 180s saturated runs | Timeout/expiry semantics, ordering, clock changes, shutdown |
+| 9 | TimerHeap/`Poll.wait_timers` deadline-driven timers and timer-scan reduction | `server.blood` poll loop; `server_lifecycle.blood` `run_timers` | Long-run/idle wakeup savings; negligible on 90 s saturated runs | Timeout/expiry semantics, ordering, clock changes, shutdown |
 | 10 | Batch CSPRNG cancel-key bytes and index cancel entries | `server_backend.blood` `generate_unique_key`; `pool.blood` `CancelRouter` | Low session churn; no pooled steady impact | CSPRNG unpredictability/uniqueness, release race, cancel routing in all modes |
 | 11 | Reuse proven-safe SQL classification / skip repeated Parse SQL scans only after profiling | `relay.blood` `frontend_sql_is_safe`; `prepared.blood` `sql_is_readonly_select` | Small-medium transaction/statement steady; high overfit risk on select-only | Writes/DDL/SET/multi-statement/temp/advisory-lock held-out suite; never weaken safety for benchmark |
 | 12 | Session parameter tracking/restoration versus long reset statement | `upstream.blood` `ParamCache`; `pool.blood` `reset_statement`; PgBouncer/Odyssey/PgDog docs | Production write/session workloads; not visible in select-only baseline | GUC/role/temp/prepared/advisory/listen isolation, reset failures/notices, compatibility |
 | 13 | Global prepared-statement cache/plan reuse and unnamed protocol fast path | `wire/prepared.blood`; PgBouncer/PgDog/Odyssey/PgCat docs | Matters on held-out named-prepared transaction workload | Close/error ordering, DDL invalidation, cache bounds, unnamed replacement, session context |
 | 14 | Production correctness features: abandoned-transaction recovery (`ROLLBACK`/drain+Sync), cancel routing in pooled modes, PG18 3.2 key support decision | Relay/pool state machine; PgDog/Odyssey/Odyssey cancel docs; PG18 protocol 3.2 | Correctness/availability, not primary benchmark CPU | Abrupt disconnect mid-transaction/mid-response, COPY, cancel race, protocol version negotiation |
 | 15 | Remove redundant backend `set_tcp_nodelay` after connect if stdlib guarantee holds | `server_transport.blood`; Blood 0.0.22 stdlib docs | Tiny cleanup; no expected metric change | Verify `getsockopt`/stdlib behavior across platforms |
-| Later | Multi-worker/SO_REUSEPORT scaling, io_uring event backend, sharding/load balancing/failover, process-per-client model | Odyssey/PgDog/PgCat/PgBouncer/pgagroal docs and low-level research | Multi-core/feature scaling; negative or neutral under 1-CPU cap | Separate multi-CPU benchmark and peering/shared-state design; do not mix into 1-CPU efficiency loop |
+| Later | Multi-worker/SO_REUSEPORT scaling, io_uring event backend, sharding/load balancing/failover, process-per-client model | Odyssey/PgDog/PgCat/PgBouncer/pgagroal docs and low-level research | Multi-core/feature scaling; negative or neutral under the 2-CPU cap | Separate multi-CPU benchmark and peering/shared-state design; do not mix into the 2-CPU efficiency loop |
 
 ## 7. Primary sources checked
 

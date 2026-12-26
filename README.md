@@ -82,33 +82,46 @@ Bloodpool also supports prepared-statement tracking in transaction mode. A prepa
 | Database mappings | `database_mapping` | 18 | Supported |
 | Total | 31 probes | 424 | 100% |
 
-The comparison with competitors is quantitative. The same weighted feature suite defines the parity target. `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, PgDog, Pgpool-II, and Odyssey on the same host. This method avoids unverified feature claims about other projects.
+The comparison with competitors is quantitative. The same weighted feature suite defines the parity target. `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, PgDog, Pgpool-II, Odyssey, PgCat, and Pgagroal on the same host. This method avoids unverified feature claims about other projects.
 
 ## Performance comparison
 
-These numbers use pinned images on one Linux host with 6 CPUs and loopback. They use the same `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, client `pgbench -M prepared` (scale 1, 10 clients, 10 jobs), and session mode. Each value is the median of 5 runs of 3 s after a 1 s warmup. Pooler CPU is in microseconds per transaction from process CPU time.
+These numbers use pinned images on one Linux host (Ubuntu 24.04.5, Linux 6.8.0-147-generic, x86_64, 6 CPUs: AMD EPYC, 11960 MiB RAM, Docker 29.9.3) over loopback. Every target uses `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, and `pgbench -S -n` scale 1 with 20 clients and 20 jobs. Each pooler target is capped at 2 CPUs and 1024 MiB. Each value is one 90 s measured run after a 3 s warmup. Session steady uses `-M prepared` with 10 clients (the pool size); transaction/statement steady and all churn use `-M extended` with 20 clients. Pooler CPU is in microseconds per transaction from cgroup v2 `usage_usec` (Docker targets) or `/proc` process CPU ticks (host Bloodpool). Unsupported combinations are marked `—`.
 
 ```bash
-POOLER_BIN="$PWD/bloodpool" POOLER_CPU_LOG=/tmp/bp-cpu.tsv \
-  scripts/compare-poolers.sh --poolers direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey \
-  --runs 5 --duration 3 --warmup 1 --scale 1 --clients 10 --jobs 10 \
-  --results-out /tmp/bp-bench.tsv --markdown-out /tmp/bp-bench.md
+AUTORESEARCH_POOLERS=direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal \
+  bash autoresearch.sh
 ```
 
-| Pooler | Steady TPS | Churn TPS | Steady CPU µs/tx | Churn CPU µs/tx |
-|---|---:|---:|---:|---:|
-| direct (no pooler) | 4025.2 | 73.9 | — | — |
-| bloodpool | 2922.9 | 571.7 | 134.1 | 652.7 |
-| pgbouncer | 2626.5 | 558.8 | 131.1 | 767.4 |
-| pgdog | 2290.1 | 488.7 | 205.7 | 1229.6 |
-| pgpool | 828.1 | 47.2 | 770.7 | 25675.7 |
-| odyssey | 3045.2 | 495.3 | 188.7 | 1065.1 |
+### Steady persistent clients
 
-On the same host and workload, `perf_ratio = 0.9598` is the paired-median Bloodpool throughput ratio against the strongest external pooler. The steady-state ratio is `perf_steady_ratio = 0.9598` against Odyssey, and the churn ratio is `perf_churn_ratio = 1.0231` against PgBouncer. The CPU ratios are `cpu_steady_ratio = 0.9778` against PgBouncer and `cpu_churn_ratio = 1.1350` against PgBouncer. The feature score is `feature_score = 100.0000` (31/31 probes, 424/424 weight) for the same suite.
+| Pooler | Session TPS | Session CPU µs/tx | Transaction TPS | Transaction CPU µs/tx | Statement TPS | Statement CPU µs/tx |
+|---|---:|---:|---:|---:|---:|---:|
+| direct | 3,290.0 | — | 5,446.9 | — | 5,572.8 | — |
+| bloodpool | 2,740.9 | 177.7 | 2,756.9 | 174.3 | 3,475.2 | 149.6 |
+| pgbouncer | 2,815.3 | 166.2 | 2,291.2 | 194.7 | 3,631.9 | 144.6 |
+| pgdog | 3,212.1 | 230.2 | 2,585.7 | 258.3 | 3,015.5 | 246.9 |
+| pgpool | 1,223.3 | 694.5 | — | — | — | — |
+| odyssey | 2,668.1 | 269.4 | 2,406.4 | 346.1 | 2,977.9 | 304.2 |
+| pgcat | 2,638.4 | 262.1 | 2,617.1 | 334.0 | — | — |
+| pgagroal | 3,337.2 | 242.8 | — | — | — | — |
 
-Odyssey is 4.2% faster than Bloodpool in steady throughput, while Bloodpool has the highest churn throughput among the poolers. Bloodpool uses 2.3% more CPU per steady transaction than PgBouncer, and uses less CPU per transaction than PgBouncer, PgDog, Pgpool-II, and Odyssey during churn. The shared host showed substantial run-to-run variance, which is why paired per-round ratios are reported.
+### Connection churn (`pgbench --connect`)
 
-The results use a single host, loopback, and one pinned PostgreSQL server. Absolute throughput depends on hardware. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
+| Pooler | Session TPS | Session CPU µs/tx | Transaction TPS | Transaction CPU µs/tx | Statement TPS | Statement CPU µs/tx |
+|---|---:|---:|---:|---:|---:|---:|
+| direct | 128.1 | — | 111.8 | — | 119.3 | — |
+| bloodpool | 1,351.6 | 492.4 | 1,360.2 | 505.3 | 1,395.6 | 500.6 |
+| pgbouncer | 873.5 | 715.9 | 1,283.8 | 518.3 | 1,362.9 | 497.9 |
+| pgdog | 705.6 | 1,426.9 | 1,333.0 | 849.9 | 1,224.3 | 953.8 |
+| pgpool | 65.8 | 27,347.9 | — | — | — | — |
+| odyssey | 1,115.7 | 993.2 | 1,049.6 | 1,074.4 | 1,300.7 | 958.1 |
+| pgcat | 967.7 | 1,259.1 | 1,144.5 | 1,146.6 | — | — |
+| pgagroal | — | — | — | — | — | — |
+
+PgBouncer is the best external pooler on CPU per transaction in all six scenarios, so `autoresearch.sh` uses its CPU as the goal in each scenario: 166.2/715.9 (session), 194.7/518.3 (transaction), and 144.6/497.9 (statement) CPU µs/tx for steady/churn. On this baseline run, Bloodpool's minimum goal ratio is `market_cpu_goal_ratio = 0.9349` (session steady, 7.0% more CPU per transaction than PgBouncer). Bloodpool is below PgBouncer's CPU per transaction in session churn, transaction steady, and transaction churn, and within 3.5% in statement steady and 0.5% in statement churn. The feature score is `feature_score = 100.0000` (31/31 probes, 424/424 weight) for the same suite.
+
+The shared host showed substantial run-to-run variance (start load average ~14), which is why the harness caps each pooler at 2 CPUs / 1024 MiB and scores CPU per transaction rather than raw TPS. The results use a single host, loopback, and one pinned PostgreSQL server; absolute throughput depends on hardware. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
 
 ## Requirements
 
