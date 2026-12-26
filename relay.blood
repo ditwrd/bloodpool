@@ -463,7 +463,7 @@ pub fn RelayParser.pass_backend(
                 return .Fatal
             }
             bloodpool.pool.RelayState.on_backend_ready(mut st, data[pos + bloodpool.protocol.FRAME_HEADER_LEN])
-        } else if tag == 'D' || tag == 'C' || tag == 'T' || tag == 'I' || tag == 'N' || tag == 'A' {
+        } else if tag == 'D' || tag == 'C' || tag == 'T' || tag == 'I' || tag == 'N' || tag == 'A' || tag == '1' || tag == '2' {
             if tag == 'N' || tag == 'A' {
                 bloodpool.pool.RelayState.on_backend_tag(mut st, tag)
             }

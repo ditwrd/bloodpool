@@ -421,6 +421,40 @@ priv fn waiter_has_pending_backend(p: PoolState, client_id: u64) -> bool {
     false
 }
 
+// Direct handoff from a clean releasing backend to the head waiter avoids the
+// idle slot round-trip and the next advance_waiters scan when the head waiter
+// uses the same pool key and has no pending connection.
+pub fn PoolState.handoff_clean_head(mut p: PoolState, backend_id: u64, shutdown: bool, now_ms: u64) -> Option<Waiter> {
+    if shutdown {
+        return .None
+    }
+    let idx = match p.backend_index(backend_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let b = p.backends[idx]
+    if b.state != BackendState.Active || b.discard_on_release {
+        return .None
+    }
+    let head = match p.head_waiter() {
+        .Some(w) => w,
+        .None => return .None,
+    }
+    if head.key != b.key || head.deadline_ms <= now_ms || waiter_has_pending_backend(p, head.client_id) {
+        return .None
+    }
+    let _ = p.waiters.try_remove(0)
+    let updated = BackendSlot {
+        state: BackendState.Active,
+        owner_client: head.client_id,
+        last_used_ms: now_ms,
+        idle_since_ms: 0,
+        ..b
+    }
+    let _ = std.mem.replace(mut p.backends[idx], move updated)
+    .Some(head)
+}
+
 pub fn PoolState.release_idle(mut p: PoolState, backend_id: u64, shutdown: bool, now_ms: u64) -> bool {
     let idx = match p.backend_index(backend_id) {
         .Some(i) => i,

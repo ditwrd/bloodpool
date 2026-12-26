@@ -102,6 +102,11 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
         release_backend_at(mut s, b_idx, true, now)
         return
     }
+    activate_backend(mut s, b_idx, c_idx, now)
+}
+
+fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let backend_id = s.backends[b_idx].id
     let deferred_session = s.clients[c_idx].deferred_session
     let pooled = s.cfg.pool_mode != "session"
     s.backends[b_idx].upstream.enter_active()
@@ -671,7 +676,7 @@ fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, 
     }
 }
 
-fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let backend_id = s.backends[bi].id
     let owner_opt = frontend_for_backend_index(s, bi)
     let .Some(owner_idx) = owner_opt else {
@@ -731,8 +736,21 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                     s.clients[owner_idx].backend_fd = .None
                     s.clients[owner_idx].relay_state = bloodpool.pool.RelayState.new()
                     s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
-                    release_backend_at(mut s, bi, true, now)
                     update_client_watch(mut s, owner_idx)
+                    let handed = if !s.backends[bi].needs_reset {
+                        s.pool.handoff_clean_head(backend_id, s.shutting_down, now)
+                    } else {
+                        Option<bloodpool.pool.Waiter>.None
+                    }
+                    match handed {
+                        .Some(w) => {
+                            match client_index(s, w.client_id) {
+                                .Some(next_ci) => activate_backend(mut s, bi, next_ci, now),
+                                .None => release_backend_at(mut s, bi, true, now),
+                            }
+                        },
+                        .None => release_backend_at(mut s, bi, true, now),
+                    }
                 } else if !fast_stable && !active_pair_watches_are_readable_only(s, owner_idx, bi) {
                     update_client_watch(mut s, owner_idx)
                     update_backend_watch(mut s, bi)

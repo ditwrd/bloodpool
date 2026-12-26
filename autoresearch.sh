@@ -2,34 +2,36 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-# Canonical benchmark harness for the all-mode performance-parity phase.
+# Canonical benchmark harness for Bloodpool performance iteration.
 #
-# Primary metric: cpu_perf_ratio (higher is better). It is the weakest (minimum)
-# paired CPU-efficiency ratio of Bloodpool against every supported external
-# pooler in every pooling mode (session, transaction, statement) and workload
-# (steady persistent clients, connection churn). CPU efficiency is competitor
-# CPU-seconds per Bloodpool CPU-second per transaction, measured from /proc for
-# each pooler during the exact measured pgbench window. It is more stable on a
-# shared host than TPS; TPS ratios remain reported as perf_ratio and per-scenario
-# metrics.
+# The all-pooler market comparison is a one-time baseline/goal, not part of the
+# per-iteration loop. By default this harness benchmarks Bloodpool only across
+# every pooling mode (session, transaction, statement) and workload (steady
+# persistent clients, connection churn).
 #
-# Each mode runs every supported target close together in a rotating order and
-# uses the median of paired per-round ratios. A comparison uses the lower of its
-# competitor ratios (the hardest pooler). Unsupported pooler/mode/workload
-# combinations are explicitly skipped and reported by scripts/compare-poolers.sh;
-# they never silently weaken the comparison.
+# Primary metric: market_cpu_goal_ratio (higher is better). Each scenario's
+# goal is the best external pooler's CPU microseconds per transaction from the
+# one-time full all-pooler baseline (run #36, 2026-12-26, 3 runs x 10s, 20
+# clients, 20 jobs; PgBouncer was best in every scenario). The metric is the
+# minimum goal / Bloodpool CPU-us across all measured scenarios: 1.0 means
+# matching the market leader in every mode and workload; >1.0 beats it.
+#
+# One-time full market baseline (run once, not each iteration):
+#   AUTORESEARCH_POOLERS=direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal \
+#     bash autoresearch.sh
+# The per-iteration default is AUTORESEARCH_POOLERS=bloodpool.
 #
 # Benchmark coverage:
 #   modes: session (pgbench -M prepared), transaction (extended), statement (extended)
 #   workloads: steady (persistent clients), churn (pgbench --connect)
-#   targets: direct, bloodpool, pgbouncer, pgdog, pgpool, odyssey, pgcat, pgagroal
+#   target: bloodpool (default); full pooler set available via AUTORESEARCH_POOLERS
 #   defaults: 3 runs, 10s measured + 2s warmup, scale 1, 20 clients, 20 jobs
 #
-# Secondary metrics: feature_score (gated at 100), perf_ratio, per-mode and
-# per-workload TPS/CPU ratios, per-competitor ratios, raw median TPS/CPU, and
-# machine metadata. Deterministic workload: fixed pgbench parameters, fresh
-# PostgreSQL data dir, local pinned Docker images only, no network/time-of-day
-# inputs.
+# Secondary metrics: feature_score (gated at 100), bloodpool per-mode and
+# per-workload CPU us/tx and TPS, optional competitor ratios when
+# AUTORESEARCH_POOLERS includes them, and machine metadata. Deterministic
+# workload: fixed pgbench parameters, fresh PostgreSQL data dir, local pinned
+# Docker images only, no network/time-of-day inputs.
 #
 # Diagnostic environment variables (canonical defaults used when unset):
 #   AUTORESEARCH_MODES, AUTORESEARCH_RUNS, AUTORESEARCH_DURATION,
@@ -47,7 +49,7 @@ WARMUP="${AUTORESEARCH_WARMUP:-2}"
 SCALE="${AUTORESEARCH_SCALE:-1}"
 CLIENTS="${AUTORESEARCH_CLIENTS:-20}"
 JOBS="${AUTORESEARCH_JOBS:-$CLIENTS}"
-POOLERS="${AUTORESEARCH_POOLERS:-direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal}"
+POOLERS="${AUTORESEARCH_POOLERS:-bloodpool}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bloodpool-autoresearch.XXXXXX")"
 PG_CONTAINER="autoresearch-pg-$$"
 CERT_DIR="${WORK_DIR}/certs"
@@ -275,6 +277,18 @@ scale = sys.argv[8]
 poolers_raw = sys.argv[9]
 workloads = ["steady", "churn"]
 
+# One-time full all-pooler baseline (run #36, 2026-12-26, commit ae3c55d):
+# best external pooler CPU microseconds per transaction in each scenario.
+# PgBouncer was the best external pooler in every baseline scenario.
+GOAL_CPU_US = {
+    ("session", "steady"): 150.998,
+    ("session", "churn"): 603.564,
+    ("transaction", "steady"): 147.119,
+    ("transaction", "churn"): 416.906,
+    ("statement", "steady"): 136.803,
+    ("statement", "churn"): 407.905,
+}
+
 tps = {}
 cpu_us = {}
 headers = {}
@@ -335,41 +349,37 @@ for mode in modes:
 scenario_count = 0
 all_perf_scenarios = []
 all_cpu_scenarios = []
+all_goal_scenarios = []
 mode_perf_ratios = {}
 mode_cpu_ratios = {}
+mode_goal_ratios = {}
 
 for mode in modes:
     scenario_perf = []
     scenario_cpu = []
+    scenario_goal = []
     for workload in workloads:
         targets = sorted({
             t for (m, t, w, _r) in tps.keys() if m == mode and w == workload
         })
         if "bloodpool" not in targets:
             sys.exit(f"missing bloodpool results for {mode}/{workload}")
-        if "direct" not in targets:
-            sys.exit(f"missing direct reference for {mode}/{workload}")
+        competitors = [t for t in targets if t not in ("direct", "bloodpool")]
         for target in targets:
             for r in range(1, runs + 1):
                 if (mode, target, workload, r) not in tps:
                     sys.exit(f"missing TPS sample for {mode}/{target}/{workload} run {r}")
-        if len(targets) - 2 < 1:
-            sys.exit(f"no external competitor present for {mode}/{workload}")
-        competitors = [t for t in targets if t not in ("direct", "bloodpool")]
         for target in ["bloodpool"] + competitors:
             for r in range(1, runs + 1):
-                if (mode, target, workload, r) not in cpu_us:
+                key = (mode, target, workload, r)
+                if key not in cpu_us:
                     sys.exit(f"missing CPU sample for {mode}/{target}/{workload} run {r}")
-        for target in competitors:
-            for r in range(1, runs + 1):
-                if cpu_us[(mode, target, workload, r)] <= 0:
+                if cpu_us[key] <= 0:
                     sys.exit(f"non-positive CPU sample for {mode}/{target}/{workload} run {r}")
-            if cpu_us[(mode, "bloodpool", workload, r)] <= 0:
-                sys.exit(f"non-positive bloodpool CPU sample for {mode}/{workload} run {r}")
 
         b_tps = [tps[(mode, "bloodpool", workload, r)] for r in range(1, runs + 1)]
         b_cpu = [cpu_us[(mode, "bloodpool", workload, r)] for r in range(1, runs + 1)]
-        for target in ["direct", "bloodpool"] + competitors:
+        for target in targets:
             t_vals = [tps[(mode, target, workload, r)] for r in range(1, runs + 1)]
             print(f"METRIC {target}_{mode}_{workload}_tps={statistics.median(t_vals):.3f}")
         for target in ["bloodpool"] + competitors:
@@ -377,35 +387,63 @@ for mode in modes:
             print(f"METRIC {target}_{mode}_{workload}_cpu_us={statistics.median(c_vals):.3f}")
 
         perf_vs = {}
+        if competitors:
+            for competitor in competitors:
+                c_tps = [tps[(mode, competitor, workload, r)] for r in range(1, runs + 1)]
+                perf_round = [b_tps[i] / c_tps[i] for i in range(runs)]
+                perf_vs[competitor] = statistics.median(perf_round)
+                print(f"METRIC perf_{mode}_{workload}_vs_{competitor}={perf_vs[competitor]:.4f}")
+        elif "direct" in targets:
+            d_tps = [tps[(mode, "direct", workload, r)] for r in range(1, runs + 1)]
+            perf_vs["direct"] = statistics.median([b_tps[i] / d_tps[i] for i in range(runs)])
+            print(f"METRIC perf_{mode}_{workload}_vs_direct={perf_vs['direct']:.4f}")
+        if perf_vs:
+            perf_ratio = min(perf_vs.values())
+            print(f"METRIC perf_{mode}_{workload}_ratio={perf_ratio:.4f}")
+            scenario_perf.append(perf_ratio)
+            all_perf_scenarios.append(perf_ratio)
+
         cpu_vs = {}
         for competitor in competitors:
-            c_tps = [tps[(mode, competitor, workload, r)] for r in range(1, runs + 1)]
             c_cpu = [cpu_us[(mode, competitor, workload, r)] for r in range(1, runs + 1)]
-            perf_round = [b_tps[i] / c_tps[i] for i in range(runs)]
-            cpu_round = [c_cpu[i] / b_cpu[i] for i in range(runs)]
-            perf_vs[competitor] = statistics.median(perf_round)
-            cpu_vs[competitor] = statistics.median(cpu_round)
-            print(f"METRIC perf_{mode}_{workload}_vs_{competitor}={perf_vs[competitor]:.4f}")
+            cpu_vs[competitor] = statistics.median(
+                [c_cpu[i] / b_cpu[i] for i in range(runs)]
+            )
             print(f"METRIC cpu_{mode}_{workload}_vs_{competitor}={cpu_vs[competitor]:.4f}")
+        if cpu_vs:
+            cpu_ratio = min(cpu_vs.values())
+            print(f"METRIC cpu_{mode}_{workload}_ratio={cpu_ratio:.4f}")
+            scenario_cpu.append(cpu_ratio)
+            all_cpu_scenarios.append(cpu_ratio)
 
-        perf_ratio = min(perf_vs.values())
-        cpu_ratio = min(cpu_vs.values())
-        print(f"METRIC perf_{mode}_{workload}_ratio={perf_ratio:.4f}")
-        print(f"METRIC cpu_{mode}_{workload}_ratio={cpu_ratio:.4f}")
-        scenario_perf.append(perf_ratio)
-        scenario_cpu.append(cpu_ratio)
-        all_perf_scenarios.append(perf_ratio)
-        all_cpu_scenarios.append(cpu_ratio)
+        goal_key = (mode, workload)
+        if goal_key in GOAL_CPU_US:
+            goal = GOAL_CPU_US[goal_key]
+            b_med_cpu = statistics.median(b_cpu)
+            goal_ratio = goal / b_med_cpu
+            print(f"METRIC goal_cpu_us_{mode}_{workload}={goal:.3f}")
+            print(f"METRIC market_cpu_ratio_{mode}_{workload}={goal_ratio:.4f}")
+            scenario_goal.append(goal_ratio)
+            all_goal_scenarios.append(goal_ratio)
         scenario_count += 1
 
-    mode_perf_ratios[mode] = min(scenario_perf)
-    mode_cpu_ratios[mode] = min(scenario_cpu)
-    print(f"METRIC perf_{mode}_ratio={mode_perf_ratios[mode]:.4f}")
-    print(f"METRIC cpu_{mode}_ratio={mode_cpu_ratios[mode]:.4f}")
+    if scenario_perf:
+        mode_perf_ratios[mode] = min(scenario_perf)
+        print(f"METRIC perf_{mode}_ratio={mode_perf_ratios[mode]:.4f}")
+    if scenario_cpu:
+        mode_cpu_ratios[mode] = min(scenario_cpu)
+        print(f"METRIC cpu_{mode}_ratio={mode_cpu_ratios[mode]:.4f}")
+    if scenario_goal:
+        mode_goal_ratios[mode] = min(scenario_goal)
+        print(f"METRIC market_cpu_ratio_{mode}={mode_goal_ratios[mode]:.4f}")
 
-print(f"METRIC perf_ratio={min(all_perf_scenarios):.4f}")
-print(f"METRIC cpu_perf_ratio={min(all_cpu_scenarios):.4f}")
-print(f"METRIC scenarios_compared={scenario_count}")
+if all_perf_scenarios:
+    print(f"METRIC perf_ratio={min(all_perf_scenarios):.4f}")
+if all_cpu_scenarios:
+    print(f"METRIC cpu_perf_ratio={min(all_cpu_scenarios):.4f}")
+if all_goal_scenarios:
+    print(f"METRIC market_cpu_goal_ratio={min(all_goal_scenarios):.4f}")
+print(f"METRIC scenarios_measured={scenario_count}")
 
 # Machine metadata from the first results header, plus human-readable output.
 for key in (
