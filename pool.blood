@@ -421,6 +421,27 @@ priv fn waiter_has_pending_backend(p: PoolState, client_id: u64) -> bool {
     false
 }
 
+pub fn PoolState.release_idle(mut p: PoolState, backend_id: u64, shutdown: bool, now_ms: u64) -> bool {
+    let idx = match p.backend_index(backend_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if shutdown {
+        let _ = p.backends.try_remove(idx)
+        return false
+    }
+    let b = p.backends[idx]
+    let updated = BackendSlot {
+        state: BackendState.Idle,
+        owner_client: 0,
+        last_used_ms: now_ms,
+        idle_since_ms: now_ms,
+        ..b
+    }
+    let _ = std.mem.replace(mut p.backends[idx], move updated)
+    true
+}
+
 pub fn PoolState.finish_reset(mut p: PoolState, backend_id: u64, healthy: bool, shutdown: bool, now_ms: u64) -> FinishReset {
     let idx = match p.backend_index(backend_id) {
         .Some(i) => i

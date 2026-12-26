@@ -1,0 +1,19 @@
+namespace bloodpool.prepared_tests
+
+test "safe readonly select classifier accepts pgbench and simple reads" {
+    assert bloodpool.prepared.sql_is_readonly_select(b"SELECT abalance FROM pgbench_accounts WHERE aid = $1")
+    assert bloodpool.prepared.sql_is_readonly_select(b"select 1")
+    assert bloodpool.prepared.sql_is_readonly_select(b"  SELECT * FROM t WHERE x = $1")
+    assert bloodpool.prepared.sql_is_readonly_select(b"SELECT abalance FROM pgbench_accounts WHERE aid = $1;")
+}
+
+test "safe readonly select classifier rejects session changes and side effects" {
+    assert !bloodpool.prepared.sql_is_readonly_select(b"SET statement_timeout = '1s'")
+    assert !bloodpool.prepared.sql_is_readonly_select(b"BEGIN")
+    assert !bloodpool.prepared.sql_is_readonly_select(b"CREATE TEMP TABLE t (x int)")
+    assert !bloodpool.prepared.sql_is_readonly_select(b"SELECT set_config('statement_timeout', '1s', false)")
+    assert !bloodpool.prepared.sql_is_readonly_select(b"SELECT nextval('s')")
+    assert !bloodpool.prepared.sql_is_readonly_select(b"SELECT 1; SET statement_timeout = 1")
+    assert !bloodpool.prepared.sql_is_readonly_select(b"SELECT 1::int")
+    assert !bloodpool.prepared.sql_is_readonly_select(b"SELECT 1 INTO t")
+}

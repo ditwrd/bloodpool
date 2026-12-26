@@ -422,3 +422,97 @@ pub fn rewrite_frame(
         push_frame(mut out, tag, payload)
     }
 }
+
+pub fn sql_is_readonly_select(sql: [u8]) -> bool {
+    let n = sql.len()
+    let start: u64 = 0
+    while start < n && is_space_byte(sql[start]) {
+        start += 1
+    }
+    if start >= n {
+        return false
+    }
+    let end = n
+    let scan: u64 = start
+    while scan < n {
+        if sql[scan] == 0 {
+            end = scan
+            break
+        }
+        scan += 1
+    }
+    while end > start && is_space_byte(sql[end - 1]) {
+        end -= 1
+    }
+    if end > start && sql[end - 1] == ';' {
+        end -= 1
+        while end > start && is_space_byte(sql[end - 1]) {
+            end -= 1
+        }
+    }
+    if end <= start {
+        return false
+    }
+    let i = start
+    while i < end {
+        let b = sql[i]
+        if b == '(' || b == ')' || b == ';' || b == '\'' || b == '"' || b == ':' {
+            return false
+        }
+        i += 1
+    }
+    let first_end = word_end(sql, start, end)
+    let first = sql[start..first_end]
+    if !eq_ignore_case(first, "select") {
+        return false
+    }
+    let pos = first_end
+    while pos < end {
+        let b = sql[pos]
+        if is_word_start(b) {
+            let we = word_end(sql, pos, end)
+            let word = sql[pos..we]
+            if is_session_changing_word(word) {
+                return false
+            }
+            pos = we
+        } else {
+            pos += 1
+        }
+    }
+    true
+}
+
+priv fn is_word_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_word_char(b: u8) -> bool {
+    is_word_start(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
+priv fn word_end(sql: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_word_char(sql[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn is_session_changing_word(word: [u8]) -> bool {
+    let dangerous = [
+        "into", "update", "delete", "insert", "merge", "create", "drop",
+        "alter", "truncate", "copy", "call", "do", "set", "reset", "discard",
+        "deallocate", "prepare", "execute", "listen", "unlisten", "lock",
+        "begin", "start", "commit", "rollback", "savepoint", "release",
+        "grant", "revoke", "vacuum", "analyze", "cluster", "reindex",
+        "comment", "security", "import", "load", "checkpoint", "refresh",
+        "notify"
+    ]
+    for k in dangerous {
+        if eq_ignore_case(word, k) {
+            return true
+        }
+    }
+    false
+}

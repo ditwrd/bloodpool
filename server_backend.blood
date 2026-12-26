@@ -149,6 +149,10 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
             s.cfg.max_prepared_statements,
         )
         s.clients[c_idx].input_buf.clear()
+        if s.clients[c_idx].relay_front.state_dirty {
+            s.backends[b_idx].needs_reset = true
+            s.clients[c_idx].relay_front.state_dirty = false
+        }
     }
     if feed_event != bloodpool.relay.RelayResult.Ok {
         let _ = s.pool.discard_backend(backend_id)
@@ -474,6 +478,7 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                     match bi2 {
                         .Some(idx) => {
                             s.backends[idx].prepared.reset()
+                            s.backends[idx].needs_reset = false
                             s.backends[idx].upstream.enter_idle()
                             update_backend_watch(mut s, idx)
                         },
@@ -485,7 +490,10 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                 },
                 .Assign { backend_id: aid, waiter: w } => {
                     match backend_index(s, aid) {
-                        .Some(idx) => s.backends[idx].prepared.reset(),
+                        .Some(idx) => {
+                            s.backends[idx].prepared.reset()
+                            s.backends[idx].needs_reset = false
+                        },
                         .None => {},
                     }
                     assign_backend(mut s, aid, w.client_id, now)

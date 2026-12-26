@@ -176,6 +176,7 @@ fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs 
         return
     }
     s.backends[idx].owner_client = 0
+    let needs_reset = s.backends[idx].needs_reset
     let outcome = s.pool.begin_release(backend_id, clean, s.shutting_down, now)
     match outcome {
         .CloseBackend { backend_id: closed_id } => {
@@ -184,6 +185,16 @@ fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs 
         .ResetBackend { backend_id: reset_id } => {
             let ri = backend_index(s, reset_id)
             let .Some(ri_idx) = ri else {
+                return
+            }
+            if !needs_reset {
+                if !s.pool.release_idle(reset_id, s.shutting_down, now) {
+                    close_backend_conn(mut s, reset_id)
+                    return
+                }
+                s.backends[ri_idx].needs_reset = false
+                s.backends[ri_idx].upstream.enter_idle()
+                update_backend_watch(mut s, ri_idx)
                 return
             }
             s.backends[ri_idx].upstream.begin_reset(now)

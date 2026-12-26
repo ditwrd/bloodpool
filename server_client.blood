@@ -88,6 +88,10 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                     s.cfg.max_prepared_statements,
                 )
             }
+            if s.clients[ci].relay_front.state_dirty {
+                s.backends[bi].needs_reset = true
+                s.clients[ci].relay_front.state_dirty = false
+            }
             match ev {
                 .Ok => {
                     if !fast_done {
