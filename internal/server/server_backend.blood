@@ -6,7 +6,7 @@ fn fail_waiting_probe(mut s: Server, backend_id: u64, now: u64) needs { std.sys.
 }
 
 fn fail_reset(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Net, std.sys.Stdio } {
-    let outcome = s.pool.finish_reset(backend_id, false, s.shutting_down, now)
+    let outcome = s.pool.finish_reset(backend_id, false, s.lifecycle.shutting_down(), now)
     match outcome {
         .CloseBackend { backend_id: cid } => close_backend_conn(mut s, cid),
         .Idle { backend_id: iid } => close_backend_conn(mut s, iid),
@@ -107,7 +107,7 @@ fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) need
 
 fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let backend_id = s.backends[b_idx].id
-    let deferred_session = s.clients[c_idx].deferred_session
+    let deferred_session = s.clients[c_idx].phase == bloodpool.lifecycle.ClientPhase.Deferred
     let pooled = s.cfg.pool_mode != "session"
     s.backends[b_idx].upstream.enter_active()
     s.backends[b_idx].relay_back = bloodpool.relay.RelayParser.new(true)
@@ -129,7 +129,7 @@ fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std
         }
     }
     let backend_fd = s.backends[b_idx].fd_key
-    s.clients[c_idx].phase = ClientPhase.Active
+    let _ = apply_client_event(mut s, c_idx, bloodpool.lifecycle.ClientEvent.BackendAssigned)
     s.clients[c_idx].deadline_ms = 0
     s.clients[c_idx].backend_id = .Some(backend_id)
     s.clients[c_idx].backend_fd = .Some(backend_fd)
@@ -304,7 +304,6 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
     }
     let u = bloodpool.upstream.Upstream.new(backend_id, waiter.key.user_id, waiter.key.database_id, user, database, application_name, client_encoding, password, now, s.cfg.connect_timeout_ms)
     u.fd = raw
-    u.phase = bloodpool.upstream.Phase.Connecting
     let b = BackendConn.new(backend_id, raw, move u, chosen_index, route_id)
     push_backend(mut s, move b)
     let bi = s.backends.len() - 1
@@ -368,7 +367,7 @@ fn retry_connecting_backend(mut s: Server, backend_id: u64, now: u64) needs { st
 }
 
 pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
-    if s.pool.waiters.len() == 0 || s.shutting_down || s.paused {
+    if s.pool.waiters.len() == 0 || s.lifecycle.shutting_down() || s.lifecycle.paused() {
         return
     }
     if s.pool.head_has_pending_backend() {
@@ -403,7 +402,7 @@ pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc
     }
 }
 
-fn propose_cancel(mut s: Server, pid: u32, secret: u32, now: u64) needs { std.sys.Stdio, std.sys.Net } {
+fn propose_cancel(mut s: Server, pid: u32, secret: u32, now: u64) needs { std.sys.Stdio } {
     let entry_opt = s.cancel.lookup(pid, secret)
     let .Some(entry) = entry_opt else {
         log_event(s, .Info, "cancel ignored")
@@ -416,27 +415,16 @@ fn propose_cancel(mut s: Server, pid: u32, secret: u32, now: u64) needs { std.sy
     let real_pid = entry.backend_pid
     let real_secret = entry.backend_secret
     let target = s.routes[entry.route_id].addrs[entry.addr_index]
-    let msg = bloodpool.protocol.cancel_request(real_pid, real_secret)
-    let fd_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.connect(target, Option.Some(std.os.Timespec { sec: 1, nsec: 0 }))?)
-    } catch {
-        _ => .None,
+    let job = CancelJob {
+        stop: false,
+        target: target,
+        backend_pid: real_pid,
+        backend_secret: real_secret,
     }
-    match fd_opt {
-        .None => log_event(s, .Warn, "cancel forward failed"),
-        .Some(fd) => {
-            let ok = try {
-                std.sys.Net.send(fd, msg)?
-                true
-            } catch {
-                _ => false,
-            }
-            std.sys.Net.close_quiet(move fd)
-            if ok {
-                log_event(s, .Info, "cancel forwarded")
-            } else {
-                log_event(s, .Warn, "cancel forward failed")
-            }
+    match s.cancel_jobs.try_send(job) {
+        .Ok(_) => {},
+        .Err(_) => {
+            log_event(s, .Warn, "cancel queue full")
         },
     }
     let _ = s.cancel.mark_backend_discard(real_pid, real_secret)
@@ -518,7 +506,7 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
             }
         },
         .ResetOk => {
-            let outcome = s.pool.finish_reset(backend_id, true, s.shutting_down, now)
+            let outcome = s.pool.finish_reset(backend_id, true, s.lifecycle.shutting_down(), now)
             match outcome {
                 .CloseBackend { backend_id: cid } => close_backend_conn(mut s, cid),
                 .Idle { backend_id: iid } => {
@@ -600,7 +588,7 @@ fn handle_backend_connect_writable(mut s: Server, bi: u64, now: u64) needs { std
     }
 }
 
-fn handle_control_failure(mut s: Server, backend_id: u64, phase: bloodpool.upstream.Phase, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn handle_control_failure(mut s: Server, backend_id: u64, phase: bloodpool.lifecycle.BackendPhase, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     match phase {
         .Startup | .TlsRequest | .TlsHandshake => {
             let owner = match s.pool.backend(backend_id) {
@@ -616,7 +604,7 @@ fn handle_control_failure(mut s: Server, backend_id: u64, phase: bloodpool.upstr
 }
 
 fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    if s.backends[bi].upstream.phase == bloodpool.upstream.Phase.TlsRequest {
+    if s.backends[bi].upstream.phase == bloodpool.lifecycle.BackendPhase.TlsRequest {
         let temp = std.bytes.Bytes.with_capacity(1)
         match read_some(s.backends[bi].fd, mut temp, 1) {
             .Moved { n: n } => {
@@ -625,18 +613,18 @@ fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, 
                         advance_upstream_tls(mut s, bi, now)
                     } else {
                         let backend_id = s.backends[bi].id
-                        handle_control_failure(mut s, backend_id, bloodpool.upstream.Phase.TlsHandshake, now)
+                        handle_control_failure(mut s, backend_id, bloodpool.lifecycle.BackendPhase.TlsHandshake, now)
                     }
                 } else {
                     let backend_id = s.backends[bi].id
                     log_event(s, .Warn, "upstream refused TLS backend_id=${backend_id}")
-                    handle_control_failure(mut s, backend_id, bloodpool.upstream.Phase.TlsRequest, now)
+                    handle_control_failure(mut s, backend_id, bloodpool.lifecycle.BackendPhase.TlsRequest, now)
                 }
             },
             .Blocked => {},
             .Ended | .Failed => {
                 let backend_id = s.backends[bi].id
-                handle_control_failure(mut s, backend_id, bloodpool.upstream.Phase.TlsRequest, now)
+                handle_control_failure(mut s, backend_id, bloodpool.lifecycle.BackendPhase.TlsRequest, now)
             },
         }
         return
@@ -738,7 +726,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                     s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
                     update_client_watch(mut s, owner_idx)
                     let handed = if !s.backends[bi].needs_reset {
-                        s.pool.handoff_clean_head(backend_id, s.shutting_down, now)
+                        s.pool.handoff_clean_head(backend_id, s.lifecycle.shutting_down(), now)
                     } else {
                         Option<bloodpool.pool.Waiter>.None
                     }
@@ -787,13 +775,13 @@ pub fn on_backend_event(mut s: Server, bi: u64, readable: bool, writable: bool, 
     }
     let backend_id = s.backends[bi].id
     let phase = s.backends[bi].upstream.phase
-    if phase == bloodpool.upstream.Phase.Connecting {
+    if phase == bloodpool.lifecycle.BackendPhase.Connecting {
         if writable || hangup || error {
             handle_backend_connect_writable(mut s, bi, now)
         }
         return
     }
-    if phase == bloodpool.upstream.Phase.TlsHandshake {
+    if phase == bloodpool.lifecycle.BackendPhase.TlsHandshake {
         if readable || writable || hangup || error {
             advance_upstream_tls(mut s, bi, now)
         }
@@ -806,7 +794,7 @@ pub fn on_backend_event(mut s: Server, bi: u64, readable: bool, writable: bool, 
             return
         }
         update_backend_watch(mut s, bi)
-        if s.backends[bi].upstream.phase == bloodpool.upstream.Phase.Active {
+        if s.backends[bi].upstream.phase == bloodpool.lifecycle.BackendPhase.Active {
             let owner = frontend_for_backend_index(s, bi)
             match owner {
                 .Some(ci) => update_client_watch(mut s, ci),
@@ -814,7 +802,7 @@ pub fn on_backend_event(mut s: Server, bi: u64, readable: bool, writable: bool, 
             }
         }
     }
-    if phase == bloodpool.upstream.Phase.Idle {
+    if phase == bloodpool.lifecycle.BackendPhase.Idle {
         if readable || writable || hangup || error {
             log_event(s, .Info, "idle backend closed backend_id=${backend_id}")
             let _ = s.pool.discard_backend(backend_id)
@@ -822,7 +810,7 @@ pub fn on_backend_event(mut s: Server, bi: u64, readable: bool, writable: bool, 
         }
         return
     }
-    if phase == bloodpool.upstream.Phase.Active {
+    if phase == bloodpool.lifecycle.BackendPhase.Active {
         if readable || hangup || error {
             handle_backend_active_read(mut s, bi, now)
         }

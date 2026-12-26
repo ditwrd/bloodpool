@@ -134,8 +134,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
     }
 }
 
-fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sys.Stdio } {
-    let _ = now
+fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     let trimmed = sql.trim()
     let command = if trimmed.ends_with(";") {
         trimmed[0..trimmed.len() - 1].trim()
@@ -147,7 +146,7 @@ fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sy
         let rows: Vec<AdminPoolRow> = []
         for i in 0..s.clients.len() {
             let c = s.clients[i]
-            if c.is_admin || c.phase != ClientPhase.Active {
+            if c.is_admin || !bloodpool.lifecycle.ClientPhase.is_serving(c.phase) {
                 continue
             }
             let active: u64 = if c.backend_id is .Some(_) { 1 } else { 0 }
@@ -195,17 +194,25 @@ fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sy
         return
     }
     if upper == "PAUSE" {
-        s.paused = true
+        let was_paused = s.lifecycle.paused()
+        let step = bloodpool.lifecycle.transition_server(s.lifecycle, bloodpool.lifecycle.ServerEvent.Pause)
+        apply_server_step(mut s, step, now)
         s.clients[ci].outbox.push_bytes(bloodpool.protocol.command_complete("PAUSE"))
         s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
-        log_event(s, .Info, "pool paused")
+        if !was_paused && s.lifecycle.paused() {
+            log_event(s, .Info, "pool paused")
+        }
         return
     }
     if upper == "RESUME" {
-        s.paused = false
+        let was_paused = s.lifecycle.paused()
+        let step = bloodpool.lifecycle.transition_server(s.lifecycle, bloodpool.lifecycle.ServerEvent.Resume)
+        apply_server_step(mut s, step, now)
         s.clients[ci].outbox.push_bytes(bloodpool.protocol.command_complete("RESUME"))
         s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
-        log_event(s, .Info, "pool resumed")
+        if was_paused && !s.lifecycle.paused() {
+            log_event(s, .Info, "pool resumed")
+        }
         return
     }
     s.clients[ci].outbox.push_bytes(bloodpool.protocol.query_error_response("0A000", "unsupported admin command"))
@@ -276,7 +283,7 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
         s.clients[ci].last_activity_ms = now
     }
     let phase = s.clients[ci].phase
-    if phase == ClientPhase.Active {
+    if bloodpool.lifecycle.ClientPhase.is_serving(phase) {
         if writable {
             let ok = flush_client(mut s, ci)
             if !ok {
@@ -290,7 +297,7 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
             }
         }
         if readable {
-            if s.clients[ci].is_admin {
+            if phase == bloodpool.lifecycle.ClientPhase.Admin {
                 process_admin_read(mut s, ci, now)
             } else {
                 process_client_active_read(mut s, ci, now)
@@ -300,7 +307,7 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
         }
         return
     }
-    if phase == ClientPhase.Tls {
+    if phase == bloodpool.lifecycle.ClientPhase.Tls {
         if readable || writable {
             advance_client_tls_handshake(mut s, ci, now)
         } else if hangup || error {
@@ -319,10 +326,13 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
     if readable {
         match phase {
             .Startup => process_client_startup(mut s, ci, now),
+            .AuthQuery => {},
             .Password => process_client_password(mut s, ci, now),
             .Waiting => process_client_waiting(mut s, ci, now),
             .Tls => {},
             .Active => {},
+            .Admin => {},
+            .Deferred => {},
         }
     } else if hangup || error {
         close_client_on_disconnect(mut s, ci, now)

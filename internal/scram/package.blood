@@ -1,0 +1,5 @@
+Package {
+    name: "bloodpool.scram"
+    caps: [.Random]
+    test_caps: [.Random]
+}

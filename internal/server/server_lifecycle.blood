@@ -41,20 +41,11 @@ fn close_listener(mut s: Server) needs { std.sys.Poll, std.sys.Net } {
     s.listener_active = false
 }
 
-fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
-    if s.shutting_down {
-        s.shutdown_deadline_ms = now
-        return
-    }
-    s.shutting_down = true
-    s.shutdown_deadline_ms = std.u64.saturating_add(now, s.cfg.shutdown_timeout_ms)
-    log_event(s, .Info, "graceful shutdown started: ${reason}")
-    close_listener(mut s)
-    // Reject queued and not-yet-active clients.
+fn reject_pending_clients(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     loop {
         let found: Option<u64> = .None
         for i in 0..s.clients.len() {
-            if s.clients[i].phase != ClientPhase.Active {
+            if !bloodpool.lifecycle.ClientPhase.is_serving(s.clients[i].phase) {
                 found = .Some(i)
                 break
             }
@@ -65,7 +56,9 @@ fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std
         }
         drop_client(mut s, idx, true, "57P01", "terminating connection due to administrator command", true, now)
     }
-    // Close every non-active backend immediately.
+}
+
+fn close_non_active_backends(mut s: Server) needs { std.sys.Net, std.sys.Stdio } {
     loop {
         let found: Option<u64> = .None
         for i in 0..s.pool.backends.len() {
@@ -84,7 +77,7 @@ fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std
     }
 }
 
-fn force_shutdown(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn force_shutdown_connections(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     log_event(s, .Warn, "shutdown grace expired; closing remaining sessions")
     while s.clients.len() > 0 {
         drop_client(mut s, 0, true, "57P01", "terminating connection due to administrator command", true, now)
@@ -99,14 +92,50 @@ fn force_shutdown(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
         let b = s.pool.backends[i]
         let _ = s.pool.discard_backend(b.id)
     }
-    s.exit_now = true
+}
+
+fn apply_server_step(mut s: Server, step: bloodpool.lifecycle.ServerStep, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    s.lifecycle = step.state
+    if step.effects.close_listener {
+        close_listener(mut s)
+    }
+    if step.effects.reject_pending_clients {
+        reject_pending_clients(mut s, now)
+    }
+    if step.effects.close_non_active_backends {
+        close_non_active_backends(mut s)
+    }
+    if step.effects.close_all_connections {
+        force_shutdown_connections(mut s, now)
+    }
+}
+
+fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    let step = bloodpool.lifecycle.transition_server(s.lifecycle, bloodpool.lifecycle.ServerEvent.Shutdown { now_ms: now, timeout_ms: s.cfg.shutdown_timeout_ms })
+    if step.effects.close_listener {
+        log_event(s, .Info, "graceful shutdown started: ${reason}")
+    }
+    apply_server_step(mut s, step, now)
+}
+
+fn apply_client_event(mut s: Server, ci: u64, event: bloodpool.lifecycle.ClientEvent) -> bool needs { std.sys.Stdio } {
+    let from = s.clients[ci].phase
+    match bloodpool.lifecycle.transition_client(from, event) {
+        .Some(to) => {
+            s.clients[ci].phase = to
+            true
+        },
+        .None => {
+            log_event(s, .Error, "invalid client state transition from=${from} event=${event}")
+            false
+        },
+    }
 }
 
 pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
-    if s.shutting_down {
-        if now >= s.shutdown_deadline_ms {
-            force_shutdown(mut s, now)
-        }
+    if s.lifecycle.shutting_down() {
+        let step = bloodpool.lifecycle.transition_server(s.lifecycle, bloodpool.lifecycle.ServerEvent.GraceExpired { now_ms: now })
+        apply_server_step(mut s, step, now)
         return
     }
     // Client startup/auth deadlines.
@@ -114,7 +143,7 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
         let found: Option<u64> = .None
         for i in 0..s.clients.len() {
             let c = s.clients[i]
-            if (c.phase == ClientPhase.Startup || c.phase == ClientPhase.Password) && c.deadline_ms != 0 && c.deadline_ms <= now {
+            if (c.phase == bloodpool.lifecycle.ClientPhase.Startup || c.phase == bloodpool.lifecycle.ClientPhase.AuthQuery || c.phase == bloodpool.lifecycle.ClientPhase.Password) && c.deadline_ms != 0 && c.deadline_ms <= now {
                 found = .Some(i)
                 break
             }
@@ -123,7 +152,7 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
         let .Some(idx) = idx_opt else {
             break
         }
-        let code = if s.clients[idx].phase == ClientPhase.Password { "28P01" } else { "08P01" }
+        let code = if s.clients[idx].phase == bloodpool.lifecycle.ClientPhase.Password || s.clients[idx].phase == bloodpool.lifecycle.ClientPhase.AuthQuery { "28P01" } else { "08P01" }
         drop_client(mut s, idx, true, code, "client startup or authentication timed out", true, now)
     }
     // Wait queue deadlines.
@@ -144,7 +173,7 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
             for i in 0..s.clients.len() {
                 let c = s.clients[i]
                 let in_txn = c.relay_state.last_ready_status == 'T' || c.relay_state.last_ready_status == 'E'
-                if c.phase == ClientPhase.Active && c.backend_id is .Some(_) && c.relay_state.pending == 0 && !bloodpool.pool.RelayState.is_clean(c.relay_state) && in_txn && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.idle_transaction_timeout_ms {
+                if bloodpool.lifecycle.ClientPhase.is_serving(c.phase) && c.backend_id is .Some(_) && c.relay_state.pending == 0 && !bloodpool.pool.RelayState.is_clean(c.relay_state) && in_txn && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.idle_transaction_timeout_ms {
                     found = .Some(i)
                     break
                 }
@@ -164,7 +193,7 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
                 let c = s.clients[i]
                 let idle_no_backend = c.backend_id is .None && c.relay_state.pending == 0 && c.input_buf.len() == 0
                 let idle_clean = bloodpool.pool.RelayState.is_clean(c.relay_state)
-                if c.phase == ClientPhase.Active && (idle_clean || idle_no_backend) && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.client_idle_timeout_ms {
+                if bloodpool.lifecycle.ClientPhase.is_serving(c.phase) && (idle_clean || idle_no_backend) && now >= c.last_activity_ms && now - c.last_activity_ms >= s.cfg.client_idle_timeout_ms {
                     found = .Some(i)
                     break
                 }
@@ -182,7 +211,7 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
         for i in 0..s.backends.len() {
             let b = s.backends[i]
             let phase = b.upstream.phase
-            if phase != bloodpool.upstream.Phase.Idle && phase != bloodpool.upstream.Phase.Active {
+            if phase != bloodpool.lifecycle.BackendPhase.Idle && phase != bloodpool.lifecycle.BackendPhase.Active {
                 let deadline = b.upstream.deadline_ms
                 if deadline != 0 && deadline <= now {
                     found = .Some(b.id)

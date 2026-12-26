@@ -1,0 +1,122 @@
+namespace bloodpool.lifecycle_tests
+
+test "server lifecycle pause and resume only affect active phases" {
+    let running = bloodpool.lifecycle.ServerState.initial()
+    let paused = bloodpool.lifecycle.transition_server(running, .Pause)
+    assert paused.state.phase == .Paused
+    assert bloodpool.lifecycle.ServerState.paused(paused.state)
+    let pausing_again = bloodpool.lifecycle.transition_server(paused.state, .Pause)
+    assert pausing_again.state == paused.state
+    let resumed = bloodpool.lifecycle.transition_server(paused.state, .Resume)
+    assert resumed.state.phase == .Running
+    let shutdown = bloodpool.lifecycle.transition_server(running, .Shutdown { now_ms: 100, timeout_ms: 50 })
+    assert shutdown.state.phase == .ShuttingDown
+    assert shutdown.state.deadline_ms == 150
+    assert shutdown.effects.close_listener
+    assert shutdown.effects.reject_pending_clients
+    assert shutdown.effects.close_non_active_backends
+    let ignored_pause = bloodpool.lifecycle.transition_server(shutdown.state, .Pause)
+    assert ignored_pause.state == shutdown.state
+    assert !ignored_pause.effects.close_listener
+    let ignored_resume = bloodpool.lifecycle.transition_server(shutdown.state, .Resume)
+    assert ignored_resume.state == shutdown.state
+}
+
+test "server shutdown deadline escalates to forced close" {
+    let running = bloodpool.lifecycle.ServerState.initial()
+    let shutdown = bloodpool.lifecycle.transition_server(running, .Shutdown { now_ms: 100, timeout_ms: 50 })
+    let early = bloodpool.lifecycle.transition_server(shutdown.state, .GraceExpired { now_ms: 149 })
+    assert early.state == shutdown.state
+    assert !early.effects.close_all_connections
+    let second_signal = bloodpool.lifecycle.transition_server(shutdown.state, .Shutdown { now_ms: 160, timeout_ms: 50 })
+    assert second_signal.state.phase == .ShuttingDown
+    assert second_signal.state.deadline_ms == 160
+    assert !second_signal.effects.close_listener
+    let expired = bloodpool.lifecycle.transition_server(second_signal.state, .GraceExpired { now_ms: 160 })
+    assert expired.state.phase == .Stopping
+    assert bloodpool.lifecycle.ServerState.exiting(expired.state)
+    assert expired.effects.close_all_connections
+    let drained = bloodpool.lifecycle.transition_server(shutdown.state, .Drained)
+    assert drained.state.phase == .Stopping
+    assert bloodpool.lifecycle.ServerState.exiting(drained.state)
+}
+
+test "client lifecycle allows valid authentication and backend transitions" {
+    let startup = bloodpool.lifecycle.ClientPhase.Startup
+    let tls = bloodpool.lifecycle.transition_client(startup, .TlsRequested)
+    assert tls == .Some(bloodpool.lifecycle.ClientPhase.Tls)
+    let startup_again = bloodpool.lifecycle.transition_client(.Tls, .TlsEstablished)
+    assert startup_again == .Some(bloodpool.lifecycle.ClientPhase.Startup)
+    let password = bloodpool.lifecycle.transition_client(.Startup, .PasswordRequired)
+    assert password == .Some(bloodpool.lifecycle.ClientPhase.Password)
+    let auth_query = bloodpool.lifecycle.transition_client(.Startup, .AuthQueryStarted)
+    assert auth_query == .Some(bloodpool.lifecycle.ClientPhase.AuthQuery)
+    assert !bloodpool.lifecycle.ClientPhase.is_serving(.AuthQuery)
+    let auth_query_password = bloodpool.lifecycle.transition_client(.AuthQuery, .PasswordRequired)
+    assert auth_query_password == .Some(bloodpool.lifecycle.ClientPhase.Password)
+    let auth_query_waiting = bloodpool.lifecycle.transition_client(.AuthQuery, .AuthWaiting)
+    assert auth_query_waiting == .Some(bloodpool.lifecycle.ClientPhase.Waiting)
+    let auth_query_active = bloodpool.lifecycle.transition_client(.AuthQuery, .AuthActive)
+    assert auth_query_active == .Some(bloodpool.lifecycle.ClientPhase.Active)
+    let waiting = bloodpool.lifecycle.transition_client(.Password, .AuthWaiting)
+    assert waiting == .Some(bloodpool.lifecycle.ClientPhase.Waiting)
+    let active = bloodpool.lifecycle.transition_client(.Waiting, .BackendAssigned)
+    assert active == .Some(bloodpool.lifecycle.ClientPhase.Active)
+    let admin = bloodpool.lifecycle.transition_client(.Startup, .AuthAdmin)
+    assert admin == .Some(bloodpool.lifecycle.ClientPhase.Admin)
+    let deferred = bloodpool.lifecycle.transition_client(.Password, .AuthDeferred)
+    assert deferred == .Some(bloodpool.lifecycle.ClientPhase.Deferred)
+    let deferred_active = bloodpool.lifecycle.transition_client(.Deferred, .BackendAssigned)
+    assert deferred_active == .Some(bloodpool.lifecycle.ClientPhase.Active)
+    let active_active = bloodpool.lifecycle.transition_client(.Active, .BackendAssigned)
+    assert active_active == .Some(bloodpool.lifecycle.ClientPhase.Active)
+    assert bloodpool.lifecycle.ClientPhase.is_serving(.Active)
+    assert bloodpool.lifecycle.ClientPhase.is_serving(.Admin)
+    assert bloodpool.lifecycle.ClientPhase.is_serving(.Deferred)
+    assert !bloodpool.lifecycle.ClientPhase.is_serving(.Waiting)
+    assert !bloodpool.lifecycle.ClientPhase.is_serving(.Startup)
+}
+
+test "client lifecycle rejects invalid transitions" {
+    assert bloodpool.lifecycle.transition_client(.Startup, .BackendAssigned) == .None
+    assert bloodpool.lifecycle.transition_client(.Waiting, .TlsRequested) == .None
+    assert bloodpool.lifecycle.transition_client(.Active, .AuthActive) == .None
+    assert bloodpool.lifecycle.transition_client(.Admin, .BackendAssigned) == .None
+    assert bloodpool.lifecycle.transition_client(.Tls, .AuthAdmin) == .None
+    assert bloodpool.lifecycle.transition_client(.AuthQuery, .BackendAssigned) == .None
+    assert bloodpool.lifecycle.transition_client(.Password, .AuthQueryStarted) == .None
+}
+
+test "backend lifecycle walks connect, tls, startup, probe, active and reset" {
+    let phase = bloodpool.lifecycle.BackendPhase.Connecting
+    let tls = bloodpool.lifecycle.transition_backend(phase, .TlsRequested)
+    assert tls == .Some(bloodpool.lifecycle.BackendPhase.TlsRequest)
+    let hs = bloodpool.lifecycle.transition_backend(.TlsRequest, .TlsHandshakeStarted)
+    assert hs == .Some(bloodpool.lifecycle.BackendPhase.TlsHandshake)
+    let startup = bloodpool.lifecycle.transition_backend(.TlsHandshake, .StartupRequested)
+    assert startup == .Some(bloodpool.lifecycle.BackendPhase.Startup)
+    let probe = bloodpool.lifecycle.transition_backend(.Startup, .ProbeRequested)
+    assert probe == .Some(bloodpool.lifecycle.BackendPhase.Probe)
+    let active = bloodpool.lifecycle.transition_backend(.Probe, .ActiveEntered)
+    assert active == .Some(bloodpool.lifecycle.BackendPhase.Active)
+    let reset = bloodpool.lifecycle.transition_backend(.Active, .ResetRequested)
+    assert reset == .Some(bloodpool.lifecycle.BackendPhase.Reset)
+    let idle = bloodpool.lifecycle.transition_backend(.Reset, .IdleEntered)
+    assert idle == .Some(bloodpool.lifecycle.BackendPhase.Idle)
+    let probe_again = bloodpool.lifecycle.transition_backend(.Idle, .ProbeRequested)
+    assert probe_again == .Some(bloodpool.lifecycle.BackendPhase.Probe)
+    let assigned = bloodpool.lifecycle.transition_backend(.Idle, .ActiveEntered)
+    assert assigned == .Some(bloodpool.lifecycle.BackendPhase.Active)
+    let handoff = bloodpool.lifecycle.transition_backend(.Active, .ActiveEntered)
+    assert handoff == .Some(bloodpool.lifecycle.BackendPhase.Active)
+    let plain = bloodpool.lifecycle.transition_backend(.Connecting, .StartupRequested)
+    assert plain == .Some(bloodpool.lifecycle.BackendPhase.Startup)
+}
+
+test "backend lifecycle rejects invalid phase changes" {
+    assert bloodpool.lifecycle.transition_backend(.Idle, .TlsRequested) == .None
+    assert bloodpool.lifecycle.transition_backend(.Connecting, .ResetRequested) == .None
+    assert bloodpool.lifecycle.transition_backend(.Startup, .ActiveEntered) == .None
+    assert bloodpool.lifecycle.transition_backend(.Probe, .ResetRequested) == .None
+    assert bloodpool.lifecycle.transition_backend(.Reset, .ProbeRequested) == .None
+}

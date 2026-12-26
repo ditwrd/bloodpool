@@ -1,0 +1,313 @@
+namespace bloodpool.lifecycle
+
+@derive(Copy, Eq, Show)
+pub enum ServerPhase {
+    Running,
+    Paused,
+    ShuttingDown,
+    Stopping,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServerState {
+    pub phase: ServerPhase,
+    pub deadline_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServerEvent {
+    Pause,
+    Resume,
+    Shutdown { now_ms: u64, timeout_ms: u64 },
+    GraceExpired { now_ms: u64 },
+    Drained,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServerEffects {
+    pub close_listener: bool,
+    pub reject_pending_clients: bool,
+    pub close_non_active_backends: bool,
+    pub close_all_connections: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ServerStep {
+    pub state: ServerState,
+    pub effects: ServerEffects,
+}
+
+pub fn ServerState.initial() -> ServerState {
+    ServerState { phase: ServerPhase.Running, deadline_ms: 0 }
+}
+
+pub fn ServerState.paused(s: ServerState) -> bool {
+    s.phase == ServerPhase.Paused
+}
+
+pub fn ServerState.shutting_down(s: ServerState) -> bool {
+    s.phase == ServerPhase.ShuttingDown || s.phase == ServerPhase.Stopping
+}
+
+pub fn ServerState.exiting(s: ServerState) -> bool {
+    s.phase == ServerPhase.Stopping
+}
+
+fn no_effects() -> ServerEffects {
+    ServerEffects {
+        close_listener: false,
+        reject_pending_clients: false,
+        close_non_active_backends: false,
+        close_all_connections: false,
+    }
+}
+
+fn shutdown_effects() -> ServerEffects {
+    ServerEffects {
+        close_listener: true,
+        reject_pending_clients: true,
+        close_non_active_backends: true,
+        close_all_connections: false,
+    }
+}
+
+fn grace_expired_effects() -> ServerEffects {
+    ServerEffects {
+        close_listener: false,
+        reject_pending_clients: false,
+        close_non_active_backends: false,
+        close_all_connections: true,
+    }
+}
+
+pub fn transition_server(state: ServerState, event: ServerEvent) -> ServerStep {
+    match event {
+        .Pause => {
+            match state.phase {
+                .Running => ServerStep {
+                    state: ServerState { phase: .Paused, deadline_ms: state.deadline_ms },
+                    effects: no_effects(),
+                },
+                .Paused | .ShuttingDown | .Stopping => ServerStep {
+                    state: state,
+                    effects: no_effects(),
+                },
+            }
+        },
+        .Resume => {
+            match state.phase {
+                .Paused => ServerStep {
+                    state: ServerState { phase: .Running, deadline_ms: state.deadline_ms },
+                    effects: no_effects(),
+                },
+                .Running | .ShuttingDown | .Stopping => ServerStep {
+                    state: state,
+                    effects: no_effects(),
+                },
+            }
+        },
+        .Shutdown { now_ms: now_ms, timeout_ms: timeout_ms } => {
+            match state.phase {
+                .Running | .Paused => ServerStep {
+                    state: ServerState {
+                        phase: .ShuttingDown,
+                        deadline_ms: std.u64.saturating_add(now_ms, timeout_ms),
+                    },
+                    effects: shutdown_effects(),
+                },
+                .ShuttingDown => ServerStep {
+                    state: ServerState { phase: .ShuttingDown, deadline_ms: now_ms },
+                    effects: no_effects(),
+                },
+                .Stopping => ServerStep {
+                    state: state,
+                    effects: no_effects(),
+                },
+            }
+        },
+        .GraceExpired { now_ms: now_ms } => {
+            match state.phase {
+                .ShuttingDown => if now_ms >= state.deadline_ms {
+                    ServerStep {
+                        state: ServerState { phase: .Stopping, deadline_ms: state.deadline_ms },
+                        effects: grace_expired_effects(),
+                    }
+                } else {
+                    ServerStep {
+                        state: state,
+                        effects: no_effects(),
+                    }
+                },
+                .Running | .Paused | .Stopping => ServerStep {
+                    state: state,
+                    effects: no_effects(),
+                },
+            }
+        },
+        .Drained => {
+            match state.phase {
+                .ShuttingDown => ServerStep {
+                    state: ServerState { phase: .Stopping, deadline_ms: state.deadline_ms },
+                    effects: no_effects(),
+                },
+                .Running | .Paused | .Stopping => ServerStep {
+                    state: state,
+                    effects: no_effects(),
+                },
+            }
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClientPhase {
+    Startup,
+    Tls,
+    AuthQuery,
+    Password,
+    Waiting,
+    Active,
+    Admin,
+    Deferred,
+}
+
+pub fn ClientPhase.is_serving(phase: ClientPhase) -> bool {
+    match phase {
+        .Active | .Admin | .Deferred => true,
+        .Startup | .Tls | .AuthQuery | .Password | .Waiting => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClientEvent {
+    TlsRequested,
+    TlsEstablished,
+    AuthQueryStarted,
+    PasswordRequired,
+    AuthWaiting,
+    AuthActive,
+    AuthAdmin,
+    AuthDeferred,
+    BackendAssigned,
+}
+
+pub fn transition_client(from: ClientPhase, event: ClientEvent) -> Option<ClientPhase> {
+    match event {
+        .TlsRequested => if from == ClientPhase.Startup {
+            Option<ClientPhase>.Some(ClientPhase.Tls)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .TlsEstablished => if from == ClientPhase.Tls {
+            Option<ClientPhase>.Some(ClientPhase.Startup)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .AuthQueryStarted => if from == ClientPhase.Startup {
+            Option<ClientPhase>.Some(ClientPhase.AuthQuery)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .PasswordRequired => if from == ClientPhase.Startup || from == ClientPhase.AuthQuery {
+            Option<ClientPhase>.Some(ClientPhase.Password)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .AuthWaiting => if from == ClientPhase.Startup || from == ClientPhase.AuthQuery || from == ClientPhase.Password {
+            Option<ClientPhase>.Some(ClientPhase.Waiting)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .AuthActive => if from == ClientPhase.Startup || from == ClientPhase.AuthQuery || from == ClientPhase.Password {
+            Option<ClientPhase>.Some(ClientPhase.Active)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .AuthAdmin => if from == ClientPhase.Startup || from == ClientPhase.AuthQuery || from == ClientPhase.Password {
+            Option<ClientPhase>.Some(ClientPhase.Admin)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .AuthDeferred => if from == ClientPhase.Startup || from == ClientPhase.AuthQuery || from == ClientPhase.Password {
+            Option<ClientPhase>.Some(ClientPhase.Deferred)
+        } else {
+            Option<ClientPhase>.None
+        },
+        .BackendAssigned => match from {
+            .Waiting | .Deferred | .Active => Option<ClientPhase>.Some(ClientPhase.Active),
+            .Startup | .Tls | .AuthQuery | .Password | .Admin => Option<ClientPhase>.None,
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackendPhase {
+    Connecting,
+    TlsRequest,
+    TlsHandshake,
+    Startup,
+    Probe,
+    Reset,
+    Idle,
+    Active,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackendEvent {
+    TlsRequested,
+    TlsHandshakeStarted,
+    StartupRequested,
+    ProbeRequested,
+    ResetRequested,
+    IdleEntered,
+    ActiveEntered,
+}
+
+pub fn transition_backend(from: BackendPhase, event: BackendEvent) -> Option<BackendPhase> {
+    match event {
+        .TlsRequested => if from == BackendPhase.Connecting {
+            Option<BackendPhase>.Some(BackendPhase.TlsRequest)
+        } else {
+            Option<BackendPhase>.None
+        },
+        .TlsHandshakeStarted => if from == BackendPhase.TlsRequest {
+            Option<BackendPhase>.Some(BackendPhase.TlsHandshake)
+        } else {
+            Option<BackendPhase>.None
+        },
+        .StartupRequested => if from == BackendPhase.Connecting || from == BackendPhase.TlsHandshake {
+            Option<BackendPhase>.Some(BackendPhase.Startup)
+        } else {
+            Option<BackendPhase>.None
+        },
+        .ProbeRequested => if from == BackendPhase.Startup || from == BackendPhase.Idle {
+            Option<BackendPhase>.Some(BackendPhase.Probe)
+        } else {
+            Option<BackendPhase>.None
+        },
+        .ResetRequested => if from == BackendPhase.Active {
+            Option<BackendPhase>.Some(BackendPhase.Reset)
+        } else {
+            Option<BackendPhase>.None
+        },
+        .IdleEntered => if from == BackendPhase.Active || from == BackendPhase.Reset || from == BackendPhase.Idle {
+            Option<BackendPhase>.Some(BackendPhase.Idle)
+        } else {
+            Option<BackendPhase>.None
+        },
+        .ActiveEntered => match from {
+            .Idle | .Probe | .Reset | .Active => Option<BackendPhase>.Some(BackendPhase.Active),
+            .Connecting | .TlsRequest | .TlsHandshake | .Startup => Option<BackendPhase>.None,
+        },
+    }
+}
+
+pub fn advance_backend(from: BackendPhase, event: BackendEvent) -> BackendPhase {
+    match transition_backend(from, event) {
+        .Some(to) => to,
+        .None => {
+            assert false
+            from
+        },
+    }
+}

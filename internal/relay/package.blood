@@ -1,0 +1,9 @@
+Package {
+    name: "bloodpool.relay"
+    caps: [.Random]
+    deps: [
+        Dep { name: "bloodpool.pool", caps: [] }
+        Dep { name: "bloodpool.wire", caps: [] }
+        Dep { name: "bloodpool.upstream", caps: [.Random] }
+    ]
+}

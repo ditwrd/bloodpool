@@ -110,7 +110,9 @@ pub fn backend_index_for_client(s: Server, ci: u64) -> Option<u64> {
 }
 
 fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
-    let read_ok = if c.phase == ClientPhase.Active {
+    let read_ok = if c.phase == bloodpool.lifecycle.ClientPhase.AuthQuery {
+        false
+    } else if bloodpool.lifecycle.ClientPhase.is_serving(c.phase) {
         match c.backend_id {
             .Some(bid) => {
                 let found: Option<u64> = match c.backend_fd {
@@ -130,7 +132,7 @@ fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
     } else {
         true
     }
-    let write_ok = c.phase != ClientPhase.Waiting && (c.outbox.len() > 0 || c.tls.pending_write)
+    let write_ok = c.phase != bloodpool.lifecycle.ClientPhase.Waiting && (c.outbox.len() > 0 || c.tls.pending_write)
     Poll.interest(read_ok, write_ok)
 }
 
@@ -148,10 +150,10 @@ priv fn active_pair_watches_are_readable_only(s: Server, ci: u64, bi: u64) -> bo
     if s.clients[ci].tls.active || s.backends[bi].tls.active || s.clients[ci].tls.pending_write || s.backends[bi].tls.pending_write {
         return false
     }
-    if s.clients[ci].phase != ClientPhase.Active || s.clients[ci].backend_id != .Some(s.backends[bi].id) || s.clients[ci].outbox.len() != 0 {
+    if !bloodpool.lifecycle.ClientPhase.is_serving(s.clients[ci].phase) || s.clients[ci].backend_id != .Some(s.backends[bi].id) || s.clients[ci].outbox.len() != 0 {
         return false
     }
-    if s.backends[bi].upstream.phase != bloodpool.upstream.Phase.Active || s.backends[bi].upstream.pool_id == 0 || s.backends[bi].upstream.outbox.len() != 0 {
+    if s.backends[bi].upstream.phase != bloodpool.lifecycle.BackendPhase.Active || s.backends[bi].upstream.pool_id == 0 || s.backends[bi].upstream.outbox.len() != 0 {
         return false
     }
     if !s.clients[ci].watch_registered || !s.backends[bi].watch_registered {
@@ -194,7 +196,7 @@ fn frontend_for_backend(s: Server, b: BackendConn) -> Option<u64> {
             .Some(ci) => {
                 if ci < s.clients.len()
                     && s.clients[ci].id == b.owner_client
-                    && s.clients[ci].phase == ClientPhase.Active
+                    && bloodpool.lifecycle.ClientPhase.is_serving(s.clients[ci].phase)
                     && s.clients[ci].backend_id == .Some(b.id)
                 {
                     return .Some(ci)
@@ -217,7 +219,7 @@ fn frontend_for_backend_index(s: Server, bi: u64) -> Option<u64> {
             .Some(ci) => {
                 if ci < s.clients.len()
                     && s.clients[ci].id == owner
-                    && s.clients[ci].phase == ClientPhase.Active
+                    && bloodpool.lifecycle.ClientPhase.is_serving(s.clients[ci].phase)
                     && s.clients[ci].backend_id == .Some(backend_id)
                 {
                     return .Some(ci)
@@ -257,7 +259,7 @@ fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
 
 fn find_client_for_backend(s: Server, backend_id: u64) -> Option<u64> {
     for i in 0..s.clients.len() {
-        if s.clients[i].phase == ClientPhase.Active && s.clients[i].backend_id == .Some(backend_id) {
+        if bloodpool.lifecycle.ClientPhase.is_serving(s.clients[i].phase) && s.clients[i].backend_id == .Some(backend_id) {
             return .Some(i)
         }
     }

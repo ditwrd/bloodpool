@@ -1,0 +1,175 @@
+namespace bloodpool.server
+
+pub const WORKER_TOKEN: u64 = 0x5000_0000_0000_0000
+
+pub struct AuthQueryJob {
+    pub stop: bool,
+    pub client_id: u64,
+    pub username: str,
+    pub database: str,
+    pub auth_query: str,
+    pub auth_user: str,
+    pub auth_password: str,
+    pub upstream_port: u16,
+    pub connect_timeout_ms: u64,
+    pub now: u64,
+}
+
+pub struct AuthQueryResult {
+    pub client_id: u64,
+    pub password: Option<str>,
+}
+
+@derive(Copy)
+pub struct CancelJob {
+    pub stop: bool,
+    pub target: std.sys.SocketAddr,
+    pub backend_pid: u32,
+    pub backend_secret: u32,
+}
+
+@derive(Copy)
+pub struct CancelResult {
+    pub ok: bool,
+}
+
+pub fn stop_auth_job() -> AuthQueryJob {
+    AuthQueryJob {
+        stop: true,
+        client_id: 0,
+        username: "",
+        database: "",
+        auth_query: "",
+        auth_user: "",
+        auth_password: "",
+        upstream_port: 0,
+        connect_timeout_ms: 0,
+        now: 0,
+    }
+}
+
+pub fn stop_cancel_job() -> CancelJob {
+    CancelJob {
+        stop: true,
+        target: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0),
+        backend_pid: 0,
+        backend_secret: 0,
+    }
+}
+
+fn auth_worker(
+    rx: std.sync.Receiver<AuthQueryJob>,
+    move sink: std.sync.Sink<AuthQueryResult>,
+    waker: std.sys.Waker,
+) -> () needs { std.sys.Net, std.sys.Random } {
+    loop {
+        let job = try {
+            rx.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        if job.stop {
+            break
+        }
+        let password = bloodpool.authquery.lookup_password_fields(
+            job.auth_query,
+            job.auth_user,
+            job.auth_password,
+            job.connect_timeout_ms,
+            job.username,
+            job.database,
+            job.upstream_port,
+            job.now,
+        )
+        let _ = sink.send(AuthQueryResult { client_id: job.client_id, password: password })
+        waker.wake()
+    }
+    std.sync.Sink.release(move sink)
+}
+
+fn run_auth_worker(
+    jobs: std.sync.Channel<AuthQueryJob>,
+    results: std.sync.Channel<AuthQueryResult>,
+    waker: std.sys.Waker,
+) -> () needs { std.tasks.Tasks, std.sys.Net, std.sys.Random } {
+    let rs = results.sink()
+    std.sync.Channel.with_receiver(jobs, { rx => auth_worker(rx, rs, waker) })
+}
+
+fn forward_cancel(target: std.sys.SocketAddr, backend_pid: u32, backend_secret: u32) -> bool needs { std.sys.Net } {
+    let msg = bloodpool.protocol.cancel_request(backend_pid, backend_secret)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(target, Option.Some(std.os.Timespec { sec: 1, nsec: 0 }))?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(fd) = fd_opt else {
+        return false
+    }
+    let ok = try {
+        std.sys.Net.send(fd, msg)?
+        true
+    } catch {
+        _ => false
+    }
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+fn cancel_worker(
+    rx: std.sync.Receiver<CancelJob>,
+    move sink: std.sync.Sink<CancelResult>,
+    waker: std.sys.Waker,
+) -> () needs { std.sys.Net } {
+    loop {
+        let job = try {
+            rx.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        if job.stop {
+            break
+        }
+        let ok = forward_cancel(job.target, job.backend_pid, job.backend_secret)
+        let _ = sink.send(CancelResult { ok: ok })
+        waker.wake()
+    }
+    std.sync.Sink.release(move sink)
+}
+
+fn run_cancel_worker(
+    jobs: std.sync.Channel<CancelJob>,
+    results: std.sync.Channel<CancelResult>,
+    waker: std.sys.Waker,
+) -> () needs { std.tasks.Tasks, std.sys.Net } {
+    let rs = results.sink()
+    std.sync.Channel.with_receiver(jobs, { rx => cancel_worker(rx, rs, waker) })
+}
+
+pub fn drain_worker_results(
+    mut s: Server,
+    auth_results: std.sync.Channel<AuthQueryResult>,
+    cancel_results: std.sync.Channel<CancelResult>,
+    now: u64,
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    loop {
+        match auth_results.try_recv() {
+            .Ok(result) => on_auth_query_result(mut s, result, now),
+            .Err(.Empty) => break,
+            .Err(.Closed) => break,
+        }
+    }
+    loop {
+        match cancel_results.try_recv() {
+            .Ok(result) => {
+                if result.ok {
+                    log_event(s, .Info, "cancel forwarded")
+                } else {
+                    log_event(s, .Warn, "cancel forward failed")
+                }
+            },
+            .Err(.Empty) => break,
+            .Err(.Closed) => break,
+        }
+    }
+}

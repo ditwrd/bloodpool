@@ -2,11 +2,10 @@ Package {
     name: "bloodpool"
     version: "0.1.0"
     entry: "bloodpool.main"
-    toolchain: "0.0.22"
     ffi: Ffi {}
+    caps: [.Env, .Fs, .Net, .Process, .Stdio, .Clock, .Random, .Scheduler]
     deps: [
-        Dep { name: "toml", source: .Blood }
-        Dep { name: "tls", source: .Blood, caps: [.Fs] }
-        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "bloodpool.config", caps: [] }
+        Dep { name: "bloodpool.server", caps: [.Fs, .Net, .Process, .Stdio, .Clock, .Random, .Scheduler] }
     ]
 }

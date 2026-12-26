@@ -28,7 +28,9 @@ fn cleanup_server(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
 }
 
 fn consume_server(move s: Server) needs { std.sys.Net } {
-    let Server { clients, backends, .. } = move s
+    let Server { clients, backends, auth_jobs, cancel_jobs, .. } = move s
+    std.sync.Sink.release(move auth_jobs)
+    std.sync.Sink.release(move cancel_jobs)
     for c in move clients {
         consume_client_conn(move c)
     }
@@ -73,6 +75,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
     std.sys.Random,
     std.sys.Stdio,
     std.sys.Signals,
+    std.tasks.Tasks,
 } {
     let poll_opt: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
@@ -221,6 +224,27 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         Vec.new<u8>()
     }
     let pool_state = bloodpool.pool.PoolState.new(cfg.max_server_conns, cfg.pool_size, cfg.wait_timeout_ms, cfg.idle_timeout_ms)
+    let waker_opt: Option<std.sys.Waker> = try {
+        .Some(poll.waker(std.sys.Token { raw: WORKER_TOKEN })?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(worker_waker) = waker_opt else {
+        if metrics_active {
+            close_fd(metrics_fd)
+        }
+        std.sys.Signals.close(move sigs) ?? ()
+        close_fd(listener_fd)
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("[bloodpool error] could not open worker waker")
+        return 1
+    }
+    let auth_jobs_ch = std.sync.Channel.new<AuthQueryJob>(64)
+    let auth_results_ch = std.sync.Channel.new<AuthQueryResult>(256)
+    let cancel_jobs_ch = std.sync.Channel.new<CancelJob>(64)
+    let cancel_results_ch = std.sync.Channel.new<CancelResult>(256)
+    let auth_jobs_sink = auth_jobs_ch.sink()
+    let cancel_jobs_sink = cancel_jobs_ch.sink()
     let s = Server {
         cfg: cfg,
         poll: poll,
@@ -233,10 +257,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         backends: Vec.new<BackendConn>(),
         client_slots: FdSlots.new(),
         backend_slots: FdSlots.new(),
-        shutting_down: false,
-        shutdown_deadline_ms: 0,
-        exit_now: false,
-        paused: false,
+        lifecycle: bloodpool.lifecycle.ServerState.initial(),
         metrics_fd: metrics_fd,
         metrics_active: metrics_active,
         synth_counter: 0,
@@ -245,96 +266,123 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         client_tls_key_pem: client_key_pem,
         upstream_tls_ca_pem: upstream_ca_pem,
         read_scratch: std.bytes.Bytes.with_capacity(READ_CHUNK),
+        auth_jobs: auth_jobs_sink,
+        cancel_jobs: cancel_jobs_sink,
     }
     log_event(s, .Info, "listening port=${s.cfg.listen_port} upstream_port=${s.cfg.upstream_port} pool_size=${s.cfg.pool_size} max_client_conn=${s.cfg.max_client_conn} max_server_conns=${s.cfg.max_server_conns}")
     let ready = Vec.with_capacity(std.sys.Poll.batch_capacity())
-    let exit_code: u8 = 0
-    let now = now_ms()
-    let last_timers_ms = 0
-    loop {
-        if s.shutting_down || now - last_timers_ms >= 10 {
-            run_timers(mut s, now)
-            last_timers_ms = now
-        }
-        while s.pool.waiters.len() > 0 {
-            let waiters_before = s.pool.waiters.len()
-            advance_waiters(mut s, now)
-            if s.pool.waiters.len() >= waiters_before {
-                break
-            }
-        }
-        if s.exit_now {
-            break
-        }
-        if s.shutting_down && s.clients.len() == 0 && s.backends.len() == 0 {
-            break
-        }
-        let failed: Option<std.sys.IoError> = try {
-            let _ = std.sys.Poll.wait(mut s.poll, mut ready, Option.Some(POLL_TIMEOUT_NS))?
+    let exit_code: u8 = scope {
+        let auth_worker_1 = fork { run_auth_worker(auth_jobs_ch, auth_results_ch, worker_waker) }
+        let auth_worker_2 = fork { run_auth_worker(auth_jobs_ch, auth_results_ch, worker_waker) }
+        let cancel_worker_task = fork { run_cancel_worker(cancel_jobs_ch, cancel_results_ch, worker_waker) }
+        let code: u8 = 0
+        let now = now_ms()
+        let last_timers_ms = 0
+        loop {
             now = now_ms()
-            for i in 0..ready.len() {
-                let ev = ready[i]
-                let raw = ev.token.raw
-                let ev_now = now
-                if raw == LISTENER_TOKEN {
-                    accept_all(mut s, ev_now)
-                } else if raw == METRICS_TOKEN {
-                    accept_metrics(mut s)
-                } else if raw == SIGNAL_TOKEN {
-                    loop {
-                        let sig: Option<std.sys.Signal> = try {
-                            std.sys.Signals.try_recv(sigs)?
-                        } catch {
-                            _ => .None,
-                        }
-                        match sig {
-                            .None => break,
-                            .Some(sv) => {
-                                match sv {
-                                    .Hup => reload_config(mut s, config_path),
-                                    .Term => start_shutdown(mut s, ev_now, "SIGTERM"),
-                                    .Int => start_shutdown(mut s, ev_now, "SIGINT"),
-                                    _ => log_event(s, .Info, "ignoring unsupported signal"),
-                                }
-                            },
-                        }
-                    }
-                } else if (raw & BACKEND_TAG) != 0 {
-                    let fd = (raw & 0xffff_ffff).to_i32() - 1
-                    let bi = backend_index_by_fd(s, fd)
-                    match bi {
-                        .Some(idx) => on_backend_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
-                        .None => {},
-                    }
-                } else {
-                    let fd = ((raw - CLIENT_TOKEN_BASE) & 0xffff_ffff).to_i32() - 1
-                    let ci = client_index_by_fd(s, fd)
-                    match ci {
-                        .Some(idx) => on_client_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
-                        .None => {},
-                    }
-                }
+            drain_worker_results(mut s, auth_results_ch, cancel_results_ch, now)
+            if s.lifecycle.shutting_down() || now - last_timers_ms >= 10 {
+                run_timers(mut s, now)
+                last_timers_ms = now
             }
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        match failed {
-            .Some(err) => {
-                let _ = err
-                log_event(s, .Error, "poll wait failed")
-                exit_code = 1
-                break
-            },
-            .None => {
-                if s.exit_now {
+            while s.pool.waiters.len() > 0 {
+                let waiters_before = s.pool.waiters.len()
+                advance_waiters(mut s, now)
+                if s.pool.waiters.len() >= waiters_before {
                     break
                 }
-            },
+            }
+            if s.lifecycle.exiting() {
+                break
+            }
+            if s.lifecycle.shutting_down() && s.clients.len() == 0 && s.backends.len() == 0 {
+                let step = bloodpool.lifecycle.transition_server(s.lifecycle, bloodpool.lifecycle.ServerEvent.Drained)
+                apply_server_step(mut s, step, now)
+                if s.lifecycle.exiting() {
+                    break
+                }
+            }
+            let failed: Option<std.sys.IoError> = try {
+                let _ = std.sys.Poll.wait(mut s.poll, mut ready, Option.Some(POLL_TIMEOUT_NS))?
+                now = now_ms()
+                for i in 0..ready.len() {
+                    let ev = ready[i]
+                    let raw = ev.token.raw
+                    let ev_now = now
+                    if raw == WORKER_TOKEN {
+                        drain_worker_results(mut s, auth_results_ch, cancel_results_ch, ev_now)
+                    } else if raw == LISTENER_TOKEN {
+                        accept_all(mut s, ev_now)
+                    } else if raw == METRICS_TOKEN {
+                        accept_metrics(mut s)
+                    } else if raw == SIGNAL_TOKEN {
+                        loop {
+                            let sig: Option<std.sys.Signal> = try {
+                                std.sys.Signals.try_recv(sigs)?
+                            } catch {
+                                _ => .None,
+                            }
+                            match sig {
+                                .None => break,
+                                .Some(sv) => {
+                                    match sv {
+                                        .Hup => reload_config(mut s, config_path),
+                                        .Term => start_shutdown(mut s, ev_now, "SIGTERM"),
+                                        .Int => start_shutdown(mut s, ev_now, "SIGINT"),
+                                        _ => log_event(s, .Info, "ignoring unsupported signal"),
+                                    }
+                                },
+                            }
+                        }
+                    } else if (raw & BACKEND_TAG) != 0 {
+                        let fd = (raw & 0xffff_ffff).to_i32() - 1
+                        let bi = backend_index_by_fd(s, fd)
+                        match bi {
+                            .Some(idx) => on_backend_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
+                            .None => {},
+                        }
+                    } else {
+                        let fd = ((raw - CLIENT_TOKEN_BASE) & 0xffff_ffff).to_i32() - 1
+                        let ci = client_index_by_fd(s, fd)
+                        match ci {
+                            .Some(idx) => on_client_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
+                            .None => {},
+                        }
+                    }
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            match failed {
+                .Some(err) => {
+                    let _ = err
+                    log_event(s, .Error, "poll wait failed")
+                    code = 1
+                    break
+                },
+                .None => {
+                    if s.lifecycle.exiting() {
+                        break
+                    }
+                },
+            }
         }
+        let _ = s.auth_jobs.send(stop_auth_job())
+        let _ = s.auth_jobs.send(stop_auth_job())
+        let _ = s.cancel_jobs.send(stop_cancel_job())
+        let _ = std.tasks.Task.join_ok(move auth_worker_1)
+        let _ = std.tasks.Task.join_ok(move auth_worker_2)
+        let _ = std.tasks.Task.join_ok(move cancel_worker_task)
+        code
     }
+    std.sys.Waker.release(move worker_waker)
     cleanup_server(mut s)
     consume_server(move s)
+    std.sync.Channel.release(move auth_jobs_ch)
+    std.sync.Channel.release(move auth_results_ch)
+    std.sync.Channel.release(move cancel_jobs_ch)
+    std.sync.Channel.release(move cancel_results_ch)
     std.sys.Signals.close(move sigs) ?? ()
     exit_code
 }

@@ -3,7 +3,7 @@ namespace bloodpool.server
 fn metrics_body(s: Server) -> str {
     let clients = s.clients.len()
     let backends = s.backends.len()
-    let paused: u64 = if s.paused { 1 } else { 0 }
+    let paused: u64 = if s.lifecycle.paused() { 1 } else { 0 }
     "# HELP bloodpool_clients_active Active client connections\n# TYPE bloodpool_clients_active gauge\nbloodpool_clients_active ${clients}\n# HELP bloodpool_backends_active Active upstream backend connections\n# TYPE bloodpool_backends_active gauge\nbloodpool_backends_active ${backends}\n# HELP bloodpool_paused Whether the pool is paused\n# TYPE bloodpool_paused gauge\nbloodpool_paused ${paused}\n"
 }
 

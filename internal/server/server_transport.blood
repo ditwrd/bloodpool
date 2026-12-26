@@ -232,7 +232,7 @@ fn read_backend_some(mut s: Server, bi: u64, mut into: std.bytes.Bytes, max_byte
     read_backend_conn_some(mut s.backends[bi], mut into, max_bytes)
 }
 
-fn start_client_tls(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.sys.Random } {
+fn start_client_tls(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
     let seed_opt = random_seed32()
     let .Some(seed) = seed_opt else {
         return false
@@ -260,7 +260,7 @@ fn start_client_tls(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.sys
     s.clients[ci].tls.active = true
     s.clients[ci].tls.put_handshake(Option.Some(hs))
     s.clients[ci].tls.pending_write = pw
-    s.clients[ci].phase = ClientPhase.Tls
+    let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.TlsRequested)
     true
 }
 
@@ -290,7 +290,7 @@ fn start_upstream_tls(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.s
     s.backends[bi].tls.active = true
     s.backends[bi].tls.put_handshake(Option.Some(hs))
     s.backends[bi].tls.pending_write = pw
-    s.backends[bi].upstream.phase = bloodpool.upstream.Phase.TlsHandshake
+    s.backends[bi].upstream.begin_tls_handshake()
     true
 }
 
@@ -323,7 +323,7 @@ fn advance_client_tls_handshake(mut s: Server, ci: u64, now: u64) needs { std.sy
                     let pw = tls.io.Stream.wants_write(stream)
                     s.clients[ci].tls.put_stream(Option.Some(stream))
                     s.clients[ci].tls.pending_write = pw
-                    s.clients[ci].phase = ClientPhase.Startup
+                    let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.TlsEstablished)
                     update_client_watch(mut s, ci)
                     log_event(s, .Debug, "client TLS established id=${s.clients[ci].id}")
                     process_client_startup(mut s, ci, now)
@@ -349,7 +349,7 @@ fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, s
             let backend_id = s.backends[bi].id
             s.backends[bi].fd = -1
             s.backends[bi].tls.pending_write = false
-            handle_control_failure(mut s, backend_id, bloodpool.upstream.Phase.TlsHandshake, now)
+            handle_control_failure(mut s, backend_id, bloodpool.lifecycle.BackendPhase.TlsHandshake, now)
         },
         .Ok(drive) => {
             match drive {
@@ -376,11 +376,7 @@ fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, s
 fn begin_backend_transport(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     set_tcp_nodelay(s.backends[bi].fd)
     if s.cfg.upstream_tls_mode != "disable" {
-        s.backends[bi].upstream.phase = bloodpool.upstream.Phase.TlsRequest
-        s.backends[bi].upstream.inbox.clear()
-        s.backends[bi].upstream.outbox.clear()
-        s.backends[bi].upstream.deadline_ms = std.u64.saturating_add(now, s.backends[bi].upstream.timeout_ms)
-        s.backends[bi].upstream.outbox.push_bytes(bloodpool.protocol.ssl_request())
+        s.backends[bi].upstream.begin_tls_request(now)
         let _ = flush_backend(mut s, bi)
         update_backend_watch(mut s, bi)
         log_event(s, .Debug, "backend SSLRequest sent backend_id=${s.backends[bi].id}")

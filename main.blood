@@ -70,5 +70,7 @@ pub fn main() -> u8 needs {
             return 2
         },
     }
-    bloodpool.server.serve(move cfg, path)
+    provide { std.tasks.PoolTasks } {
+        bloodpool.server.serve(move cfg, path)
+    }
 }

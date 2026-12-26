@@ -177,8 +177,8 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
     let backend_id = s.backends[idx].id
     s.backends[idx].owner_client = 0
     let needs_reset = s.backends[idx].needs_reset
-    if clean && !s.shutting_down && !needs_reset {
-        if !s.pool.release_clean_idle(backend_id, s.shutting_down, now) {
+    if clean && !s.lifecycle.shutting_down() && !needs_reset {
+        if !s.pool.release_clean_idle(backend_id, s.lifecycle.shutting_down(), now) {
             close_backend_conn(mut s, backend_id)
             return
         }
@@ -187,7 +187,7 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
         update_backend_watch(mut s, idx)
         return
     }
-    let outcome = s.pool.begin_release(backend_id, clean, s.shutting_down, now)
+    let outcome = s.pool.begin_release(backend_id, clean, s.lifecycle.shutting_down(), now)
     match outcome {
         .CloseBackend { backend_id: closed_id } => {
             close_backend_conn(mut s, closed_id)
@@ -198,7 +198,7 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
                 return
             }
             if !needs_reset {
-                if !s.pool.release_idle(reset_id, s.shutting_down, now) {
+                if !s.pool.release_idle(reset_id, s.lifecycle.shutting_down(), now) {
                     close_backend_conn(mut s, reset_id)
                     return
                 }
@@ -240,7 +240,7 @@ fn remove_cancel_if_registered(mut s: Server, c: Client) {
 
 fn send_client_error_best_effort(mut c: Client, msg: Vec<u8>) needs { std.sys.Net } {
     if c.tls.active {
-        if c.phase == ClientPhase.Tls {
+        if c.phase == bloodpool.lifecycle.ClientPhase.Tls {
             return
         }
         let st_opt = c.tls.take_stream()
@@ -272,9 +272,9 @@ pub fn close_client_detached(
     remove_cancel_if_registered(mut s, c)
     let clean = bloodpool.pool.RelayState.is_clean(c.relay_state) && !force_discard
     let _ = s.pool.remove_waiter(c.id)
-    if c.phase == ClientPhase.Waiting {
+    if c.phase == bloodpool.lifecycle.ClientPhase.Waiting {
         cancel_pending_backends(mut s, c.id)
-    } else if c.phase == ClientPhase.Active {
+    } else if bloodpool.lifecycle.ClientPhase.is_serving(c.phase) {
         match c.backend_id {
             .Some(bid) => release_backend(mut s, bid, clean, now),
             .None => cancel_pending_backends(mut s, c.id),

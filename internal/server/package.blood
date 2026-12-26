@@ -1,0 +1,18 @@
+Package {
+    name: "bloodpool.server"
+    ffi: Ffi {}
+    caps: [.Fs, .Net, .Process, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodpool.config", caps: [] }
+        Dep { name: "bloodpool.lifecycle", caps: [] }
+        Dep { name: "bloodpool.wire", caps: [] }
+        Dep { name: "bloodpool.scram", caps: [.Random] }
+        Dep { name: "bloodpool.pool", caps: [] }
+        Dep { name: "bloodpool.upstream", caps: [.Random] }
+        Dep { name: "bloodpool.relay", caps: [.Random] }
+        Dep { name: "bloodpool.authquery", caps: [.Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

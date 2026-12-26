@@ -13,15 +13,6 @@ priv const POLL_TIMEOUT_NS: u64 = 20_000_000
 priv const DUMMY_PASSWORD: str = "not-a-configured-user-password"
 
 @derive(Copy, Eq, Show)
-pub enum ClientPhase {
-    Startup,
-    Tls,
-    Password,
-    Waiting,
-    Active,
-}
-
-@derive(Copy, Eq, Show)
 pub enum Step {
     Moved { n: u64 }
     Blocked
@@ -62,7 +53,7 @@ pub fn TlsState.new() -> TlsState {
 pub struct Client {
     pub id: u64,
     pub fd: i32,
-    pub phase: ClientPhase,
+    pub phase: bloodpool.lifecycle.ClientPhase,
     pub deadline_ms: u64,
     pub startup_buf: std.bytes.Bytes,
     pub frame_buf: std.bytes.Bytes,
@@ -172,10 +163,7 @@ pub struct Server {
     pub backends: Vec<BackendConn>,
     pub client_slots: FdSlots,
     pub backend_slots: FdSlots,
-    pub shutting_down: bool,
-    pub shutdown_deadline_ms: u64,
-    pub exit_now: bool,
-    pub paused: bool,
+    pub lifecycle: bloodpool.lifecycle.ServerState,
     pub metrics_fd: i32,
     pub metrics_active: bool,
     pub synth_counter: u64,
@@ -184,6 +172,8 @@ pub struct Server {
     pub client_tls_key_pem: Vec<u8>,
     pub upstream_tls_ca_pem: Vec<u8>,
     pub read_scratch: std.bytes.Bytes,
+    pub auth_jobs: std.sync.Sink<AuthQueryJob>,
+    pub cancel_jobs: std.sync.Sink<CancelJob>,
 }
 
 priv fn take_client_at(mut s: Server, i: u64) -> Option<Client> {
@@ -240,7 +230,7 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u6
     Client {
         id: fd.to_u64(),
         fd: fd,
-        phase: ClientPhase.Startup,
+        phase: bloodpool.lifecycle.ClientPhase.Startup,
         deadline_ms: std.u64.saturating_add(now, connect_timeout_ms),
         startup_buf: std.bytes.Bytes.with_capacity(256),
         frame_buf: std.bytes.Bytes.with_capacity(64),

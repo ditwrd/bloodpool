@@ -37,8 +37,9 @@ Bloodpool also supports prepared-statement tracking in transaction mode. A prepa
 ### Authentication and TLS
 
 - Client login methods are `auth_type = "cleartext" | "md5" | "scram-sha-256" | "trust"`.
-- `auth_query` mode uses a dedicated `auth_user` and `auth_password` lookup against PostgreSQL.
+- `auth_query` mode uses a dedicated `auth_user` and `auth_password` lookup against PostgreSQL. The blocking lookup runs on a worker thread so other clients keep moving through the event loop.
 - Upstream authentication uses trust, a cleartext password, or SCRAM-SHA-256 (RFC 5802/7677, without channel binding).
+- Client and backend state transitions are explicit in `internal/lifecycle`, with effectful handlers emitting transition plans and effects.
 - Client TLS modes are `disable`, `allow`, `prefer`, and `require`. A certificate and key file can be set for TLS.
 - Upstream TLS modes are `disable`, `require`, `verify-ca`, and `verify-full`. Bloodpool can match the certificate against a certificate authority and the server name.
 
@@ -47,14 +48,15 @@ Bloodpool also supports prepared-statement tracking in transaction mode. A prepa
 - The admin database is set by `admin_db` and `admin_users`. It provides `SHOW POOLS`, `PAUSE`, and `RESUME`.
 - The Prometheus HTTP endpoint on `metrics_host:metrics_port` exposes `bloodpool_clients_active`, `bloodpool_backends_active`, and `bloodpool_paused`.
 - `SIGHUP` reloads user credentials, `auth_query` credentials, the admin allow-list, and the log level.
-- Graceful `SIGTERM` and `SIGINT` shutdown uses a bounded grace period.
+- Upstream cancel requests are forwarded by a dedicated worker thread; the main epoll loop only routes the synthetic cancel key and discards the affected backend.
+- Graceful `SIGTERM` and `SIGINT` shutdown uses a bounded grace period. Workers receive stop jobs and join before listener cleanup.
 - Stderr logs use level filtering. Bloodpool does not log passwords, SQL text, or authentication payloads.
 
 ### Not supported
 
 - Hostnames, DNS, IPv6, non-loopback listener or upstream addresses, and Unix sockets.
 - GSS encryption, SCRAM channel binding, PAM or certificate client authentication, the replication protocol, and CopyBoth (`W`) streaming.
-- Daemonization, multi-process or multi-threaded execution, and hot reload of listener, TLS, or pool size.
+- Daemonization, multi-process execution, and hot reload of listener, TLS, or pool size. Bloodpool itself is one multithreaded process: one epoll loop plus worker threads for blocking auth lookups and cancel forwarding.
 - Production hardening and auditing.
 
 ## Feature parity matrix
@@ -160,35 +162,35 @@ Stop the pooler with `Ctrl-C` or `SIGTERM`. The example configuration contains t
 ## Project structure
 
 ```text
+workspace.blood         workspace members: root package plus internal/* packages
+main.blood              CLI and startup
+internal/
+  authquery/            auth_query lookup and protocol exchange
+  config/               TOML configuration parser and validation
+  lifecycle/            pure explicit client/backend/server transition state machines
+  pool/                 pool state, waiters, reset lifecycle, cancel routing
+  relay/                bounded bidirectional relay and reuse tests
+  scram/                SCRAM-SHA-256 server/client helpers
+  upstream/             nonblocking upstream connect/startup/auth/TLS
+  wire/                 wire framing/startup messages and prepared-statement cache
+  server/
+    server.blood        serve loop, worker pool wiring, reload, shutdown, fd dispatch
+    server_state.blood  shared connection/server state, TLS storage, fd slot map
+    server_io.blood     nonblocking socket reads/writes and timing helpers
+    server_transport.blood TLS handshake/stream transport and TLS state methods
+    server_watch.blood  poll registration, owner lookup, event logging
+    server_connection.blood flush, close, and disconnect lifecycle
+    server_auth.blood   startup/auth handshake and async auth_query completion
+    server_backend.blood backend acquisition, connection, release, and failures
+    server_client.blood active client relay and admin command handling
+    server_lifecycle.blood accept, listener, signals, timers, shutdown
+    server_metrics.blood Prometheus metrics endpoint
+    server_workers.blood auth_query and cancel-forwarding worker threads
 scripts/
   parity_probe.py       weighted feature-parity probe against real PostgreSQL
   compare-poolers.sh    objective benchmark against direct, PgBouncer, PgDog, Pgpool-II, Odyssey
   integration-test.sh   end-to-end PostgreSQL integration suite
   bench.sh              direct/pooled pgbench smoke benchmark
-authquery.blood         auth_query lookup
-config.blood            TOML configuration
-config_tests.blood
-main.blood              CLI and startup
-pool.blood              pool state, waiters, reset lifecycle, cancel routing
-pool_tests.blood
-prepared.blood          prepared-statement tracking/rewrite
-protocol.blood          wire framing/startup messages
-protocol_tests.blood
-relay.blood             bounded bidirectional relay and reuse tests
-scram.blood             SCRAM-SHA-256 server/client helpers
-scram_tests.blood
-server.blood            serve loop, reload, shutdown, fd dispatch
-server_state.blood      shared connection/server state, TLS storage, fd slot map
-server_io.blood         nonblocking socket reads/writes and timing helpers
-server_transport.blood  TLS handshake/stream transport and TLS state methods
-server_watch.blood      poll registration, owner lookup, event logging
-server_connection.blood flush, close, and disconnect lifecycle
-server_auth.blood       startup/auth handshake and client waiting state
-server_backend.blood    backend acquisition, connection, release, and failures
-server_client.blood     active client relay and admin command handling
-server_lifecycle.blood  accept, listener, signals, and timers
-server_metrics.blood    Prometheus metrics endpoint
-upstream.blood          nonblocking upstream connect/startup/auth/TLS
 ```
 
 The client-to-upstream path:

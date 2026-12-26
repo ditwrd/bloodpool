@@ -1,0 +1,10 @@
+Package {
+    name: "bloodpool.upstream"
+    caps: [.Random]
+    deps: [
+        Dep { name: "bloodpool.wire", caps: [] }
+        Dep { name: "bloodpool.lifecycle", caps: [] }
+        Dep { name: "bloodpool.scram", caps: [.Random] }
+        Dep { name: "bloodpool.pool", caps: [] }
+    ]
+}

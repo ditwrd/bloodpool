@@ -8,18 +8,6 @@ pub const PARAM_MAX_BYTES: u64 = 65536
 pub const PARAM_MAX_VALUE_BYTES: u64 = 8192
 
 @derive(Copy, Eq, Show)
-pub enum Phase {
-    Connecting,
-    TlsRequest,
-    TlsHandshake,
-    Startup,
-    Probe,
-    Reset,
-    Idle,
-    Active
-}
-
-@derive(Copy, Eq, Show)
 pub enum AuthStep {
     WaitInitial,
     WaitCleartextOk,
@@ -189,7 +177,7 @@ pub struct Upstream {
     pub application_name: str,
     pub client_encoding: Option<str>,
     priv password: str,
-    pub phase: Phase,
+    pub phase: bloodpool.lifecycle.BackendPhase,
     pub auth_step: AuthStep,
     pub scram_client: bloodpool.scram.ScramClient,
     pub scram_started: bool,
@@ -228,7 +216,7 @@ pub fn Upstream.new(
         application_name: application_name.clone(),
         client_encoding: client_encoding.clone(),
         password: password.clone(),
-        phase: Phase.Connecting,
+        phase: bloodpool.lifecycle.BackendPhase.Connecting,
         auth_step: AuthStep.WaitInitial,
         scram_client: bloodpool.scram.ScramClient.with_nonce("", ""),
         scram_started: false,
@@ -259,7 +247,7 @@ pub fn Upstream.placeholder() -> Upstream {
         application_name: "",
         client_encoding: Option<str>.None,
         password: "",
-        phase: Phase.Connecting,
+        phase: bloodpool.lifecycle.BackendPhase.Connecting,
         auth_step: AuthStep.WaitInitial,
         scram_client: bloodpool.scram.ScramClient.with_nonce("", ""),
         scram_started: false,
@@ -277,7 +265,7 @@ pub fn Upstream.placeholder() -> Upstream {
 }
 
 pub fn Upstream.begin_startup(mut u: Upstream, now_ms: u64) {
-    u.phase = Phase.Startup
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.StartupRequested)
     u.auth_step = AuthStep.WaitInitial
     u.scram_started = false
     u.cleared_sent = false
@@ -293,7 +281,7 @@ pub fn Upstream.begin_startup(mut u: Upstream, now_ms: u64) {
 }
 
 pub fn Upstream.begin_probe(mut u: Upstream, now_ms: u64) {
-    u.phase = Phase.Probe
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.ProbeRequested)
     u.inbox.clear()
     u.outbox.clear()
     u.deadline_ms = now_ms + u.timeout_ms
@@ -301,7 +289,7 @@ pub fn Upstream.begin_probe(mut u: Upstream, now_ms: u64) {
 }
 
 pub fn Upstream.begin_reset(mut u: Upstream, now_ms: u64) {
-    u.phase = Phase.Reset
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.ResetRequested)
     u.inbox.clear()
     u.outbox.clear()
     u.deadline_ms = now_ms + u.timeout_ms
@@ -309,17 +297,30 @@ pub fn Upstream.begin_reset(mut u: Upstream, now_ms: u64) {
 }
 
 pub fn Upstream.enter_idle(mut u: Upstream) {
-    u.phase = Phase.Idle
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.IdleEntered)
     u.deadline_ms = 0
     u.inbox.clear()
     u.outbox.clear()
 }
 
 pub fn Upstream.enter_active(mut u: Upstream) {
-    u.phase = Phase.Active
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.ActiveEntered)
     u.deadline_ms = 0
     u.inbox.clear()
     u.outbox.clear()
+}
+
+pub fn Upstream.begin_tls_request(mut u: Upstream, now_ms: u64) {
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.TlsRequested)
+    u.inbox.clear()
+    u.outbox.clear()
+    u.deadline_ms = std.u64.saturating_add(now_ms, u.timeout_ms)
+    let msg = bloodpool.protocol.ssl_request()
+    u.outbox.push_bytes(msg)
+}
+
+pub fn Upstream.begin_tls_handshake(mut u: Upstream) {
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.TlsHandshakeStarted)
 }
 
 pub fn Upstream.push_param_messages(mut u: Upstream, mut out: std.bytes.Bytes) {
@@ -487,7 +488,7 @@ priv fn handle_startup_frame(mut u: Upstream, tag: u8, payload: [u8], now_ms: u6
 }
 
 pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> ControlEvent needs { std.sys.Random } {
-    if u.phase == Phase.Connecting || u.phase == Phase.TlsRequest || u.phase == Phase.TlsHandshake || u.phase == Phase.Idle || u.phase == Phase.Active {
+    if u.phase == bloodpool.lifecycle.BackendPhase.Connecting || u.phase == bloodpool.lifecycle.BackendPhase.TlsRequest || u.phase == bloodpool.lifecycle.BackendPhase.TlsHandshake || u.phase == bloodpool.lifecycle.BackendPhase.Idle || u.phase == bloodpool.lifecycle.BackendPhase.Active {
         return .Fatal
     }
     if data.len() > CONTROL_MAX_INBOX {
@@ -516,7 +517,7 @@ pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> Contro
             return .None
         }
         let phase = u.phase
-        if phase == Phase.Startup {
+        if phase == bloodpool.lifecycle.BackendPhase.Startup {
             let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
             for i in 0..payload_len {
                 payload.push(view[5 + i])
@@ -532,7 +533,7 @@ pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> Contro
                 }
                 return event
             }
-        } else if phase == Phase.Probe {
+        } else if phase == bloodpool.lifecycle.BackendPhase.Probe {
             if tag == 'Z' {
                 let ready = payload_len == 1 && view[5] == 'I'
                 u.inbox.consume(total)
@@ -560,7 +561,7 @@ pub fn Upstream.feed_control(mut u: Upstream, data: [u8], now_ms: u64) -> Contro
             } else {
                 return .ProbeFailed
             }
-        } else if phase == Phase.Reset {
+        } else if phase == bloodpool.lifecycle.BackendPhase.Reset {
             if tag == 'Z' {
                 let ready = payload_len == 1 && view[5] == 'I'
                 u.inbox.consume(total)

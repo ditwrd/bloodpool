@@ -80,6 +80,105 @@ fn md5_password_response(password: str, username: str, salt: [u8]) -> str {
     "md5${outer_hex}"
 }
 
+fn move_startup_leftover(mut s: Server, ci: u64) {
+    if s.clients[ci].startup_buf.len() > 0 {
+        let leftover = s.clients[ci].startup_buf.view_of()
+        for j in 0..leftover.len() {
+            s.clients[ci].frame_buf.push_byte(leftover[j])
+        }
+        s.clients[ci].startup_buf.clear()
+    }
+}
+
+fn finish_startup_with_user(
+    mut s: Server,
+    ci: u64,
+    move u: bloodpool.config.UserConfig,
+    now: u64,
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let db = s.clients[ci].database.clone()
+    let route_id = s.clients[ci].route_id
+    let backend_user: str = if route_id == 0 {
+        u.name.clone()
+    } else if s.cfg.databases[route_id - 1].user.len() > 0 {
+        s.cfg.databases[route_id - 1].user.clone()
+    } else {
+        u.name.clone()
+    }
+    let backend_password: str = if route_id == 0 {
+        u.password.clone()
+    } else if s.cfg.databases[route_id - 1].user.len() > 0 {
+        s.cfg.databases[route_id - 1].password.clone()
+    } else {
+        u.password.clone()
+    }
+    let backend_database: str = if route_id == 0 {
+        db.clone()
+    } else if s.cfg.databases[route_id - 1].upstream_database.len() > 0 {
+        s.cfg.databases[route_id - 1].upstream_database.clone()
+    } else {
+        db.clone()
+    }
+    s.clients[ci].user_name = u.name
+    s.clients[ci].backend_user = backend_user
+    s.clients[ci].backend_database = backend_database
+    s.clients[ci].expected_password = u.password
+    s.clients[ci].user_password = backend_password
+    s.clients[ci].scram_active = false
+    s.clients[ci].md5_salt = [0u8; 4]
+    if s.cfg.auth_type == "trust" {
+        complete_client_auth(mut s, ci, now)
+        if log_enabled(s, .Debug) {
+            log_event(s, .Debug, "trust authentication accepted fd=${s.clients[ci].fd}")
+        }
+        return
+    }
+    let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.PasswordRequired)
+    s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+    if s.cfg.auth_type == "md5" {
+        let salt_opt = random_bytes_count(4)
+        let .Some(salt_raw) = salt_opt else {
+            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+            return
+        }
+        let salt: [u8; 4] = [salt_raw[0], salt_raw[1], salt_raw[2], salt_raw[3]]
+        s.clients[ci].md5_salt = salt
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_md5(salt))
+    } else if s.cfg.auth_type == "scram-sha-256" {
+        s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl())
+    } else {
+        bloodpool.protocol.push_auth_cleartext(mut s.clients[ci].outbox)
+    }
+    let _ = flush_client(mut s, ci)
+    update_client_watch(mut s, ci)
+    if log_enabled(s, .Debug) {
+        log_event(s, .Debug, "client awaiting ${s.cfg.auth_type} authentication fd=${s.clients[ci].fd}")
+    }
+}
+
+pub fn on_auth_query_result(
+    mut s: Server,
+    result: AuthQueryResult,
+    now: u64,
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    let ci_opt = client_index(s, result.client_id)
+    let .Some(ci) = ci_opt else {
+        return
+    }
+    if s.clients[ci].phase != bloodpool.lifecycle.ClientPhase.AuthQuery {
+        return
+    }
+    let .Some(password) = result.password else {
+        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+        return
+    }
+    let u = bloodpool.config.UserConfig {
+        name: s.clients[ci].user_name.clone(),
+        password: password.clone(),
+    }
+    finish_startup_with_user(mut s, ci, move u, now)
+}
+
 fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
     temp.clear()
@@ -186,104 +285,57 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                             .Some(idx) => bloodpool.config.database_upstream_port(s.cfg, idx),
                             .None => s.cfg.upstream_port,
                         }
-                        let found: Option<bloodpool.config.UserConfig> = match bloodpool.config.find_user(s.cfg, user) {
-                            .Some(u) => .Some(u),
-                            .None => {
-                                if s.cfg.auth_query.len() > 0 {
-                                    match bloodpool.authquery.lookup_password(s.cfg, user, "postgres", auth_port, now) {
-                                        .Some(password) => .Some(bloodpool.config.UserConfig {
-                                            name: user.clone(),
-                                            password: password,
-                                        }),
-                                        .None => .None,
-                                    }
-                                } else {
-                                    .None
-                                }
-                            },
+                        let app_name: str = match app_opt {
+                            .Some(name) => name,
+                            .None => "bloodpool",
                         }
-                        match found {
-                            .None => {
-                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
-                                return
-                            },
+                        let route_id: u64 = match bloodpool.config.find_database_index(s.cfg, candidate_db) {
+                            .Some(idx) => idx + 1,
+                            .None => 0,
+                        }
+                        match bloodpool.config.find_user(s.cfg, user) {
                             .Some(u) => {
-                                let db = candidate_db
-                                let app_name: str = match app_opt {
-                                    .Some(name) => name,
-                                    .None => "bloodpool",
-                                }
-                                let route_id: u64 = match bloodpool.config.find_database_index(s.cfg, db) {
-                                    .Some(idx) => idx + 1,
-                                    .None => 0,
-                                }
-                                let backend_user: str = if route_id == 0 {
-                                    u.name.clone()
-                                } else if s.cfg.databases[route_id - 1].user.len() > 0 {
-                                    s.cfg.databases[route_id - 1].user.clone()
-                                } else {
-                                    u.name.clone()
-                                }
-                                let backend_password: str = if route_id == 0 {
-                                    u.password.clone()
-                                } else if s.cfg.databases[route_id - 1].user.len() > 0 {
-                                    s.cfg.databases[route_id - 1].password.clone()
-                                } else {
-                                    u.password.clone()
-                                }
-                                let backend_database: str = if route_id == 0 {
-                                    db.clone()
-                                } else if s.cfg.databases[route_id - 1].upstream_database.len() > 0 {
-                                    s.cfg.databases[route_id - 1].upstream_database.clone()
-                                } else {
-                                    db.clone()
-                                }
-                                s.clients[ci].user_name = u.name
-                                s.clients[ci].database = db
-                                s.clients[ci].backend_user = backend_user
-                                s.clients[ci].backend_database = backend_database
-                                s.clients[ci].route_id = route_id
+                                s.clients[ci].database = candidate_db
                                 s.clients[ci].application_name = app_name
                                 s.clients[ci].client_encoding = enc_opt
-                                s.clients[ci].expected_password = u.password
-                                s.clients[ci].user_password = backend_password
-                                s.clients[ci].scram_active = false
-                                s.clients[ci].md5_salt = [0u8; 4]
-                                if s.clients[ci].startup_buf.len() > 0 {
-                                    let leftover = s.clients[ci].startup_buf.view_of()
-                                    for j in 0..leftover.len() {
-                                        s.clients[ci].frame_buf.push_byte(leftover[j])
+                                s.clients[ci].route_id = route_id
+                                move_startup_leftover(mut s, ci)
+                                finish_startup_with_user(mut s, ci, move u, now)
+                            },
+                            .None => {
+                                if s.cfg.auth_query.len() > 0 {
+                                    let job_user = user.clone()
+                                    s.clients[ci].user_name = user.clone()
+                                    s.clients[ci].database = candidate_db.clone()
+                                    s.clients[ci].application_name = app_name
+                                    s.clients[ci].client_encoding = enc_opt
+                                    s.clients[ci].route_id = route_id
+                                    move_startup_leftover(mut s, ci)
+                                    let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthQueryStarted)
+                                    s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                                    let job = AuthQueryJob {
+                                        stop: false,
+                                        client_id: s.clients[ci].id,
+                                        username: job_user,
+                                        database: "postgres",
+                                        auth_query: s.cfg.auth_query.clone(),
+                                        auth_user: s.cfg.auth_user.clone(),
+                                        auth_password: s.cfg.auth_password.clone(),
+                                        upstream_port: auth_port,
+                                        connect_timeout_ms: s.cfg.connect_timeout_ms,
+                                        now: now,
                                     }
-                                    s.clients[ci].startup_buf.clear()
-                                }
-                                if s.cfg.auth_type == "trust" {
-                                    complete_client_auth(mut s, ci, now)
-                                    if log_enabled(s, .Debug) {
-                                        log_event(s, .Debug, "trust authentication accepted fd=${s.clients[ci].fd}")
+                                    match s.auth_jobs.try_send(job) {
+                                        .Ok(_) => {
+                                            update_client_watch(mut s, ci)
+                                        },
+                                        .Err(_) => {
+                                            drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                                        },
                                     }
                                     return
                                 }
-                                s.clients[ci].phase = ClientPhase.Password
-                                s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
-                                if s.cfg.auth_type == "md5" {
-                                    let salt_opt = random_bytes_count(4)
-                                    let .Some(salt_raw) = salt_opt else {
-                                        drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
-                                        return
-                                    }
-                                    let salt: [u8; 4] = [salt_raw[0], salt_raw[1], salt_raw[2], salt_raw[3]]
-                                    s.clients[ci].md5_salt = salt
-                                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_md5(salt))
-                                } else if s.cfg.auth_type == "scram-sha-256" {
-                                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl())
-                                } else {
-                                    bloodpool.protocol.push_auth_cleartext(mut s.clients[ci].outbox)
-                                }
-                                let _ = flush_client(mut s, ci)
-                                update_client_watch(mut s, ci)
-                                if log_enabled(s, .Debug) {
-                                    log_event(s, .Debug, "client awaiting ${s.cfg.auth_type} authentication fd=${s.clients[ci].fd}")
-                                }
+                                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
                                 return
                             },
                         }
@@ -313,7 +365,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
     }
     if is_admin_db {
         s.clients[ci].is_admin = true
-        s.clients[ci].phase = ClientPhase.Active
+        let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthAdmin)
         s.clients[ci].backend_id = .None
         s.clients[ci].backend_fd = .None
         s.clients[ci].deadline_ms = 0
@@ -326,9 +378,9 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         }
         return
     }
-    if s.cfg.pool_mode == "session" && s.paused {
+    if s.cfg.pool_mode == "session" && s.lifecycle.paused() {
         s.clients[ci].deferred_session = true
-        s.clients[ci].phase = ClientPhase.Active
+        let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthDeferred)
         s.clients[ci].backend_id = .None
         s.clients[ci].backend_fd = .None
         s.clients[ci].deadline_ms = 0
@@ -351,7 +403,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
     s.clients[ci].key = key
     bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
     if s.cfg.pool_mode == "session" {
-        s.clients[ci].phase = ClientPhase.Waiting
+        let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthWaiting)
         s.clients[ci].deadline_ms = 0
         let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
         update_client_watch(mut s, ci)
@@ -359,7 +411,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
             log_event(s, .Info, "client authenticated and queued id=${s.clients[ci].id}")
         }
     } else {
-        s.clients[ci].phase = ClientPhase.Active
+        let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthActive)
         s.clients[ci].backend_id = .None
         s.clients[ci].backend_fd = .None
         s.clients[ci].deadline_ms = 0
