@@ -17,7 +17,9 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                 if !s.pool.has_waiter(s.clients[ci].id) {
                     let key = s.clients[ci].key
                     let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
-                    log_event(s, .Debug, "client waiting for transaction backend id=${s.clients[ci].id}")
+                    if log_enabled(s, .Debug) {
+                        log_event(s, .Debug, "client waiting for transaction backend id=${s.clients[ci].id}")
+                    }
                 }
                 update_client_watch(mut s, ci)
             },

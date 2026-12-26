@@ -306,10 +306,14 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
     if connected_now {
         let _ = s.pool.mark_probing(backend_id)
         begin_backend_transport(mut s, bi, now)
-        log_event(s, .Info, "backend connecting backend_id=${backend_id}")
+        if log_enabled(s, .Info) {
+            log_event(s, .Info, "backend connecting backend_id=${backend_id}")
+        }
     } else {
         update_backend_watch(mut s, bi)
-        log_event(s, .Debug, "backend connect pending backend_id=${backend_id}")
+        if log_enabled(s, .Debug) {
+            log_event(s, .Debug, "backend connect pending backend_id=${backend_id}")
+        }
     }
 }
 
@@ -381,7 +385,9 @@ pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc
             match ev {
                 .Some(eid) => {
                     close_backend_conn(mut s, eid)
-                    log_event(s, .Debug, "backend evicted id=${eid}")
+                    if log_enabled(s, .Debug) {
+                        log_event(s, .Debug, "backend evicted id=${eid}")
+                    }
                 },
                 .None => {
                     let _ = ev
@@ -584,7 +590,9 @@ fn handle_backend_connect_writable(mut s: Server, bi: u64, now: u64) needs { std
         return
     }
     begin_backend_transport(mut s, bi, now)
-    log_event(s, .Debug, "backend connected backend_id=${backend_id}")
+    if log_enabled(s, .Debug) {
+        log_event(s, .Debug, "backend connected backend_id=${backend_id}")
+    }
 }
 
 fn handle_control_failure(mut s: Server, backend_id: u64, phase: bloodpool.upstream.Phase, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {

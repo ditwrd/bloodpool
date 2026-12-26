@@ -51,7 +51,26 @@ priv fn md5_hex(bytes: [u8; 16]) -> str {
     std.bytes.to_str(out.view_of()) ?? ""
 }
 
-priv fn md5_password_response(password: str, username: str, salt: [u8]) -> str {
+priv fn cstring_matches(payload: [u8], expected: str) -> bool {
+    let n = payload.len()
+    if n < 1 || n > bloodpool.protocol.MAX_PASSWORD_PAYLOAD {
+        return false
+    }
+    let last = n - 1
+    if payload[last] != 0 {
+        return false
+    }
+    let body = payload[0..last]
+    if std.bytes.count_byte(body, 0) != 0 {
+        return false
+    }
+    if !std.bytes.is_valid_utf8(body) {
+        return false
+    }
+    constant_time_eq_bytes(body, expected)
+}
+
+fn md5_password_response(password: str, username: str, salt: [u8]) -> str {
     let inner_input: str = "${password}${username}"
     let inner_hex = md5_hex(std.crypto.md5(inner_input))
     let buf = std.bytes.Bytes.with_capacity(inner_hex.len() + 4)
@@ -239,7 +258,9 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                 }
                                 if s.cfg.auth_type == "trust" {
                                     complete_client_auth(mut s, ci, now)
-                                    log_event(s, .Debug, "trust authentication accepted fd=${s.clients[ci].fd}")
+                                    if log_enabled(s, .Debug) {
+                                        log_event(s, .Debug, "trust authentication accepted fd=${s.clients[ci].fd}")
+                                    }
                                     return
                                 }
                                 s.clients[ci].phase = ClientPhase.Password
@@ -375,6 +396,50 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
         },
     }
     loop {
+        if s.cfg.auth_type != "scram-sha-256" {
+            let n = s.clients[ci].frame_buf.len()
+            if n < 5 {
+                return
+            }
+            let head = s.clients[ci].frame_buf.view_of()
+            if head[0] != 'p' {
+                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                return
+            }
+            let len32 = std.bytes.load_u32_be(head, 1)
+            if len32 < 4 {
+                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                return
+            }
+            let payload_len = len32.to_u64() - 4
+            if payload_len > MAX_AUTH_FRAME {
+                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                return
+            }
+            let total = 5 + payload_len
+            if n < total {
+                return
+            }
+            let supplied = s.clients[ci].frame_buf.view_of()[5..total]
+            let match_ok = if s.cfg.auth_type == "md5" {
+                let expected = md5_password_response(
+                    s.clients[ci].expected_password,
+                    s.clients[ci].user_name,
+                    s.clients[ci].md5_salt,
+                )
+                cstring_matches(supplied, expected)
+            } else {
+                cstring_matches(supplied, s.clients[ci].expected_password)
+            }
+            s.clients[ci].frame_buf.consume(total)
+            let user_ok = s.clients[ci].user_name.len() > 0
+            if !user_ok || !match_ok {
+                drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
+                return
+            }
+            complete_client_auth(mut s, ci, now)
+            return
+        }
         let frame = take_auth_frame(mut s.clients[ci].frame_buf)
         match frame {
             .NeedMore => return,
@@ -464,7 +529,9 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
                         s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
                         let _ = flush_client(mut s, ci)
                         update_client_watch(mut s, ci)
-                        log_event(s, .Debug, "client scram challenge sent fd=${s.clients[ci].fd}")
+                        if log_enabled(s, .Debug) {
+                            log_event(s, .Debug, "client scram challenge sent fd=${s.clients[ci].fd}")
+                        }
                         return
                     }
                     if payload.len() == 0 || payload.len() > 8192 {
@@ -491,7 +558,9 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
                     s.clients[ci].scram_active = false
                     s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl_final(server_final))
                     complete_client_auth(mut s, ci, now)
-                    log_event(s, .Debug, "scram authentication accepted fd=${s.clients[ci].fd}")
+                    if log_enabled(s, .Debug) {
+                        log_event(s, .Debug, "scram authentication accepted fd=${s.clients[ci].fd}")
+                    }
                     return
                 }
                 let password: str = try {

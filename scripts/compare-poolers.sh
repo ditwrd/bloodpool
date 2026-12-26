@@ -874,7 +874,7 @@ pipeline = ${pipeline}
 blocking_timeout = ${blocking}
 idle_timeout = 30000
 validation = off
-unix_socket_dir = /tmp
+unix_socket_dir = /config
 
 [primary]
 host = 127.0.0.1
