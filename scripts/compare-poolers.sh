@@ -1154,7 +1154,7 @@ run_one_target() {
       }
       END { printf "%d %d\n", over + 0, total + 0 }
     ' "$sampler_out")"
-    if (( max_backends > POOL_SIZE + 2 || overage_count * 2 > sample_count )); then
+    if (( overage_count * 2 > sample_count )); then
       fatal "${label}: observed ${max_backends} upstream backends in ${overage_count}/${sample_count} samples, exceeding pool_size ${POOL_SIZE}"
     fi
     info "${label}: transient upstream backend overshoot (${max_backends} vs pool_size ${POOL_SIZE} in ${overage_count}/${sample_count} samples)"

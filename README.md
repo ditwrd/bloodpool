@@ -11,52 +11,57 @@ A compact PostgreSQL connection pooler written in Blood.
 
 ## What is this?
 
-Bloodpool accepts PostgreSQL clients on loopback, authenticates them, and shares bounded pools of authenticated PostgreSQL backends per `(user, database)` key. It supports session, transaction, and statement pooling, prepared-statement tracking in transaction mode, TLS in both directions, common client authentication methods, per-database upstream mappings, an admin database, Prometheus metrics, live auth/config reload, and multi-upstream failover.
+Bloodpool accepts PostgreSQL clients on loopback. It authenticates each client with the client username and password. It shares bounded pools of authenticated PostgreSQL backends for each `(user, database)` key.
 
-> **Warning: pre-alpha experimental project for local development only.** It is not production hardened, not audited, and not a security boundary. Client and upstream listeners are restricted to loopback IPv4 (`127.0.0.1`) unless `metrics_host = "0.0.0.0"` is explicitly configured for the metrics endpoint. Credentials live in the local TOML config. Tested with pinned PostgreSQL 18.7 and Blood 0.0.22.
+Pooling reuses a small set of database connections across many clients. Bloodpool supports three pool modes. Session pooling uses one backend for a full client session. Transaction pooling uses one backend for one transaction. Statement pooling uses one backend for one statement.
+
+Bloodpool also supports prepared-statement tracking in transaction mode. A prepared statement is a named query template that PostgreSQL parses once. Other features are TLS in both directions, common client authentication methods, per-database upstream mappings, an admin database, and Prometheus metrics. Bloodpool also reloads authentication and configuration live and fails over across multiple upstreams. Failover moves new connections to the next upstream when one upstream fails.
+
+> Warning: Do not use this project in production. It is pre-alpha, experimental, and for local development only. It is not hardened for production, not audited, and not a security boundary. Client and upstream listeners are restricted to loopback IPv4 (`127.0.0.1`). The metrics endpoint can use `0.0.0.0` when `metrics_host = "0.0.0.0"` is set. User credentials (username and password values) live in the local TOML configuration. The project is tested with pinned PostgreSQL 18.7 and Blood 0.0.22.
 
 ## Features
 
 ### Pooling and protocol
 
-- PostgreSQL wire protocol 3.0; simple query, extended query, COPY, LISTEN/NOTIFY, and prepared statements.
+- Bloodpool uses PostgreSQL wire protocol 3.0. It supports simple query, extended query, COPY, LISTEN/NOTIFY, and prepared statements.
 - `pool_mode = "session" | "transaction" | "statement"`.
-- Per-`(user, database)` pool limits, global backend limit, FIFO waiter queue, wait timeout, and idle backend expiry.
-- Per-database upstream mappings (`[[databases]]`): exact or wildcard (`*`) client database names map to an upstream database, optional fixed upstream user/password, optional port, and optional per-database failover list; unrelated client database names use the global upstream.
-- Safe backend reuse: transaction-mode backends are released on `ReadyForQuery('I')`, with protocol-safe cleanup and a `DISCARD ALL`-equivalent reset sequence that also restores `application_name = 'bloodpool'`; dirty sessions are discarded.
-- Client idle timeout and idle-in-transaction timeout.
-- Prepared-statement tracking/rewrite for transaction mode with LRU capacity `max_prepared_statements`; `DEALLOCATE`/`DISCARD ALL` handled without leaking stale statements.
-- Startup parameters `application_name`, `client_encoding`, and `options` forwarding, plus configurable `ignore_startup_parameters`.
-- Synthetic client cancel keys routed to the real upstream cancel request; routed-cancel backends are discarded after the session.
-- Ordered multi-upstream connection failover and health probing across loopback `host:port` entries.
+- Pool limits apply for each `(user, database)` key. Bloodpool also supports a global backend limit, a FIFO (first in, first out) waiter queue, a wait timeout, and idle backend expiry.
+- Per-database upstream mappings (`[[databases]]`) map exact or wildcard (`*`) client database names to an upstream database. Each mapping can set a fixed upstream user and password, a port, and a failover list. Unrelated client database names use the global upstream.
+- Transaction-mode backends are released on `ReadyForQuery('I')`. The pool uses protocol-safe cleanup and a `DISCARD ALL`-equivalent reset sequence. The reset sequence also restores `application_name = 'bloodpool'`. Dirty sessions are discarded.
+- You can set a client idle timeout and an idle-in-transaction timeout.
+- Prepared-statement tracking and rewriting work in transaction mode. The LRU (least recently used) cache has capacity `max_prepared_statements`. `DEALLOCATE` and `DISCARD ALL` do not leak stale statements.
+- Bloodpool forwards the startup parameters `application_name`, `client_encoding`, and `options`. You can set `ignore_startup_parameters`.
+- Synthetic cancel keys map to the real upstream cancel request. Cancel keys are tokens that let a client cancel its query. The pool discards routed-cancel backends after the session.
+- Ordered multi-upstream failover and health probing cover loopback `host:port` entries.
 
 ### Authentication and TLS
 
-- Client `auth_type = "cleartext" | "md5" | "scram-sha-256" | "trust"`.
-- `auth_query` mode with dedicated `auth_user` / `auth_password` lookup against PostgreSQL.
-- Upstream authentication by trust, cleartext password, or SCRAM-SHA-256 (RFC 5802/7677, no channel binding).
-- Client TLS modes `disable`, `allow`, `prefer`, `require` with certificate/key configuration.
-- Upstream TLS modes `disable`, `require`, `verify-ca`, `verify-full` with CA and server-name verification.
+- Client login methods are `auth_type = "cleartext" | "md5" | "scram-sha-256" | "trust"`.
+- `auth_query` mode uses a dedicated `auth_user` and `auth_password` lookup against PostgreSQL.
+- Upstream authentication uses trust, a cleartext password, or SCRAM-SHA-256 (RFC 5802/7677, without channel binding).
+- Client TLS modes are `disable`, `allow`, `prefer`, and `require`. A certificate and key file can be set for TLS.
+- Upstream TLS modes are `disable`, `require`, `verify-ca`, and `verify-full`. Bloodpool can match the certificate against a certificate authority and the server name.
 
 ### Operations
 
-- Admin database (`admin_db` + `admin_users`) with `SHOW POOLS`, `PAUSE`, and `RESUME`.
-- Prometheus HTTP endpoint on `metrics_host:metrics_port` exposing `bloodpool_clients_active`, `bloodpool_backends_active`, and `bloodpool_paused`.
-- `SIGHUP` live reload of user credentials, `auth_query` credentials, admin allow-list, and log level.
-- Graceful `SIGTERM`/`SIGINT` shutdown with a bounded grace period.
-- Stderr logs with level filtering; passwords, SQL text, and auth payloads are not logged.
+- The admin database is set by `admin_db` and `admin_users`. It provides `SHOW POOLS`, `PAUSE`, and `RESUME`.
+- The Prometheus HTTP endpoint on `metrics_host:metrics_port` exposes `bloodpool_clients_active`, `bloodpool_backends_active`, and `bloodpool_paused`.
+- `SIGHUP` reloads user credentials, `auth_query` credentials, the admin allow-list, and the log level.
+- Graceful `SIGTERM` and `SIGINT` shutdown uses a bounded grace period.
+- Stderr logs use level filtering. Bloodpool does not log passwords, SQL text, or authentication payloads.
 
 ### Not supported
 
-- Hostnames, DNS, IPv6, non-loopback listener/upstream addresses, or Unix sockets.
-- GSS encryption, SCRAM channel binding, PAM/certificate client authentication, replication protocol, or CopyBoth (`W`) streaming.
-- Daemonization, multi-process/multi-threaded execution, hot reload of listener/TLS/pool-size settings, or production hardening/auditing.
+- Hostnames, DNS, IPv6, non-loopback listener or upstream addresses, and Unix sockets.
+- GSS encryption, SCRAM channel binding, PAM or certificate client authentication, the replication protocol, and CopyBoth (`W`) streaming.
+- Daemonization, multi-process or multi-threaded execution, and hot reload of listener, TLS, or pool size.
+- Production hardening and auditing.
 
 ## Feature parity matrix
 
-Feature parity is measured by `scripts/parity_probe.py`, which exercises each capability against the real binary and a pinned PostgreSQL container. Weights emphasize transaction pooling, prepared statements, authentication, TLS, and operational features expected of modern poolers. `feature_score = 100 * passed_weight / total_weight`.
+`scripts/parity_probe.py` measures feature parity. It tests each capability against the real binary and a pinned PostgreSQL container. The weights emphasize transaction pooling, prepared statements, authentication, TLS, and operational features that modern poolers are expected to provide. The formula is `feature_score = 100 * passed_weight / total_weight`.
 
-| Area | Probe checks | Weight | Status |
+| Area | Probe cases | Weight | Status |
 |---|---|---:|---|
 | Session pooling | `session_basic`, `session_reset`, `upstream_scram`, `cancel_route`, `graceful_shutdown`, `copy_protocol`, `extended_protocol`, `wait_timeout`, `server_health_recovery` | 46 | Supported |
 | Transaction pooling | `txn_config`, `txn_release`, `txn_error_cleanup`, `txn_disconnect_cleanup`, `txn_extended` | 76 | Supported |
@@ -73,39 +78,46 @@ Feature parity is measured by `scripts/parity_probe.py`, which exercises each ca
 | Multi-upstream failover | `multi_upstream_failover` | 20 | Supported |
 | Startup parameters | `startup_params` | 16 | Supported |
 | Database mappings | `database_mapping` | 18 | Supported |
-| **Total** | **31 probes** | **424** | **100%** |
+| Total | 31 probes | 424 | 100% |
 
-Competitor comparison is intentionally quantitative: the same weighted feature suite defines the parity target, and `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, PgDog, Pgpool-II, and Odyssey on the same host. This avoids unverified checkbox claims about other projects.
+The comparison with competitors is quantitative. The same weighted feature suite defines the parity target. `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, PgDog, Pgpool-II, and Odyssey on the same host. This method avoids unverified feature claims about other projects.
 
 ## Performance comparison
 
-Measured with pinned images on one Linux host (6 CPUs), loopback, same `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, client `pgbench -M prepared` (scale 1, 10 clients, 10 jobs), session mode. Values are medians over 7 runs of 3 s after 1 s warmup; pooler CPU is microseconds per transaction from process CPU time:
+These numbers use pinned images on one Linux host with 6 CPUs and loopback. They use the same `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, client `pgbench -M prepared` (scale 1, 10 clients, 10 jobs), and session mode. Each value is the median of 5 runs of 3 s after a 1 s warmup. Pooler CPU is in microseconds per transaction from process CPU time.
 
 ```bash
 POOLER_BIN="$PWD/bloodpool" POOLER_CPU_LOG=/tmp/bp-cpu.tsv \
-  scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgdog \
-  --runs 7 --duration 3 --warmup 1 --scale 1 --clients 10 --jobs 10 \
+  scripts/compare-poolers.sh --poolers direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey \
+  --runs 5 --duration 3 --warmup 1 --scale 1 --clients 10 --jobs 10 \
   --results-out /tmp/bp-bench.tsv --markdown-out /tmp/bp-bench.md
 ```
 
 | Pooler | Steady TPS | Churn TPS | Steady CPU µs/tx | Churn CPU µs/tx |
 |---|---:|---:|---:|---:|
-| **bloodpool** | 3307.6 | 744.9 | 133.3 | **626.1** |
-| pgbouncer | 2998.5 | 594.7 | **125.7** | 795.6 |
-| pgdog | 2743.6 | 540.8 | 202.3 | 1275.9 |
+| direct (no pooler) | 4025.2 | 73.9 | — | — |
+| bloodpool | 2922.9 | 571.7 | 134.1 | 652.7 |
+| pgbouncer | 2626.5 | 558.8 | 131.1 | 767.4 |
+| pgdog | 2290.1 | 488.7 | 205.7 | 1229.6 |
+| pgpool | 828.1 | 47.2 | 770.7 | 25675.7 |
+| odyssey | 3045.2 | 495.3 | 188.7 | 1065.1 |
 
-On the same host and workload, `perf_ratio = 1.1519` (paired-median Bloodpool throughput ratio against the strongest competitor), `perf_steady_ratio = 1.1519`, `perf_churn_ratio = 1.2314`, `cpu_steady_ratio = 0.9909`, and `cpu_churn_ratio = 1.2753`; `feature_score = 100.0000` (31/31 probes, 424/424 weight) against the same suite. Bloodpool beats both poolers in steady and churn throughput, uses less pooler CPU per transaction than PgBouncer and PgDog during churn, and is within about 1% of PgBouncer on steady-state CPU (0.99x) while using about 1.70x less than PgDog.
+On the same host and workload, `perf_ratio = 0.9598` is the paired-median Bloodpool throughput ratio against the strongest external pooler. The steady-state ratio is `perf_steady_ratio = 0.9598` against Odyssey, and the churn ratio is `perf_churn_ratio = 1.0231` against PgBouncer. The CPU ratios are `cpu_steady_ratio = 0.9778` against PgBouncer and `cpu_churn_ratio = 1.1350` against PgBouncer. The feature score is `feature_score = 100.0000` (31/31 probes, 424/424 weight) for the same suite.
 
-Interpretation limits: single-host loopback and one pinned PostgreSQL server; absolute throughput is hardware-dependent. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
+Odyssey is 4.2% faster than Bloodpool in steady throughput, while Bloodpool has the highest churn throughput among the poolers. Bloodpool uses 2.3% more CPU per steady transaction than PgBouncer, and uses less CPU per transaction than PgBouncer, PgDog, Pgpool-II, and Odyssey during churn. The shared host showed substantial run-to-run variance, which is why paired per-round ratios are reported.
+
+The results use a single host, loopback, and one pinned PostgreSQL server. Absolute throughput depends on hardware. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
 
 ## Requirements
 
 - Linux x86_64 with glibc 2.27 or newer.
 - [mise](https://mise.jdx.dev/) with the toolchain in `mise.toml` (Blood 0.0.22 and Clang 23.1.7).
 - Docker for PostgreSQL integration tests, parity probes, and benchmarks.
-- Host `psql` and `pgbench` are not required; scripts run them inside the PostgreSQL image.
+- Host `psql` and `pgbench` are not required. The scripts run them inside the PostgreSQL image.
 
 ## Quick start
+
+Build Bloodpool with mise:
 
 ```bash
 mise trust mise.toml
@@ -127,7 +139,7 @@ docker run --rm --name bloodpool-pg \
   postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 ```
 
-Copy the example config and run the pooler:
+Copy the example configuration and run the pooler:
 
 ```bash
 cp bloodpool.example.toml bloodpool.toml
@@ -143,7 +155,7 @@ docker run --rm --network host -e PGPASSWORD=bloodpool_test \
   -c "SELECT 1"
 ```
 
-Stop the pooler with `Ctrl-C` or `SIGTERM`. Credentials in the example config are throwaway local values.
+Stop the pooler with `Ctrl-C` or `SIGTERM`. The example configuration contains throwaway local credentials.
 
 ## Project structure
 
@@ -154,7 +166,7 @@ scripts/
   integration-test.sh   end-to-end PostgreSQL integration suite
   bench.sh              direct/pooled pgbench smoke benchmark
 authquery.blood         auth_query lookup
-config.blood            TOML configuration validation
+config.blood            TOML configuration
 config_tests.blood
 main.blood              CLI and startup
 pool.blood              pool state, waiters, reset lifecycle, cancel routing
@@ -162,7 +174,7 @@ pool_tests.blood
 prepared.blood          prepared-statement tracking/rewrite
 protocol.blood          wire framing/startup messages
 protocol_tests.blood
-relay.blood             bounded bidirectional relay and reuse checks
+relay.blood             bounded bidirectional relay and reuse tests
 scram.blood             SCRAM-SHA-256 server/client helpers
 scram_tests.blood
 server.blood            serve loop, reload, shutdown, fd dispatch
@@ -195,7 +207,7 @@ flowchart LR
 | Resource | Description |
 |---|---|
 | [`bloodpool.example.toml`](bloodpool.example.toml) | Annotated configuration example with every key |
-| [`scripts/parity_probe.py`](scripts/parity_probe.py) | Weighted feature-parity checks |
+| [`scripts/parity_probe.py`](scripts/parity_probe.py) | Weighted feature-parity tests |
 | [`scripts/compare-poolers.sh`](scripts/compare-poolers.sh) | Objective multi-pooler benchmark |
 | [`scripts/integration-test.sh`](scripts/integration-test.sh) | End-to-end PostgreSQL integration suite |
 | [`package.blood`](package.blood) | Blood package manifest and dependencies |
@@ -210,44 +222,44 @@ flowchart LR
 ./bloodpool --version
 ```
 
-- `--config PATH` selects the TOML config; default is `bloodpool.toml` in the current directory.
-- `--help` prints usage and exits 0 without reading config.
-- `--version` prints `bloodpool 0.1.0` and exits 0 without reading config.
-- Unknown options or extra positional arguments print usage to stderr and exit 2.
-- Config validation errors exit 2; runtime startup errors exit 1; graceful shutdown exits 0.
+- `--config PATH` selects the TOML configuration. The default is `bloodpool.toml` in the current directory.
+- `--help` prints usage and exits 0 without reading the configuration.
+- `--version` prints `bloodpool 0.1.0` and exits 0 without reading the configuration.
+- Unknown flags or extra positional arguments print usage to stderr and exit 2.
+- Configuration errors exit 2. Runtime startup errors exit 1. Graceful shutdown exits 0.
 
 ## Configuration
 
-See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with comments. Unknown keys and wrong types are errors. Config errors never include passwords.
+See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with comments. Unknown keys and wrong types are errors. Configuration errors never include passwords.
 
 | Key | Default | Behavior |
 |---|---|---|
-| `listen_host`, `listen_port` | `"127.0.0.1"`, required | Client listener; only literal `127.0.0.1`; port `1..65535` and different from `upstream_port`. |
-| `upstream_host`, `upstream_port` | `"127.0.0.1"`, required | Single upstream endpoint; only loopback. |
-| `upstream_hosts` | `[]` | Optional ordered list of `127.0.0.1:port` failover endpoints; overrides single upstream when non-empty. |
-| `pool_mode` | `"session"` | `"session"`, `"transaction"`, or `"statement"`. |
-| `auth_type` | `"cleartext"` | Client auth: `"cleartext"`, `"md5"`, `"scram-sha-256"`, or `"trust"`. |
-| `auth_query`, `auth_user`, `auth_password` | `""` | Optional auth lookup query; requires both lookup credentials. |
-| `admin_db`, `admin_users` | `""`, `[]` | Admin database name and allow-listed usernames; `admin_db` requires non-empty users. |
-| `metrics_host`, `metrics_port` | `"127.0.0.1"`, `0` | Metrics HTTP endpoint; host `127.0.0.1` or `0.0.0.0`; `0` disables. |
-| `client_tls_mode`, `client_tls_cert_file`, `client_tls_key_file`, `client_tls_server_name` | `"disable"`, `""`, `""`, `"localhost"` | Client TLS `disable|allow|prefer|require`; cert/key required when enabled. |
-| `upstream_tls_mode`, `upstream_tls_ca_file`, `upstream_tls_server_name` | `"disable"`, `""`, `"localhost"` | Upstream TLS `disable|require|verify-ca|verify-full`; CA required when enabled. |
-| `pool_size` | `10` | `>= 1` and `<= max_server_conns`; per-key backend cap. |
-| `max_client_conn` | `100` | `>= 1`; maximum accepted clients. |
-| `max_server_conns` | `50` | `>= 1`; global backend cap. |
-| `max_prepared_statements` | `0` | `>= 0`; transaction-mode prepared statement cache capacity (`0` disables caching/rewriting). |
-| `wait_timeout_ms` | `5000` | `> 0`; queue wait timeout. |
-| `idle_timeout_ms` | `300000` | `>= 0`; idle backend expiry; `0` disables. |
-| `client_idle_timeout_ms` | `0` | `>= 0`; idle client session timeout; `0` disables. |
-| `idle_transaction_timeout_ms` | `0` | `>= 0`; idle-in-transaction timeout; `0` disables. |
-| `ignore_startup_parameters` | `[]` | Startup parameter names accepted and ignored. |
-| `connect_timeout_ms` | `5000` | `> 0`; upstream connect/startup/auth timeout and client startup/auth timeout. |
-| `shutdown_timeout_ms` | `10000` | `> 0`; graceful shutdown grace period. |
-| `log_level` | `"info"` | `error`, `warn`, `info`, `debug`. |
-| `[[users]]` | required | Non-empty array of `{ name, password }`; unique 1..63-byte UTF-8 names and 1..1024-byte UTF-8 passwords, NUL-free. |
-| `[[databases]]` | `[]` | Optional non-empty array of `{ name, upstream_host?, upstream_port?, upstream_database?, user?, password?, upstream_hosts? }`; unique names, exact match before `*`; `user` and `password` must be set together; upstream database defaults to the client database name except `*` (which defaults to passthrough); upstream_hosts/port must differ from `listen_port`. |
+| `listen_host`, `listen_port` | `"127.0.0.1"`, required | Client listener. Only literal `127.0.0.1` is allowed. The port is `1..65535` and must differ from `upstream_port`. |
+| `upstream_host`, `upstream_port` | `"127.0.0.1"`, required | Single upstream endpoint. Only loopback is allowed. |
+| `upstream_hosts` | `[]` | Optional ordered list of `127.0.0.1:port` failover endpoints. When non-empty, it replaces the single upstream. |
+| `pool_mode` | `"session"` | Pooling mode: `"session"`, `"transaction"`, or `"statement"`. |
+| `auth_type` | `"cleartext"` | Client login method: `"cleartext"`, `"md5"`, `"scram-sha-256"`, or `"trust"`. |
+| `auth_query`, `auth_user`, `auth_password` | `""` | Optional auth lookup query. It requires both lookup credentials. |
+| `admin_db`, `admin_users` | `""`, `[]` | Admin database name and allow-listed usernames. `admin_db` requires at least one user. |
+| `metrics_host`, `metrics_port` | `"127.0.0.1"`, `0` | Metrics HTTP endpoint. The host is `127.0.0.1` or `0.0.0.0`. The value `0` disables metrics. |
+| `client_tls_mode`, `client_tls_cert_file`, `client_tls_key_file`, `client_tls_server_name` | `"disable"`, `""`, `""`, `"localhost"` | Client TLS mode is `disable`, `allow`, `prefer`, or `require`. TLS requires a certificate and key file. |
+| `upstream_tls_mode`, `upstream_tls_ca_file`, `upstream_tls_server_name` | `"disable"`, `""`, `"localhost"` | Upstream TLS mode is `disable`, `require`, `verify-ca`, or `verify-full`. TLS requires a certificate authority file. |
+| `pool_size` | `10` | Per-key backend limit. The value is `>= 1` and `<= max_server_conns`. |
+| `max_client_conn` | `100` | Maximum accepted clients. The value is `>= 1`. |
+| `max_server_conns` | `50` | Global backend limit. The value is `>= 1`. |
+| `max_prepared_statements` | `0` | Transaction-mode prepared statement cache capacity. The value is `>= 0`. `0` disables caching and rewriting. |
+| `wait_timeout_ms` | `5000` | Queue wait timeout. The value is `> 0`. |
+| `idle_timeout_ms` | `300000` | Idle backend expiry. The value is `>= 0`. `0` disables expiry. |
+| `client_idle_timeout_ms` | `0` | Idle client session timeout. The value is `>= 0`. `0` disables the timeout. |
+| `idle_transaction_timeout_ms` | `0` | Idle-in-transaction timeout. The value is `>= 0`. `0` disables the timeout. |
+| `ignore_startup_parameters` | `[]` | Startup parameter names that Bloodpool accepts and ignores. |
+| `connect_timeout_ms` | `5000` | Upstream connect, startup, and authentication timeout. It also sets the client startup and authentication timeout. The value is `> 0`. |
+| `shutdown_timeout_ms` | `10000` | Graceful shutdown grace period. The value is `> 0`. |
+| `log_level` | `"info"` | Log level: `error`, `warn`, `info`, or `debug`. |
+| `[[users]]` | required | Non-empty array of `{ name, password }`. Names are unique 1..63-byte UTF-8 values. Passwords are 1..1024-byte UTF-8 values. Both are NUL-free. |
+| `[[databases]]` | `[]` | Optional non-empty array of `{ name, upstream_host?, upstream_port?, upstream_database?, user?, password?, upstream_hosts? }`. Names are unique. Exact matches run before `*`. `user` and `password` must be set together. The upstream database defaults to the client database name, except for `*`, which defaults to pass-through. `upstream_hosts` and the port value must differ from `listen_port`. |
 
-`SIGHUP` reloads `users`, `auth_query` credentials, `admin_users`, and `log_level`; authentication type, listener, TLS, pool, timeout, and `[[databases]]` mapping settings require a restart.
+`SIGHUP` reloads `users`, `auth_query` credentials, `admin_users`, and `log_level`. Authentication type, listener, TLS, pool, timeout, and `[[databases]]` mapping configuration require a restart.
 
 ## Testing and benchmarks
 
@@ -260,22 +272,22 @@ python3 scripts/parity_probe.py --help
 POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgdog,pgpool,odyssey
 ```
 
-- `scripts/parity_probe.py` starts isolated pooler instances, checks all 31 weighted features, and prints per-check PASS/FAIL plus `METRIC feature_score`.
-- `scripts/compare-poolers.sh` starts pinned PostgreSQL, PgBouncer, PgDog, Pgpool-II, and Odyssey containers, runs pgbench `steady` and `churn` workloads in rotating target order, validates zero failures and backend counts, and emits a Markdown report and TSV results. Keep `JOBS == CLIENTS` for `pgbench -M prepared` when `CLIENTS` exceeds `pool_size`.
-- `scripts/integration-test.sh` covers sessions, auth failures, reuse/reset state, pool-key isolation, load, prepared statements, wait timeout, idle expiry, cancellation, mid-transaction disconnect, COPY, upstream failure, and graceful shutdown.
+- `scripts/parity_probe.py` starts isolated pooler instances and tests all 31 weighted features. It prints PASS or FAIL for each case and the `METRIC feature_score` line.
+- `scripts/compare-poolers.sh` starts pinned PostgreSQL, PgBouncer, PgDog, Pgpool-II, and Odyssey containers. It runs pgbench `steady` and `churn` workloads in rotating target order. It makes sure that each run has zero failures and valid backend counts. It emits a Markdown report and a TSV results file. Keep `JOBS == CLIENTS` for `pgbench -M prepared` when `CLIENTS` exceeds `pool_size`.
+- `scripts/integration-test.sh` covers sessions, authentication failures, reuse and reset state, pool-key isolation, load, prepared statements, wait timeout, idle expiry, and cancellation. It also covers mid-transaction disconnect, COPY, upstream failure, and graceful shutdown.
 
 ## Protocol and design notes
 
-- Backends are keyed by `(user, database)`. Session mode holds a backend for the whole client session; transaction mode returns it at `ReadyForQuery('I')`; statement mode returns it after the statement completes.
-- Authentication is separate in each direction: clients authenticate to Bloodpool, then Bloodpool authenticates to PostgreSQL with configured upstream credentials.
-- Synthetic cancel keys map client `BackendKeyData` to upstream keys; upstream keys never leave the pooler.
-- Safe reuse requires clean relay state: no pending query or `Sync`, no unsynchronized extended-protocol state, no active COPY, and last `ReadyForQuery('I')`. Reset runs a `DISCARD ALL`-equivalent statement sequence and restores `application_name = 'bloodpool'` before reuse.
-- Relay framing is incremental and bounded by per-direction high/low watermarks; maximum typed frame payload is 64 MiB.
-- Blood code is written from scratch using Blood std and the first-party `toml` package. No external pooler source was copied.
+- Backends use `(user, database)` as the key. Session mode holds a backend for the whole client session. Transaction mode returns it at `ReadyForQuery('I')`. Statement mode returns it after the statement completes.
+- Authentication is separate in each direction. Clients authenticate to Bloodpool. Then Bloodpool authenticates to PostgreSQL with the configured upstream credentials.
+- Cancel keys are tokens that let a client cancel its query. Bloodpool maps synthetic client `BackendKeyData` values to upstream keys. Upstream keys never leave the pooler.
+- Safe reuse needs a clean relay state. The state has no pending query or `Sync`, no unsynchronized extended-protocol state, no active COPY, and a last `ReadyForQuery('I')`. Reset runs a `DISCARD ALL`-equivalent statement sequence and restores `application_name = 'bloodpool'` before reuse.
+- Relay framing is incremental. Per-direction high and low watermarks (buffer limits that stop and start reads) bound it. The maximum typed frame payload is 64 MiB.
+- Blood code uses Blood std and the first-party `toml` package from scratch. No external pooler source was copied.
 
 ## Contributing
 
-Keep changes focused, run `blood check`, `blood lint`, `blood test`, and the parity probe when behavior changes, and update docs/tests with user-visible changes.
+Keep changes focused. Run `blood check`, `blood lint`, `blood test`, and the parity probe when behavior changes. Update the docs and tests with user-visible changes.
 
 <a href="https://github.com/ditwrd/bloodpool/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=ditwrd/bloodpool" alt="Contributors" />
