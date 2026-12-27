@@ -1,6 +1,6 @@
 namespace bloodpool.server
 
-fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let backend_id_opt = s.clients[ci].backend_id
     if backend_id_opt is .None {
         let plain = !s.clients[ci].tls.active && !s.clients[ci].tls.pending_write
@@ -26,7 +26,26 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                 }
                 if !s.pool.has_waiter(s.clients[ci].id) {
                     let key = s.clients[ci].key
-                    let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
+                    let client_id = s.clients[ci].id
+                    let assign_now = s.pool.waiters.len() == 0
+                        && !s.lifecycle.shutting_down()
+                        && !s.lifecycle.paused()
+                        && s.cfg.pool_mode_kind.is_pooled()
+                    if assign_now {
+                        match s.pool.direct_assign_fresh_idle(client_id, key, now) {
+                            .Some(bid) => match backend_index(s, bid) {
+                                .Some(bi) => {
+                                    activate_backend(mut s, bi, ci, now)
+                                    return
+                                },
+                                .None => {
+                                    let _ = s.pool.discard_backend(bid)
+                                },
+                            },
+                            .None => {},
+                        }
+                    }
+                    let _ = s.pool.enqueue_waiter(client_id, key, now)
                     if log_enabled(s, .Debug) {
                         log_event(s, .Debug, "client waiting for transaction backend id=${s.clients[ci].id}")
                     }
@@ -144,7 +163,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
     }
 }
 
-fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let trimmed = sql.trim()
     let command = if trimmed.ends_with(";") {
         trimmed[0..trimmed.len() - 1].trim()
@@ -229,7 +248,7 @@ fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sy
     s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
 }
 
-fn process_admin_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn process_admin_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
     temp.clear()
     match read_client_some(mut s, ci, mut temp, READ_CHUNK) {

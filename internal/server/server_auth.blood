@@ -357,7 +357,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
     }
 }
 
-fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let is_admin_db = s.cfg.admin_db.len() > 0 && s.clients[ci].database == s.cfg.admin_db
     if is_admin_db && !bloodpool.config.is_admin_user(s.cfg, s.clients[ci].user_name) {
         drop_client(mut s, ci, true, "28P01", "not allowed to access admin database", true, now)
@@ -378,7 +378,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         }
         return
     }
-    if s.cfg.pool_mode == "session" && s.lifecycle.paused() {
+    if s.cfg.pool_mode_kind == .Session && s.lifecycle.paused() {
         s.clients[ci].deferred_session = true
         let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthDeferred)
         s.clients[ci].backend_id = .None
@@ -402,7 +402,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
     let key = bloodpool.pool.PoolKey { user_id: uid, database_id: did }
     s.clients[ci].key = key
     bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
-    if s.cfg.pool_mode == "session" {
+    if s.cfg.pool_mode_kind == .Session {
         let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthWaiting)
         s.clients[ci].deadline_ms = 0
         let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
@@ -637,7 +637,7 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
     }
 }
 
-fn process_client_waiting(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn process_client_waiting(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
     temp.clear()
     match read_client_some(mut s, ci, mut temp, READ_CHUNK) {

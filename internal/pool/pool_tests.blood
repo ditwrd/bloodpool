@@ -1018,6 +1018,41 @@ test "pool clear all backends returns ids and preserves waiters" {
     assert p.total() == 1
 }
 
+test "pool direct assign takes only fresh idle without queued waiters" {
+    let p = new_pool(4, 4, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 {
+        .ConnectNew { backend_id: backend_id, .. } => backend_id == 1
+        _ => false
+    }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.begin_release(1, true, false, 30)
+    let _ = p.finish_reset(1, true, false, 40)
+    assert p.direct_assign_fresh_idle(2, k(1, 1), 50) is .Some(1)
+    assert p.waiters.len() == 0
+    assert match p.backend(1) { .Some(b) => b.state is .Active && b.owner_client == 2, .None => false }
+    let _ = p.release_clean_idle(1, false, 60)
+    assert p.direct_assign_fresh_idle(2, k(1, 1), 60 + bloodpool.pool.SERVER_CHECK_DELAY_MS) is .None
+    assert p.direct_assign_fresh_idle(2, k(2, 2), 70) is .None
+    let _ = p.enqueue_waiter(3, k(1, 1), 70)
+    assert p.direct_assign_fresh_idle(2, k(1, 1), 70) is .None
+    assert p.waiters.len() == 1
+}
+
+test "pool handoff moves clean backend directly to head waiter" {
+    let p = new_pool(4, 4, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o1 = p.try_prepare_head(10)
+    assert match o1 { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    let _ = p.enqueue_waiter(2, k(1, 1), 60)
+    let h = p.handoff_clean_head(1, false, 60)
+    assert match h { .Some(w) => w.client_id == 2 && w.key == k(1, 1), .None => false }
+    assert p.waiters.len() == 0
+    assert match p.backend(1) { .Some(b) => b.state is .Active && b.owner_client == 2, .None => false }
+}
+
 test "cancel router register lookup and remove" {
     let r = bloodpool.pool.CancelRouter.new()
     assert r.len() == 0

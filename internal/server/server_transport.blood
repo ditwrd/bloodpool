@@ -333,7 +333,7 @@ fn advance_client_tls_handshake(mut s: Server, ci: u64, now: u64) needs { std.sy
     }
 }
 
-fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let hs_opt = s.backends[bi].tls.take_handshake()
     let .Some(hs) = hs_opt else {
         return

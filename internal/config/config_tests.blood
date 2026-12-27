@@ -46,6 +46,7 @@ test "defaults apply to optional keys and required keys parse" {
     assert cfg.upstream_host == "127.0.0.1"
     assert cfg.upstream_port == 5432
     assert cfg.pool_mode == "session"
+    assert cfg.pool_mode_kind == PoolMode.Session
     assert cfg.pool_size == 10
     assert cfg.max_client_conn == 100
     assert cfg.max_server_conns == 50
@@ -141,6 +142,8 @@ test "hosts, pool mode, and log level are validated" {
     assert error_contains(config_with_extra("upstream_host = \"127.0.0.2\""), "upstream_host")
     assert error_contains(config_with_extra("upstream_host = \"example.com\""), "upstream_host")
     assert parse_config(config_with_extra("pool_mode = \"transaction\""))?.pool_mode == "transaction"
+    assert parse_config(config_with_extra("pool_mode = \"transaction\""))?.pool_mode_kind == PoolMode.Transaction
+    assert parse_config(config_with_extra("pool_mode = \"statement\""))?.pool_mode_kind == PoolMode.Statement
     assert parse_config(config_with_extra("pool_mode = \"statement\""))?.pool_mode == "statement"
     assert error_contains(config_with_extra("pool_mode = \"Session\""), "pool_mode")
     assert error_contains(config_with_extra("pool_mode = \"txn\""), "pool_mode")

@@ -3,6 +3,13 @@ namespace bloodpool.config
 @derive(Copy, Eq, Ord, Show)
 pub enum LogLevel { Error, Warn, Info, Debug }
 
+@derive(Copy, Eq, Show)
+pub enum PoolMode { Session, Transaction, Statement }
+
+pub fn PoolMode.is_pooled(mode: PoolMode) -> bool {
+    mode != PoolMode.Session
+}
+
 @derive(Show)
 pub struct ConfigError {
     pub msg: str,
@@ -30,6 +37,7 @@ pub struct Config {
     pub upstream_port: u16,
     pub upstream_hosts: Vec<str>,
     pub pool_mode: str,
+    pub pool_mode_kind: PoolMode,
     pub auth_type: str,
     pub auth_query: str,
     pub auth_user: str,
@@ -430,6 +438,13 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     if pool_mode != "session" && pool_mode != "transaction" && pool_mode != "statement" {
         fail ConfigError { msg: "pool_mode must be session, transaction, or statement" }
     }
+    let pool_mode_kind: PoolMode = if pool_mode == "session" {
+        .Session
+    } else if pool_mode == "transaction" {
+        .Transaction
+    } else {
+        .Statement
+    }
 
     let auth_type: str = optional_string(entries, "auth_type", "cleartext")?
     if auth_type != "cleartext" && auth_type != "md5" && auth_type != "scram-sha-256" && auth_type != "trust" {
@@ -569,6 +584,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         upstream_port,
         upstream_hosts,
         pool_mode,
+        pool_mode_kind,
         auth_type,
         auth_query,
         auth_user,

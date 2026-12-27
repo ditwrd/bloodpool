@@ -170,7 +170,7 @@ pub fn close_backend_conn(mut s: Server, backend_id: u64) needs { std.sys.Net, s
     }
 }
 
-fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if idx >= s.backends.len() {
         return
     }
@@ -178,6 +178,17 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
     s.backends[idx].owner_client = 0
     let needs_reset = s.backends[idx].needs_reset
     if clean && !s.lifecycle.shutting_down() && !needs_reset {
+        match s.pool.handoff_clean_head(backend_id, false, now) {
+            .Some(w) => match client_index(s, w.client_id) {
+                .Some(next_ci) => {
+                    s.backends[idx].needs_reset = false
+                    activate_backend(mut s, idx, next_ci, now)
+                    return
+                },
+                .None => {},
+            },
+            .None => {},
+        }
         if !s.pool.release_clean_idle(backend_id, s.lifecycle.shutting_down(), now) {
             close_backend_conn(mut s, backend_id)
             return
@@ -217,7 +228,7 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
     }
 }
 
-fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+pub fn release_backend(mut s: Server, backend_id: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let bi = backend_index(s, backend_id)
     let .Some(idx) = bi else {
         return
@@ -268,7 +279,7 @@ pub fn close_client_detached(
     message: str,
     send_error: bool,
     now: u64,
-) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     remove_cancel_if_registered(mut s, c)
     let clean = bloodpool.pool.RelayState.is_clean(c.relay_state) && !force_discard
     let _ = s.pool.remove_waiter(c.id)
@@ -299,7 +310,7 @@ pub fn drop_client(
     message: str,
     send_error: bool,
     now: u64,
-) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if ci >= s.clients.len() {
         return
     }
@@ -317,7 +328,7 @@ fn drop_client_by_id(
     message: str,
     send_error: bool,
     now: u64,
-) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let ci = client_index(s, client_id)
     match ci {
         .Some(idx) => drop_client(mut s, idx, force_discard, sqlstate, message, send_error, now),
@@ -327,7 +338,7 @@ fn drop_client_by_id(
     }
 }
 
-pub fn close_client_on_disconnect(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+pub fn close_client_on_disconnect(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if ci >= s.clients.len() {
         return
     }
