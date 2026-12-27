@@ -1,50 +1,252 @@
 namespace bloodpool.server
 
-pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
-    if !s.listener_active {
-        return
+pub fn resolve_endpoint(spec: bloodpool.config.EndpointSpec) -> Option<Vec<bloodpool.upstream.ConnectTarget>> needs { std.sys.Dns } {
+    let out: Vec<bloodpool.upstream.ConnectTarget> = Vec.new<bloodpool.upstream.ConnectTarget>()
+    match spec {
+        .Unix { path } => {
+            out.push(bloodpool.upstream.ConnectTarget.Unix { path: path.clone() })
+        },
+        .Tcp { host, port } => {
+            let parsed: Option<std.sys.IpAddr> = try {
+                .Some(std.sys.IpAddr.parse(host)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match parsed {
+                .Some(ip) => {
+                    out.push(bloodpool.upstream.ConnectTarget.Tcp { addr: std.sys.SocketAddr.from_ip(ip, port) })
+                },
+                .None => {
+                    let resolved: Option<Vec<str>> = try {
+                        .Some(std.sys.Dns.resolve(host)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    let .Some(ips) = resolved else {
+                        return Option.None
+                    }
+                    for ip_text in ips {
+                        let addr_opt: Option<std.sys.SocketAddr> = try {
+                            .Some(std.sys.SocketAddr.parse_ip(ip_text, port)?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                        }
+                        let .Some(addr) = addr_opt else {
+                            return Option.None
+                        }
+                        out.push(bloodpool.upstream.ConnectTarget.Tcp { addr: addr })
+                    }
+                },
+            }
+        },
     }
-    loop {
-        let l = std.os.from_raw(s.listener_fd)
+    if out.len() == 0 {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+pub fn resolve_route(
+    base: bloodpool.config.EndpointSpec,
+    extras: Vec<bloodpool.config.EndpointSpec>,
+) -> Option<Vec<bloodpool.upstream.ConnectTarget>> needs { std.sys.Dns } {
+    let out: Vec<bloodpool.upstream.ConnectTarget> = Vec.new<bloodpool.upstream.ConnectTarget>()
+    if extras.len() > 0 {
+        for i in 0..extras.len() {
+            let spec = bloodpool.config.EndpointSpec.duplicate(extras[i])
+            let resolved = resolve_endpoint(spec)
+            let .Some(targets) = resolved else {
+                return Option.None
+            }
+            for target in move targets {
+                out.push(target)
+            }
+        }
+    } else {
+        let spec = bloodpool.config.EndpointSpec.duplicate(base)
+        let resolved = resolve_endpoint(spec)
+        let .Some(targets) = resolved else {
+            return Option.None
+        }
+        for target in move targets {
+            out.push(target)
+        }
+    }
+    if out.len() == 0 {
+        return Option.None
+    }
+    Option.Some(out)
+}
+
+pub fn close_bound_listeners(move listeners: Vec<Listener>) needs { std.sys.Net, std.sys.Fs } {
+    for l in move listeners {
+        close_fd(l.fd)
+        if l.unix_path.len() > 0 {
+            let removed: bool = try {
+                std.sys.Fs.remove(l.unix_path)?
+                true
+            } catch {
+                _ => false,
+            }
+            let _ = removed
+        }
+    }
+}
+
+pub fn bind_endpoint(spec: bloodpool.config.EndpointSpec) -> Option<Vec<Listener>> needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    let resolved = resolve_endpoint(spec)
+    let .Some(targets) = resolved else {
+        return Option.None
+    }
+    if targets.len() == 0 {
+        return Option.None
+    }
+    let out: Vec<Listener> = Vec.new<Listener>()
+    for target in targets {
+        match target {
+            .Tcp { addr } => {
+                let l_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
+                } catch {
+                    _ => .None,
+                }
+                let .Some(l_lin) = l_opt else {
+                    close_bound_listeners(move out)
+                    return Option.None
+                }
+                let nb_ok = try {
+                    std.sys.Net.set_nonblocking(l_lin, true)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !nb_ok {
+                    std.sys.Net.close_quiet(move l_lin)
+                    close_bound_listeners(move out)
+                    return Option.None
+                }
+                let raw = std.os.into_raw(move l_lin)
+                out.push(Listener { fd: raw, unix_path: "" })
+            },
+            .Unix { path } => {
+                let l_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Unix.listen(path, 128)?)
+                } catch {
+                    _ => .None,
+                }
+                let .Some(l_lin) = l_opt else {
+                    close_bound_listeners(move out)
+                    return Option.None
+                }
+                let nb_ok = try {
+                    std.sys.Net.set_nonblocking(l_lin, true)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !nb_ok {
+                    std.sys.Net.close_quiet(move l_lin)
+                    close_bound_listeners(move out)
+                    return Option.None
+                }
+                let raw = std.os.into_raw(move l_lin)
+                out.push(Listener { fd: raw, unix_path: path.clone() })
+            },
+        }
+    }
+    Option.Some(out)
+}
+
+fn accept_one(lfd: i32, is_unix: bool) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix, std.os.Libc } {
+    let l = std.os.from_raw(lfd)
+    if is_unix {
         let next: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept_nonblocking(l)?)
+            .Some(std.sys.Unix.accept(l)?)
         } catch {
             _ => .None,
         }
         let _ = std.os.into_raw(move l)
         let .Some(client) = next else {
-            break
+            return Option.None
         }
-        let raw = std.os.into_raw(move client)
-        if s.clients.len() >= s.cfg.max_client_conn {
-            close_fd(raw)
-            log_event(s, .Warn, "client rejected at max_client_conn")
-            continue
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(client, true)?
+            true
+        } catch {
+            _ => false,
         }
-        s.connection_seq += 1
-        let reuse = if s.client_buffers.len() > 0 {
-            s.client_buffers.try_remove(s.client_buffers.len() - 1)
-        } else {
-            Option<ClientBuffers>.None
+        if !nb_ok {
+            std.sys.Net.close_quiet(move client)
+            return Option.None
         }
-        let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq, reuse)
-        push_client(mut s, move c)
-        let ci = s.clients.len() - 1
-        note_timer_deadline(mut s, s.clients[ci].deadline_ms)
-        update_client_watch(mut s, ci)
-        if log_enabled(s, .Debug) {
-            log_event(s, .Debug, "client accepted fd=${raw}")
+        return Option.Some(client)
+    }
+    let next: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept_nonblocking(l)?)
+    } catch {
+        _ => .None,
+    }
+    let _ = std.os.into_raw(move l)
+    next
+}
+
+pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    for li in 0..s.listeners.len() {
+        let lfd = s.listeners[li].fd
+        let is_unix = s.listeners[li].is_unix()
+        loop {
+            let next = accept_one(lfd, is_unix)
+            let .Some(client) = next else {
+                break
+            }
+            let raw = std.os.into_raw(move client)
+            if s.clients.len() >= s.cfg.max_client_conn {
+                close_fd(raw)
+                log_event(s, .Warn, "client rejected at max_client_conn")
+                continue
+            }
+            s.connection_seq += 1
+            let reuse = if s.client_buffers.len() > 0 {
+                s.client_buffers.try_remove(s.client_buffers.len() - 1)
+            } else {
+                Option<ClientBuffers>.None
+            }
+            let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq, reuse)
+            push_client(mut s, move c)
+            let ci = s.clients.len() - 1
+            note_timer_deadline(mut s, s.clients[ci].deadline_ms)
+            update_client_watch(mut s, ci)
+            if log_enabled(s, .Debug) {
+                log_event(s, .Debug, "client accepted fd=${raw}")
+            }
         }
     }
 }
 
-fn close_listener(mut s: Server) needs { std.sys.Poll, std.sys.Net } {
-    if !s.listener_active {
+pub fn close_client_listeners(mut s: Server) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    if s.listeners.len() == 0 {
         return
     }
-    std.sys.Poll.deregister(mut s.poll, s.listener_fd) ?? ()
-    close_fd(s.listener_fd)
-    s.listener_active = false
+    for i in 0..s.listeners.len() {
+        std.sys.Poll.deregister(mut s.poll, s.listeners[i].fd) ?? ()
+    }
+    let old = std.mem.replace(mut s.listeners, Vec.new<Listener>())
+    close_bound_listeners(move old)
+}
+
+pub fn close_metrics_listeners(mut s: Server) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    if s.metrics_listeners.len() == 0 {
+        return
+    }
+    for i in 0..s.metrics_listeners.len() {
+        std.sys.Poll.deregister(mut s.poll, s.metrics_listeners[i].fd) ?? ()
+    }
+    let old = std.mem.replace(mut s.metrics_listeners, Vec.new<Listener>())
+    close_bound_listeners(move old)
+}
+
+fn close_listener(mut s: Server) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    close_client_listeners(mut s)
 }
 
 fn reject_pending_clients(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
@@ -100,7 +302,7 @@ fn force_shutdown_connections(mut s: Server, now: u64) needs { std.sys.Net, std.
     }
 }
 
-fn apply_server_step(mut s: Server, step: bloodpool.lifecycle.ServerStep, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+fn apply_server_step(mut s: Server, step: bloodpool.lifecycle.ServerStep, now: u64) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     s.lifecycle = step.state
     if step.effects.close_listener {
         close_listener(mut s)
@@ -116,7 +318,7 @@ fn apply_server_step(mut s: Server, step: bloodpool.lifecycle.ServerStep, now: u
     }
 }
 
-fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let step = bloodpool.lifecycle.transition_server(s.lifecycle, bloodpool.lifecycle.ServerEvent.Shutdown { now_ms: now, timeout_ms: s.cfg.shutdown_timeout_ms })
     if step.effects.close_listener {
         log_event(s, .Info, "graceful shutdown started: ${reason}")
@@ -262,7 +464,7 @@ pub fn schedule_next_timer(mut s: Server, now: u64) {
     }
 }
 
-pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if s.lifecycle.shutting_down() {
         let step = bloodpool.lifecycle.transition_server(s.lifecycle, bloodpool.lifecycle.ServerEvent.GraceExpired { now_ms: now })
         apply_server_step(mut s, step, now)

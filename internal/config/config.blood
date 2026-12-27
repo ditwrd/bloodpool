@@ -6,6 +6,19 @@ pub enum LogLevel { Error, Warn, Info, Debug }
 @derive(Copy, Eq, Show)
 pub enum PoolMode { Session, Transaction, Statement }
 
+@derive(Eq, Show)
+pub enum EndpointSpec {
+    Tcp { host: str, port: u16 },
+    Unix { path: str },
+}
+
+pub fn EndpointSpec.duplicate(spec: EndpointSpec) -> EndpointSpec {
+    match spec {
+        .Tcp { host, port } => .Tcp { host: host.clone(), port },
+        .Unix { path } => .Unix { path: path.clone() },
+    }
+}
+
 pub fn PoolMode.is_pooled(mode: PoolMode) -> bool {
     mode != PoolMode.Session
 }
@@ -24,18 +37,23 @@ pub struct DatabaseConfig {
     pub name: str,
     pub upstream_host: str,
     pub upstream_port: u16,
+    pub upstream_spec: EndpointSpec,
     pub upstream_database: str,
     pub user: str,
     pub password: str,
     pub upstream_hosts: Vec<str>,
+    pub upstream_host_specs: Vec<EndpointSpec>,
 }
 
 pub struct Config {
     pub listen_host: str,
     pub listen_port: u16,
+    pub listen_spec: EndpointSpec,
     pub upstream_host: str,
     pub upstream_port: u16,
+    pub upstream_spec: EndpointSpec,
     pub upstream_hosts: Vec<str>,
+    pub upstream_host_specs: Vec<EndpointSpec>,
     pub pool_mode: str,
     pub pool_mode_kind: PoolMode,
     pub auth_type: str,
@@ -46,6 +64,7 @@ pub struct Config {
     pub admin_users: Vec<str>,
     pub metrics_host: str,
     pub metrics_port: u16,
+    pub metrics_spec: EndpointSpec,
     pub client_tls_mode: str,
     pub client_tls_cert_file: str,
     pub client_tls_key_file: str,
@@ -176,7 +195,7 @@ priv fn is_allowed_top_key(key: str) -> bool {
         || key == "databases"
 }
 
-priv fn optional_string_array(entries: Vec<toml.Entry>, key: str) -> Vec<str> fails { ConfigError } {
+priv fn optional_string_array(entries: Vec<toml.Entry>, key: str, max_len: u64) -> Vec<str> fails { ConfigError } {
     let out: Vec<str> = []
     let found = lookup_index(entries, key)
     let .Some(i) = found else {
@@ -186,8 +205,8 @@ priv fn optional_string_array(entries: Vec<toml.Entry>, key: str) -> Vec<str> fa
         for j in 0..items.len() {
             match items[j] {
                 toml.Value.Str { v: s } => {
-                    if s.len() == 0 || s.len() > 64 {
-                        fail ConfigError { msg: "${key} entries must be 1 to 64 bytes" }
+                    if s.len() == 0 || s.len() > max_len {
+                        fail ConfigError { msg: "${key} entries must be 1 to ${max_len} bytes" }
                     }
                     let bytes: [u8] = s
                     if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
@@ -240,24 +259,222 @@ priv fn validate_user_password(password: str) fails { ConfigError } {
     }
 }
 
-priv fn validate_upstream_hosts(hosts: Vec<str>) fails { ConfigError } {
-    for host_entry in hosts {
-        let parts = host_entry.split(":")
-        if parts.len() != 2 {
-            fail ConfigError { msg: "upstream_hosts entries must be host:port" }
+priv fn validate_host_bytes(field: str, host: str) fails { ConfigError } {
+    let bytes: [u8] = host
+    if bytes.len == 0 {
+        fail ConfigError { msg: "${field} host must not be empty" }
+    }
+    if bytes.len > 253 {
+        fail ConfigError { msg: "${field} host must be at most 253 bytes" }
+    }
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == 0 || b < 32 || b == 127 {
+            fail ConfigError { msg: "${field} host must not contain control bytes or whitespace" }
         }
-        if parts[0] != "127.0.0.1" {
-            fail ConfigError { msg: "upstream_hosts host must be 127.0.0.1" }
-        }
-        let host_port: u64 = try {
-            std.num.parse_u64(parts[1])?
-        } catch {
-            _ => fail ConfigError { msg: "upstream_hosts port must be an integer" },
-        }
-        if host_port < 1 || host_port > 65535 {
-            fail ConfigError { msg: "upstream_hosts port must be between 1 and 65535" }
+        if b == 32 {
+            fail ConfigError { msg: "${field} host must not contain whitespace" }
         }
     }
+}
+
+priv fn valid_hostname(host: str) -> bool {
+    let n = host.len
+    if n == 0 || n > 253 {
+        return false
+    }
+    let end = if host.byte(n - 1) == '.' { n - 1 } else { n }
+    if end == 0 {
+        return false
+    }
+    let label_len: u64 = 0
+    let last: u8 = 0
+    for i in 0..end {
+        let b = host.byte(i)
+        if b == '.' {
+            if label_len == 0 || label_len > 63 || last == '-' {
+                return false
+            }
+            label_len = 0
+            last = 0
+            continue
+        }
+        let is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let is_digit = b >= '0' && b <= '9'
+        if !is_alpha && !is_digit && b != '-' && b != '_' {
+            return false
+        }
+        if label_len == 0 && b == '-' {
+            return false
+        }
+        label_len += 1
+        last = b
+    }
+    if label_len == 0 || label_len > 63 || last == '-' {
+        return false
+    }
+    true
+}
+
+priv fn numeric_ip_text(host: str) -> bool {
+    if host.len == 0 {
+        return false
+    }
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if !(b == '.' || (b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_tcp_host(field: str, host: str) fails { ConfigError } {
+    validate_host_bytes(field, host)?
+    let has_colon = std.text.contains(host, ":")
+    if has_colon || numeric_ip_text(host) {
+        let parsed: bool = try {
+            let _ = std.sys.IpAddr.parse(host)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if !parsed {
+            if has_colon {
+                fail ConfigError { msg: "${field} must be a valid IPv6 literal without brackets" }
+            }
+            fail ConfigError { msg: "${field} must be a valid IPv4 address" }
+        }
+        return
+    }
+    if !valid_hostname(host) {
+        fail ConfigError { msg: "${field} must be a valid IPv4 address, IPv6 literal, or hostname" }
+    }
+}
+
+priv fn validate_unix_path(field: str, path: str) fails { ConfigError } {
+    let bytes: [u8] = path
+    if bytes.len == 0 {
+        fail ConfigError { msg: "${field} Unix socket path must not be empty" }
+    }
+    let max_len = std.os.UNIX_PATH_MAX
+    if bytes.len > max_len {
+        fail ConfigError { msg: "${field} Unix socket path must be at most ${max_len} bytes" }
+    }
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len {
+        fail ConfigError { msg: "${field} Unix socket path must not contain a NUL byte" }
+    }
+}
+
+priv fn unix_socket_path_in_dir(dir: str, port: u16) -> str {
+    if std.text.ends_with(dir, "/") {
+        "${dir}.s.PGSQL.${port}"
+    } else {
+        "${dir}/.s.PGSQL.${port}"
+    }
+}
+
+priv fn parse_port_text(field: str, text: str) -> u16 fails { ConfigError } {
+    if text.len == 0 {
+        fail ConfigError { msg: "${field} port must be an integer" }
+    }
+    let port: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail ConfigError { msg: "${field} port must be an integer" },
+    }
+    if port < 1 || port > 65535 {
+        fail ConfigError { msg: "${field} port must be between 1 and 65535" }
+    }
+    port.to_u16()
+}
+
+priv fn parse_host_endpoint(field: str, host: str, port: u16, allow_star: bool) -> EndpointSpec fails { ConfigError } {
+    if allow_star && host == "*" {
+        return EndpointSpec.Tcp { host: "0.0.0.0", port }
+    }
+    if std.text.starts_with(host, "unix:") {
+        let path = host[5..].clone()
+        validate_unix_path(field, path)?
+        return EndpointSpec.Unix { path }
+    }
+    if std.text.starts_with(host, "/") {
+        let path = unix_socket_path_in_dir(host, port)
+        validate_unix_path(field, path)?
+        return EndpointSpec.Unix { path }
+    }
+    validate_tcp_host(field, host)?
+    EndpointSpec.Tcp { host: host.clone(), port }
+}
+
+priv fn parse_upstream_host_entry(field: str, entry: str, listen_port: u16) -> EndpointSpec fails { ConfigError } {
+    if std.text.starts_with(entry, "unix:") {
+        let path = entry[5..].clone()
+        validate_unix_path(field, path)?
+        return EndpointSpec.Unix { path }
+    }
+    if std.text.starts_with(entry, "[") {
+        let close_opt: Option<u64> = for i in 1..entry.len {
+            if entry.byte(i) == ']' {
+                break Option.Some(i)
+            }
+        } else {
+            Option.None
+        }
+        let .Some(close) = close_opt else {
+            fail ConfigError { msg: "${field} entries must be host:port, [ipv6]:port, or unix:/path" }
+        }
+        if close + 1 >= entry.len || entry.byte(close + 1) != ':' {
+            fail ConfigError { msg: "${field} entries must be host:port, [ipv6]:port, or unix:/path" }
+        }
+        let host = entry[1..close].clone()
+        if !std.text.contains(host, ":") {
+            fail ConfigError { msg: "${field} bracketed host must be an IPv6 literal" }
+        }
+        validate_tcp_host(field, host)?
+        let port = parse_port_text(field, entry[close + 2..])?
+        if port == listen_port {
+            fail ConfigError { msg: "${field} port must differ from listen_port" }
+        }
+        return EndpointSpec.Tcp { host, port }
+    }
+    let colon: u64 = 0
+    let has_colon = false
+    for i in 0..entry.len {
+        if entry.byte(i) == ':' {
+            colon = i
+            has_colon = true
+        }
+    }
+    if !has_colon {
+        fail ConfigError { msg: "${field} entries must be host:port, [ipv6]:port, or unix:/path" }
+    }
+    let host = entry[..colon].clone()
+    if host.len == 0 {
+        fail ConfigError { msg: "${field} host must not be empty" }
+    }
+    if std.text.contains(host, ":") {
+        fail ConfigError { msg: "${field} IPv6 host must use [ipv6]:port" }
+    }
+    let port = parse_port_text(field, entry[colon + 1..])?
+    if port == listen_port {
+        fail ConfigError { msg: "${field} port must differ from listen_port" }
+    }
+    if std.text.starts_with(host, "/") {
+        let path = unix_socket_path_in_dir(host, port)
+        validate_unix_path(field, path)?
+        return EndpointSpec.Unix { path }
+    }
+    validate_tcp_host(field, host)?
+    EndpointSpec.Tcp { host, port }
+}
+
+priv fn parse_upstream_hosts(field: str, hosts: Vec<str>, listen_port: u16) -> Vec<EndpointSpec> fails { ConfigError } {
+    let specs: Vec<EndpointSpec> = []
+    for entry in hosts {
+        specs.push(parse_upstream_host_entry(field, entry, listen_port)?)
+    }
+    specs
 }
 
 priv fn validate_database_name(name: str) fails { ConfigError } {
@@ -321,9 +538,6 @@ priv fn parse_databases(
                     }
                     names.push(name.clone())
                     let upstream_host: str = optional_string(de, "upstream_host", default_host)?
-                    if upstream_host != "127.0.0.1" {
-                        fail ConfigError { msg: "database upstream_host must be 127.0.0.1" }
-                    }
                     let port_i: i64 = optional_int(de, "upstream_port", default_port_i)?
                     if port_i < 1 || port_i > 65535 {
                         fail ConfigError { msg: "database upstream_port must be between 1 and 65535" }
@@ -332,6 +546,7 @@ priv fn parse_databases(
                         fail ConfigError { msg: "database upstream_port must differ from listen_port" }
                     }
                     let upstream_port: u16 = port_i.to_u16()
+                    let upstream_spec: EndpointSpec = parse_host_endpoint("database upstream_host", upstream_host, upstream_port, false)?
                     let upstream_database: str = if lookup_index(de, "upstream_database") is .Some(_) {
                         optional_string(de, "upstream_database", "")?
                     } else if name == "*" {
@@ -355,16 +570,18 @@ priv fn parse_databases(
                         validate_user_name(user)?
                         validate_user_password(password)?
                     }
-                    let upstream_hosts: Vec<str> = optional_string_array(de, "upstream_hosts")?
-                    validate_upstream_hosts(upstream_hosts)?
+                    let upstream_hosts: Vec<str> = optional_string_array(de, "upstream_hosts", 300)?
+                    let upstream_host_specs: Vec<EndpointSpec> = parse_upstream_hosts("database upstream_hosts", upstream_hosts, listen_port_i.to_u16())?
                     out.push(DatabaseConfig {
                         name,
                         upstream_host,
                         upstream_port,
+                        upstream_spec,
                         upstream_database,
                         user,
                         password,
                         upstream_hosts,
+                        upstream_host_specs,
                     })
                 },
                 _ => fail ConfigError { msg: "databases must be an array of tables" },
@@ -424,16 +641,26 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         }
     }
 
+    let listen_port_i: i64 = required_int(entries, "listen_port")?
+    let upstream_port_i: i64 = required_int(entries, "upstream_port")?
+    if listen_port_i < 1 || listen_port_i > 65535 {
+        fail ConfigError { msg: "listen_port must be between 1 and 65535" }
+    }
+    if upstream_port_i < 1 || upstream_port_i > 65535 {
+        fail ConfigError { msg: "upstream_port must be between 1 and 65535" }
+    }
+    if listen_port_i == upstream_port_i {
+        fail ConfigError { msg: "listen_port must differ from upstream_port" }
+    }
+    let listen_port: u16 = listen_port_i.to_u16()
+    let upstream_port: u16 = upstream_port_i.to_u16()
+
     let listen_host: str = optional_string(entries, "listen_host", "127.0.0.1")?
-    if listen_host != "127.0.0.1" {
-        fail ConfigError { msg: "listen_host must be 127.0.0.1" }
-    }
+    let listen_spec: EndpointSpec = parse_host_endpoint("listen_host", listen_host, listen_port, true)?
     let upstream_host: str = optional_string(entries, "upstream_host", "127.0.0.1")?
-    if upstream_host != "127.0.0.1" {
-        fail ConfigError { msg: "upstream_host must be 127.0.0.1" }
-    }
-    let upstream_hosts: Vec<str> = optional_string_array(entries, "upstream_hosts")?
-    validate_upstream_hosts(upstream_hosts)?
+    let upstream_spec: EndpointSpec = parse_host_endpoint("upstream_host", upstream_host, upstream_port, false)?
+    let upstream_hosts: Vec<str> = optional_string_array(entries, "upstream_hosts", 300)?
+    let upstream_host_specs: Vec<EndpointSpec> = parse_upstream_hosts("upstream_hosts", upstream_hosts, listen_port)?
     let pool_mode: str = optional_string(entries, "pool_mode", "session")?
     if pool_mode != "session" && pool_mode != "transaction" && pool_mode != "statement" {
         fail ConfigError { msg: "pool_mode must be session, transaction, or statement" }
@@ -457,19 +684,17 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         fail ConfigError { msg: "auth_query requires auth_user and auth_password" }
     }
     let admin_db: str = optional_string(entries, "admin_db", "")?
-    let admin_users: Vec<str> = optional_string_array(entries, "admin_users")?
+    let admin_users: Vec<str> = optional_string_array(entries, "admin_users", 64)?
     if admin_db.len() > 0 && admin_users.len() == 0 {
         fail ConfigError { msg: "admin_db requires admin_users" }
-    }
-    let metrics_host: str = optional_string(entries, "metrics_host", "127.0.0.1")?
-    if metrics_host != "127.0.0.1" && metrics_host != "0.0.0.0" {
-        fail ConfigError { msg: "metrics_host must be 127.0.0.1 or 0.0.0.0" }
     }
     let metrics_port_i: i64 = optional_int(entries, "metrics_port", 0)?
     if metrics_port_i < 0 || metrics_port_i > 65535 {
         fail ConfigError { msg: "metrics_port must be between 0 and 65535" }
     }
     let metrics_port = metrics_port_i.to_u16()
+    let metrics_host: str = optional_string(entries, "metrics_host", "127.0.0.1")?
+    let metrics_spec: EndpointSpec = parse_host_endpoint("metrics_host", metrics_host, metrics_port, true)?
 
     let client_tls_mode: str = optional_string(entries, "client_tls_mode", "disable")?
     if client_tls_mode != "disable" && client_tls_mode != "allow" && client_tls_mode != "prefer" && client_tls_mode != "require" {
@@ -490,20 +715,6 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     if upstream_tls_mode != "disable" && upstream_tls_ca_file.len() == 0 {
         fail ConfigError { msg: "upstream TLS requires upstream_tls_ca_file" }
     }
-
-    let listen_port_i: i64 = required_int(entries, "listen_port")?
-    let upstream_port_i: i64 = required_int(entries, "upstream_port")?
-    if listen_port_i < 1 || listen_port_i > 65535 {
-        fail ConfigError { msg: "listen_port must be between 1 and 65535" }
-    }
-    if upstream_port_i < 1 || upstream_port_i > 65535 {
-        fail ConfigError { msg: "upstream_port must be between 1 and 65535" }
-    }
-    if listen_port_i == upstream_port_i {
-        fail ConfigError { msg: "listen_port must differ from upstream_port" }
-    }
-    let listen_port: u16 = listen_port_i.to_u16()
-    let upstream_port: u16 = upstream_port_i.to_u16()
 
     let pool_size_i: i64 = optional_int(entries, "pool_size", 10)?
     let max_client_conn_i: i64 = optional_int(entries, "max_client_conn", 100)?
@@ -545,7 +756,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     if idle_transaction_timeout_i < 0 {
         fail ConfigError { msg: "idle_transaction_timeout_ms must be at least 0" }
     }
-    let ignore_startup_parameters: Vec<str> = optional_string_array(entries, "ignore_startup_parameters")?
+    let ignore_startup_parameters: Vec<str> = optional_string_array(entries, "ignore_startup_parameters", 64)?
     let connect_timeout_i: i64 = optional_int(entries, "connect_timeout_ms", 5000)?
     if connect_timeout_i <= 0 {
         fail ConfigError { msg: "connect_timeout_ms must be greater than 0" }
@@ -580,9 +791,12 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     Config {
         listen_host,
         listen_port,
+        listen_spec,
         upstream_host,
         upstream_port,
+        upstream_spec,
         upstream_hosts,
+        upstream_host_specs,
         pool_mode,
         pool_mode_kind,
         auth_type,
@@ -593,6 +807,7 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         admin_users,
         metrics_host,
         metrics_port,
+        metrics_spec,
         client_tls_mode,
         client_tls_cert_file,
         client_tls_key_file,
@@ -661,23 +876,4 @@ pub fn find_database_index(cfg: Config, name: str) -> Option<u64> {
     .None
 }
 
-pub fn database_upstream_port(cfg: Config, index: u64) -> u16 {
-    if index >= cfg.databases.len() {
-        return cfg.upstream_port
-    }
-    let hosts = cfg.databases[index].upstream_hosts
-    if hosts.len() > 0 {
-        let parts = hosts[0].split(":")
-        if parts.len() == 2 {
-            let parsed: u64 = try {
-                std.num.parse_u64(parts[1])?
-            } catch {
-                _ => 0,
-            }
-            if parsed >= 1 && parsed <= 65535 {
-                return parsed.to_u16()
-            }
-        }
-    }
-    cfg.databases[index].upstream_port
-}
+

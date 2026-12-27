@@ -296,11 +296,6 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                             .Some(idx) => idx + 1,
                             .None => 0,
                         }
-                        let auth_port: u16 = if route_id > 0 {
-                            bloodpool.config.database_upstream_port(s.cfg, route_id - 1)
-                        } else {
-                            s.cfg.upstream_port
-                        }
                         let app_name: str = match app_opt {
                             .Some(name) => name,
                             .None => "bloodpool",
@@ -326,6 +321,10 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                     let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthQueryStarted)
                                     s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
                                     note_timer_deadline(mut s, s.clients[ci].deadline_ms)
+                                    let targets: Vec<bloodpool.upstream.ConnectTarget> = Vec.new<bloodpool.upstream.ConnectTarget>()
+                                    for ti in 0..s.routes[route_id].targets.len() {
+                                        targets.push(bloodpool.upstream.ConnectTarget.duplicate(s.routes[route_id].targets[ti]))
+                                    }
                                     let job = AuthQueryJob {
                                         stop: false,
                                         client_id: s.clients[ci].id,
@@ -334,7 +333,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                         auth_query: s.cfg.auth_query.clone(),
                                         auth_user: s.cfg.auth_user.clone(),
                                         auth_password: s.cfg.auth_password.clone(),
-                                        upstream_port: auth_port,
+                                        targets: targets,
                                         connect_timeout_ms: s.cfg.connect_timeout_ms,
                                         now: now,
                                     }

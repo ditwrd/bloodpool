@@ -170,7 +170,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
     }
 }
 
-fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let trimmed = sql.trim()
     let command = if trimmed.ends_with(";") {
         trimmed[0..trimmed.len() - 1].trim()
@@ -255,7 +255,7 @@ fn handle_admin_query(mut s: Server, ci: u64, sql: str, now: u64) needs { std.sy
     s.clients[ci].outbox.push_bytes(bloodpool.protocol.ready_for_query('I'))
 }
 
-fn process_admin_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+fn process_admin_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
     temp.clear()
     match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
@@ -311,7 +311,7 @@ fn process_admin_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std
     }
 }
 
-pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, hangup: bool, error: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, hangup: bool, error: bool, now: u64) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if ci >= s.clients.len() {
         return
     }

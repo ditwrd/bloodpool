@@ -302,27 +302,6 @@ fn start_probe_idle(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Ne
     }
 }
 
-fn build_route_addrs(fallback_port: u16, hosts: Vec<str>) -> Vec<std.sys.SocketAddr> {
-    let addrs: Vec<std.sys.SocketAddr> = []
-    if hosts.len() > 0 {
-        for host_entry in hosts {
-            let parts = host_entry.split(":")
-            let parsed_port: u64 = try {
-                std.num.parse_u64(parts[1])?
-            } catch {
-                _ => 0,
-            }
-            if parsed_port >= 1 && parsed_port <= 65535 {
-                addrs.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, parsed_port.to_u16()))
-            }
-        }
-    }
-    if addrs.len() == 0 {
-        addrs.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, fallback_port))
-    }
-    addrs
-}
-
 fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Waiter, now: u64, start_index: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let ci = client_index(s, waiter.client_id)
     let .Some(c_idx) = ci else {
@@ -336,31 +315,53 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
     let route_id = s.clients[c_idx].route_id
     let application_name = s.clients[c_idx].application_name.clone()
     let client_encoding = s.clients[c_idx].client_encoding.clone()
-    let addrs_len = s.routes[route_id].addrs.len()
+    let targets_len = s.routes[route_id].targets.len()
     let attempt = start_index
     let chosen_fd: Option<i32> = .None
     let chosen_index = 0
     let connected_now = false
-    while attempt < addrs_len && chosen_fd is .None {
-        let started: Option<std.os.TcpConnectStart> = try {
-            .Some(std.sys.Net.connect_start(s.routes[route_id].addrs[attempt])?)
-        } catch {
-            _ => .None,
-        }
-        match started {
-            .None => {
-                attempt += 1
+    while attempt < targets_len && chosen_fd is .None {
+        let target = bloodpool.upstream.ConnectTarget.duplicate(s.routes[route_id].targets[attempt])
+        match target {
+            .Tcp { addr } => {
+                let started: Option<std.os.TcpConnectStart> = try {
+                    .Some(std.sys.Net.connect_start(addr)?)
+                } catch {
+                    _ => .None,
+                }
+                match started {
+                    .None => {
+                        attempt += 1
+                    },
+                    .Some(start) => {
+                        match start {
+                            .Connected { fd: fd } => {
+                                chosen_fd = .Some(std.os.into_raw(move fd))
+                                chosen_index = attempt
+                                connected_now = true
+                            },
+                            .InProgress { fd: fd } => {
+                                chosen_fd = .Some(std.os.into_raw(move fd))
+                                chosen_index = attempt
+                            },
+                        }
+                    },
+                }
             },
-            .Some(start) => {
-                match start {
-                    .Connected { fd: fd } => {
+            .Unix { path } => {
+                let connected: Option<std.os.Fd> = try {
+                    .Some(std.os.unix_connect_nonblocking(path)?)
+                } catch {
+                    _ => .None,
+                }
+                match connected {
+                    .None => {
+                        attempt += 1
+                    },
+                    .Some(fd) => {
                         chosen_fd = .Some(std.os.into_raw(move fd))
                         chosen_index = attempt
                         connected_now = true
-                    },
-                    .InProgress { fd: fd } => {
-                        chosen_fd = .Some(std.os.into_raw(move fd))
-                        chosen_index = attempt
                     },
                 }
             },
@@ -409,7 +410,7 @@ fn retry_connecting_backend(mut s: Server, backend_id: u64, now: u64) needs { st
     close_backend_conn(mut s, backend_id)
     match slot_opt {
         .Some(slot) => {
-            if next_index < s.routes[route_id].addrs.len() {
+            if next_index < s.routes[route_id].targets.len() {
                 match client_index(s, slot.owner_client) {
                     .Some(_) => {
                         let waiter = bloodpool.pool.Waiter {
@@ -488,11 +489,11 @@ fn propose_cancel(mut s: Server, pid: u32, secret: u32, now: u64) needs { std.sy
         log_event(s, .Info, "cancel ignored (backend not assigned)")
         return
     }
-    if entry.route_id >= s.routes.len() || entry.addr_index >= s.routes[entry.route_id].addrs.len() {
+    if entry.route_id >= s.routes.len() || entry.addr_index >= s.routes[entry.route_id].targets.len() {
         log_event(s, .Warn, "cancel ignored (route unavailable)")
         return
     }
-    let target = s.routes[entry.route_id].addrs[entry.addr_index]
+    let target = bloodpool.upstream.ConnectTarget.duplicate(s.routes[entry.route_id].targets[entry.addr_index])
     let job = CancelJob {
         stop: false,
         target: target,

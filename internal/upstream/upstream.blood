@@ -1,5 +1,24 @@
 namespace bloodpool.upstream
 
+@derive(Eq)
+pub enum ConnectTarget {
+    Tcp { addr: std.sys.SocketAddr },
+    Unix { path: str },
+}
+
+pub fn ConnectTarget.text(target: ConnectTarget) -> str {
+    match target {
+        .Tcp { addr } => addr.text(),
+        .Unix { path } => "unix:${path}",
+    }
+}
+
+pub fn ConnectTarget.duplicate(target: ConnectTarget) -> ConnectTarget {
+    match target {
+        .Tcp { addr } => .Tcp { addr },
+        .Unix { path } => .Unix { path: path.clone() },
+    }
+}
 
 pub const CONTROL_MAX_FRAME: u64 = 262144
 pub const CONTROL_MAX_INBOX: u64 = 524288

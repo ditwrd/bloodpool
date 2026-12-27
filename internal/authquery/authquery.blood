@@ -202,6 +202,39 @@ priv fn exchange(
     Option<str>.None
 }
 
+priv fn connect_first_target(
+    targets: Vec<bloodpool.upstream.ConnectTarget>,
+    timeout_ms: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let start_ms = std.sys.Clock.now() / 1_000_000
+    let deadline_ms = std.u64.saturating_add(start_ms, timeout_ms)
+    for target in targets {
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        if now_ms >= deadline_ms {
+            break
+        }
+        let remaining_ms = deadline_ms - now_ms
+        let timeout_sec = ((remaining_ms + 999) / 1000).to_i64()
+        let connected: Option<std.os.Fd> = match target {
+            .Tcp { addr } => try {
+                .Some(std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: timeout_sec, nsec: 0 }))?)
+            } catch {
+                _ => .None,
+            },
+            .Unix { path } => try {
+                .Some(std.sys.Unix.connect(path)?)
+            } catch {
+                _ => .None,
+            },
+        }
+        match connected {
+            .Some(fd) => return .Some(fd),
+            .None => {},
+        }
+    }
+    Option<std.os.Fd>.None
+}
+
 pub fn lookup_password_fields(
     auth_query: str,
     auth_user: str,
@@ -209,20 +242,14 @@ pub fn lookup_password_fields(
     connect_timeout_ms: u64,
     username: str,
     database: str,
-    upstream_port: u16,
+    targets: Vec<bloodpool.upstream.ConnectTarget>,
     now: u64,
-) -> Option<str> needs { std.sys.Net, std.sys.Random } {
+) -> Option<str> needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random } {
     if auth_query.len() == 0 || auth_user.len() == 0 {
         return Option<str>.None
     }
     let timeout_ms = if connect_timeout_ms > 0 { connect_timeout_ms } else { 3000 }
-    let timeout_sec = ((timeout_ms + 999) / 1000).to_i64()
-    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, upstream_port)
-    let fd_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: timeout_sec, nsec: 0 }))?)
-    } catch {
-        _ => .None,
-    }
+    let fd_opt = connect_first_target(targets, timeout_ms)
     let .Some(fd_lin) = fd_opt else {
         return Option<str>.None
     }

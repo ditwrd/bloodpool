@@ -15,7 +15,7 @@ A compact PostgreSQL connection pooler written in Blood.
 
 Bloodpool is a PostgreSQL connection pooler written in Blood. A connection pooler reuses connections to the upstream PostgreSQL server across clients. Bloodpool authenticates each client and shares bounded pools of authenticated backends (open connections to PostgreSQL) for each `(user, database)` key.
 
-> Warning: Do not use Bloodpool in production. It is pre-alpha software for local development only. It is not hardened, not audited, and not a security boundary. Bloodpool accepts client and upstream connections only on loopback IPv4 (`127.0.0.1`). The metrics endpoint can listen on `0.0.0.0` when `metrics_host = "0.0.0.0"` is set. User credentials (usernames and passwords) are stored in the local TOML configuration. The project tests against pinned PostgreSQL 18.7 and Blood 0.0.22.
+> Warning: Do not use Bloodpool in production. It is pre-alpha software and is not hardened, audited, or a security boundary. Bloodpool can listen on and connect to loopback, non-loopback TCP, IPv6, hostnames, and Unix sockets. The default configuration stays on loopback IPv4 (`127.0.0.1`). If you expose a listener beyond loopback, use client TLS, network access controls, and non-default credentials. User credentials (usernames and passwords) are stored in the local TOML configuration. The project tests against pinned PostgreSQL 18.7 and Blood 0.0.22.
 
 ## Quick start
 
@@ -79,7 +79,7 @@ Stop Bloodpool with `Ctrl-C` or `SIGTERM`. The example configuration contains th
 - A prepared statement is a named query template that PostgreSQL parses once. Prepared-statement tracking and rewriting work in transaction mode. The LRU (least recently used) cache has capacity `max_prepared_statements`. `DEALLOCATE` and `DISCARD ALL` do not leak stale statements.
 - Bloodpool forwards the startup parameters `application_name`, `client_encoding`, and `options`. You can set `ignore_startup_parameters`.
 - A cancel key is a token that lets a client cancel its query. Bloodpool maps each synthetic client cancel key to the real upstream cancel request in session, transaction, and statement modes. A pooled client gets a synthetic key during authentication. Bloodpool binds that key to the real upstream backend while the client owns it and ignores cancels when the client has no backend. The pool discards routed-cancel backends after the client releases them.
-- Bloodpool supports ordered failover and health checks across multiple loopback `host:port` upstream entries.
+- Bloodpool supports ordered failover and health checks across multiple upstream entries. Entries accept `host:port`, `[ipv6]:port`, `/socket-dir:port`, and `unix:/socket-path` forms. Hostnames resolve through DNS at startup, and every resolved address joins the failover order.
 
 ### Authentication and TLS
 
@@ -101,7 +101,7 @@ Stop Bloodpool with `Ctrl-C` or `SIGTERM`. The example configuration contains th
 
 ### Not supported
 
-- Bloodpool does not support hostnames, DNS, IPv6, non-loopback client or upstream addresses, or Unix sockets.
+- Bloodpool does not support dynamic DNS re-resolution after startup. A hostname resolves once when Bloodpool binds listeners and builds upstream routes, so DNS or address changes require a restart.
 - Bloodpool does not support GSS encryption, SCRAM channel binding, PAM or certificate client authentication, the replication protocol, or CopyBoth (`W`) streaming.
 - Bloodpool does not support daemonization (running as a background service), multi-process execution, or hot reload of the listen address, TLS, or pool size. Bloodpool is one multithreaded process: one epoll loop plus worker threads for blocking authentication lookups and cancel forwarding.
 - Bloodpool does not include production hardening or auditing.
@@ -190,14 +190,14 @@ See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with commen
 
 | Key | Default | Behavior |
 |---|---|---|
-| `listen_host`, `listen_port` | `"127.0.0.1"`, required | Client connection address. Bloodpool accepts only literal `127.0.0.1`. The port is `1..65535` and must differ from `upstream_port`. |
-| `upstream_host`, `upstream_port` | `"127.0.0.1"`, required | Bloodpool connects to one upstream PostgreSQL endpoint. Bloodpool accepts only loopback addresses. |
-| `upstream_hosts` | `[]` | Optional ordered list of `127.0.0.1:port` failover endpoints. When this list is not empty, it replaces the single upstream. |
+| `listen_host`, `listen_port` | `"127.0.0.1"`, required | Client listen address. The host accepts an IPv4 address, IPv6 literal, hostname, `*` (`0.0.0.0`), a Unix socket directory path such as `/tmp/pg` (creates `/tmp/pg/.s.PGSQL.<listen_port>`), or an exact socket path with `unix:/path`. The port is `1..65535` and must differ from `upstream_port`. |
+| `upstream_host`, `upstream_port` | `"127.0.0.1"`, required | Primary upstream PostgreSQL endpoint. The host accepts an IPv4 address, IPv6 literal, hostname, Unix socket directory path (connects to `/dir/.s.PGSQL.<upstream_port>`), or `unix:/path`. Hostnames resolve at startup. |
+| `upstream_hosts` | `[]` | Optional ordered list of failover endpoints in `host:port`, `[ipv6]:port`, `/socket-dir:port`, or `unix:/path` form. When this list is not empty, it replaces the single upstream. |
 | `pool_mode` | `"session"` | Selects the pool mode: `"session"`, `"transaction"`, or `"statement"`. |
 | `auth_type` | `"cleartext"` | Selects the client login method: `"cleartext"`, `"md5"`, `"scram-sha-256"`, or `"trust"`. |
 | `auth_query`, `auth_user`, `auth_password` | `""` | Optional authentication lookup query. It requires both lookup credentials. |
 | `admin_db`, `admin_users` | `""`, `[]` | Admin database name and allow-listed usernames. `admin_db` requires at least one user. |
-| `metrics_host`, `metrics_port` | `"127.0.0.1"`, `0` | Metrics HTTP endpoint. The host is `127.0.0.1` or `0.0.0.0`. The value `0` disables metrics. |
+| `metrics_host`, `metrics_port` | `"127.0.0.1"`, `0` | Metrics HTTP endpoint. The host accepts the same endpoint forms as `listen_host`. The value `0` disables metrics. For a Unix socket, set a non-zero `metrics_port` to enable the listener; `unix:/path` uses the exact path and a directory path creates `/dir/.s.PGSQL.<metrics_port>`. |
 | `client_tls_mode`, `client_tls_cert_file`, `client_tls_key_file`, `client_tls_server_name` | `"disable"`, `""`, `""`, `"localhost"` | Client TLS mode is `disable`, `allow`, `prefer`, or `require`. TLS requires a certificate and key file. |
 | `upstream_tls_mode`, `upstream_tls_ca_file`, `upstream_tls_server_name` | `"disable"`, `""`, `"localhost"` | Upstream TLS mode is `disable`, `require`, `verify-ca`, or `verify-full`. TLS requires a certificate authority file. |
 | `pool_size` | `10` | The backend limit for each `(user, database)` key. The value must be `>= 1` and `<= max_server_conns`. |
@@ -213,7 +213,7 @@ See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with commen
 | `shutdown_timeout_ms` | `10000` | The time limit for a graceful shutdown. The value must be `> 0`. |
 | `log_level` | `"info"` | The log level. Valid values are `error`, `warn`, `info`, and `debug`. |
 | `[[users]]` | required | Non-empty array of `{ name, password }`. Names are unique 1..63-byte UTF-8 values. Passwords are 1..1024-byte UTF-8 values. Both are NUL-free. |
-| `[[databases]]` | `[]` | Optional non-empty array of `{ name, upstream_host?, upstream_port?, upstream_database?, user?, password?, upstream_hosts? }`. Names are unique. Exact matches run before `*`. `user` and `password` must be set together. The upstream database defaults to the client database name, except for `*`, which defaults to pass-through. `upstream_hosts` and the port value must differ from `listen_port`. |
+| `[[databases]]` | `[]` | Optional non-empty array of `{ name, upstream_host?, upstream_port?, upstream_database?, user?, password?, upstream_hosts? }`. Names are unique. Exact matches run before `*`. `user` and `password` must be set together. The upstream database defaults to the client database name, except for `*`, which defaults to pass-through. `upstream_host` accepts the same endpoint forms as global `upstream_host`, and `upstream_hosts` uses the same failover entry forms as global `upstream_hosts`. `upstream_hosts` and the port value must differ from `listen_port`. |
 
 `SIGHUP` reloads `users`, `auth_query` credentials, `admin_users`, and `log_level`. Authentication type, listen address, TLS, pool, timeout, and `[[databases]]` mapping configuration require a restart.
 

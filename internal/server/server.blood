@@ -1,6 +1,6 @@
 namespace bloodpool.server
 
-fn cleanup_server(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+fn cleanup_server(mut s: Server) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
     while s.clients.len() > 0 {
         let .Some(c) = take_client_at(mut s, 0) else {
             break
@@ -16,14 +16,8 @@ fn cleanup_server(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
         }
         consume_backend_conn(move b)
     }
-    if s.listener_active {
-        close_fd(s.listener_fd)
-        s.listener_active = false
-    }
-    if s.metrics_active {
-        close_fd(s.metrics_fd)
-        s.metrics_active = false
-    }
+    close_client_listeners(mut s)
+    close_metrics_listeners(mut s)
     std.sys.Poll.close(mut s.poll) ?? ()
 }
 
@@ -68,8 +62,10 @@ fn reload_config(mut s: Server, path: str) needs { std.sys.Fs, std.sys.Stdio } {
 
 pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
     std.sys.Fs,
+    std.sys.Dns,
     std.sys.Clock,
     std.sys.Net,
+    std.sys.Unix,
     std.os.Libc,
     std.sys.Poll,
     std.sys.Random,
@@ -77,44 +73,73 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
     std.sys.Signals,
     std.tasks.Tasks,
 } {
+    let default_targets_opt = resolve_route(cfg.upstream_spec, cfg.upstream_host_specs)
+    let .Some(default_targets) = default_targets_opt else {
+        std.sys.Stdio.eprintln("[bloodpool error] could not resolve upstream_host or upstream_hosts")
+        return 1
+    }
+    let routes: Vec<UpstreamRoute> = Vec.new<UpstreamRoute>()
+    routes.push(UpstreamRoute { targets: default_targets })
+    for i in 0..cfg.databases.len() {
+        let db_targets_opt = resolve_route(cfg.databases[i].upstream_spec, cfg.databases[i].upstream_host_specs)
+        let .Some(db_targets) = db_targets_opt else {
+            std.sys.Stdio.eprintln("[bloodpool error] could not resolve database upstream endpoint")
+            return 1
+        }
+        routes.push(UpstreamRoute { targets: db_targets })
+    }
+    let listeners_opt = bind_endpoint(cfg.listen_spec)
+    let .Some(listeners) = listeners_opt else {
+        std.sys.Stdio.eprintln("[bloodpool error] could not bind listener")
+        return 1
+    }
+    let metrics_listeners_opt: Option<Vec<Listener>> = if cfg.metrics_port > 0 {
+        bind_endpoint(cfg.metrics_spec)
+    } else {
+        Option.Some(Vec.new<Listener>())
+    }
+    let .Some(metrics_listeners) = metrics_listeners_opt else {
+        close_bound_listeners(move listeners)
+        std.sys.Stdio.eprintln("[bloodpool error] could not bind metrics listener")
+        return 1
+    }
     let poll_opt: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
     } catch {
         _ => .None,
     }
     let .Some(poll) = poll_opt else {
+        close_bound_listeners(move listeners)
+        close_bound_listeners(move metrics_listeners)
         std.sys.Stdio.eprintln("[bloodpool error] could not open poller")
         return 1
     }
-    let loopback = std.sys.Ipv4Addr.from_bits(2130706433)
-    let listen_addr = std.sys.SocketAddr.v4(loopback, cfg.listen_port)
-    let listener_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Net.listen(listen_addr, std.sys.ListenOptions {})?)
-    } catch {
-        _ => .None,
-    }
-    let .Some(listener_fd_lin) = listener_opt else {
-        std.sys.Poll.close(mut poll) ?? ()
-        std.sys.Stdio.eprintln("[bloodpool error] could not bind listener")
-        return 1
-    }
-    let listener_nb = try {
-        std.sys.Net.set_nonblocking(listener_fd_lin, true)?
+    let listeners_registered = for i in 0..listeners.len() {
+        if !set_watch(mut poll, listeners[i].fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable), false) {
+            break false
+        }
+    } else {
         true
-    } catch {
-        _ => false,
     }
-    if !listener_nb {
-        std.sys.Net.close_quiet(move listener_fd_lin)
-        std.sys.Poll.close(mut poll) ?? ()
-        std.sys.Stdio.eprintln("[bloodpool error] could not configure listener")
-        return 1
-    }
-    let listener_fd = std.os.into_raw(move listener_fd_lin)
-    if !set_watch(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable), false) {
-        close_fd(listener_fd)
+    if !listeners_registered {
+        close_bound_listeners(move listeners)
+        close_bound_listeners(move metrics_listeners)
         std.sys.Poll.close(mut poll) ?? ()
         std.sys.Stdio.eprintln("[bloodpool error] could not register listener")
+        return 1
+    }
+    let metrics_registered = for i in 0..metrics_listeners.len() {
+        if !set_watch(mut poll, metrics_listeners[i].fd, METRICS_TOKEN, std.sys.Interest.of(.Readable), false) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !metrics_registered {
+        close_bound_listeners(move listeners)
+        close_bound_listeners(move metrics_listeners)
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("[bloodpool error] could not register metrics listener")
         return 1
     }
     let sig_list = Vec.new<std.sys.Signal>()
@@ -127,7 +152,8 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         _ => .None,
     }
     let .Some(sigs) = sigs_opt else {
-        close_fd(listener_fd)
+        close_bound_listeners(move listeners)
+        close_bound_listeners(move metrics_listeners)
         std.sys.Poll.close(mut poll) ?? ()
         std.sys.Stdio.eprintln("[bloodpool error] could not open signal watcher")
         return 1
@@ -141,60 +167,11 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
     }
     if !sig_watch_ok {
         std.sys.Signals.close(move sigs) ?? ()
-        close_fd(listener_fd)
+        close_bound_listeners(move listeners)
+        close_bound_listeners(move metrics_listeners)
         std.sys.Poll.close(mut poll) ?? ()
         std.sys.Stdio.eprintln("[bloodpool error] could not register signals")
         return 1
-    }
-    let metrics_fd = 0
-    let metrics_active = false
-    if cfg.metrics_port > 0 {
-        let metrics_bits: u32 = if cfg.metrics_host == "0.0.0.0" { 0 } else { 2130706433 }
-        let metrics_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(metrics_bits), cfg.metrics_port)
-        let m_opt: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.listen(metrics_addr, std.sys.ListenOptions {})?)
-        } catch {
-            _ => .None,
-        }
-        let .Some(m_fd_lin) = m_opt else {
-            std.sys.Signals.close(move sigs) ?? ()
-            close_fd(listener_fd)
-            std.sys.Poll.close(mut poll) ?? ()
-            std.sys.Stdio.eprintln("[bloodpool error] could not bind metrics listener")
-            return 1
-        }
-        let m_nb = try {
-            std.sys.Net.set_nonblocking(m_fd_lin, true)?
-            true
-        } catch {
-            _ => false,
-        }
-        if !m_nb {
-            std.sys.Net.close_quiet(move m_fd_lin)
-            std.sys.Signals.close(move sigs) ?? ()
-            close_fd(listener_fd)
-            std.sys.Poll.close(mut poll) ?? ()
-            std.sys.Stdio.eprintln("[bloodpool error] could not configure metrics listener")
-            return 1
-        }
-        let m_raw = std.os.into_raw(move m_fd_lin)
-        if !set_watch(mut poll, m_raw, METRICS_TOKEN, std.sys.Interest.of(.Readable), false) {
-            close_fd(m_raw)
-            std.sys.Signals.close(move sigs) ?? ()
-            close_fd(listener_fd)
-            std.sys.Poll.close(mut poll) ?? ()
-            std.sys.Stdio.eprintln("[bloodpool error] could not register metrics listener")
-            return 1
-        }
-        metrics_fd = m_raw
-        metrics_active = true
-    }
-    let routes: Vec<UpstreamRoute> = []
-    let default_route_addrs = build_route_addrs(cfg.upstream_port, cfg.upstream_hosts)
-    routes.push(UpstreamRoute { addrs: default_route_addrs })
-    for i in 0..cfg.databases.len() {
-        let db_route_addrs = build_route_addrs(cfg.databases[i].upstream_port, cfg.databases[i].upstream_hosts)
-        routes.push(UpstreamRoute { addrs: db_route_addrs })
     }
     let client_cert_pem: Vec<u8> = if cfg.client_tls_mode != "disable" {
         try {
@@ -230,11 +207,9 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         _ => .None,
     }
     let .Some(worker_waker) = waker_opt else {
-        if metrics_active {
-            close_fd(metrics_fd)
-        }
         std.sys.Signals.close(move sigs) ?? ()
-        close_fd(listener_fd)
+        close_bound_listeners(move listeners)
+        close_bound_listeners(move metrics_listeners)
         std.sys.Poll.close(mut poll) ?? ()
         std.sys.Stdio.eprintln("[bloodpool error] could not open worker waker")
         return 1
@@ -249,8 +224,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         cfg: cfg,
         poll: poll,
         timers: std.sys.TimerHeap.new(),
-        listener_fd: listener_fd,
-        listener_active: true,
+        listeners: listeners,
         routes: routes,
         pool: pool_state,
         cancel: bloodpool.pool.CancelRouter.new(),
@@ -263,8 +237,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         client_slots: FdSlots.new(),
         backend_slots: FdSlots.new(),
         lifecycle: bloodpool.lifecycle.ServerState.initial(),
-        metrics_fd: metrics_fd,
-        metrics_active: metrics_active,
+        metrics_listeners: metrics_listeners,
         synth_counter: 0,
         connection_seq: 0,
         client_tls_cert_pem: client_cert_pem,
@@ -274,7 +247,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         auth_jobs: auth_jobs_sink,
         cancel_jobs: cancel_jobs_sink,
     }
-    log_event(s, .Info, "listening port=${s.cfg.listen_port} upstream_port=${s.cfg.upstream_port} pool_size=${s.cfg.pool_size} max_client_conn=${s.cfg.max_client_conn} max_server_conns=${s.cfg.max_server_conns}")
+    log_event(s, .Info, "listening host=${s.cfg.listen_host} port=${s.cfg.listen_port} upstream_port=${s.cfg.upstream_port} pool_size=${s.cfg.pool_size} max_client_conn=${s.cfg.max_client_conn} max_server_conns=${s.cfg.max_server_conns}")
     let ready = Vec.with_capacity(std.sys.Poll.batch_capacity())
     let exit_code: u8 = scope {
         let auth_worker_1 = fork { run_auth_worker(auth_jobs_ch, auth_results_ch, worker_waker) }

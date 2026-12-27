@@ -1,18 +1,23 @@
 # Bloodpool example configuration.
-# Local loopback development configuration with placeholder credentials.
+# Loopback defaults with placeholder credentials.
 
-# Client listener. Only literal 127.0.0.1 is supported.
+# Client listener. Accepts an IPv4 address, IPv6 literal, hostname, "*" (0.0.0.0),
+# a Unix socket directory path such as "/tmp/pg" (uses "/tmp/pg/.s.PGSQL.<listen_port>"),
+# or an exact Unix socket path with "unix:/path".
 listen_host = "127.0.0.1"
 # Client-facing port. Required, 1..65535, must differ from upstream_port.
 listen_port = 6432
 
-# Primary upstream PostgreSQL address. Loopback IPv4 only.
+# Primary upstream PostgreSQL endpoint. Accepts an IPv4 address, IPv6 literal,
+# hostname (resolved at startup), Unix socket directory path "/dir" (uses
+# "/dir/.s.PGSQL.<upstream_port>"), or an exact Unix socket path "unix:/path".
 upstream_host = "127.0.0.1"
 # Primary upstream PostgreSQL port. Required, 1..65535.
 upstream_port = 5432
-# Optional additional upstream endpoints (host:port entries, loopback only).
-# Health checks remove failed backends and recover them when they return.
-# upstream_hosts = ["127.0.0.1:5433", "127.0.0.1:5434"]
+# Optional additional upstream endpoints. Accepts "host:port", "[ipv6]:port",
+# "/socket-dir:port", or "unix:/socket-path". Entries replace upstream_host when
+# the list is not empty. Health checks remove failed backends and recover them.
+# upstream_hosts = ["127.0.0.1:5433", "db.internal:5434", "[2001:db8::2]:5435", "unix:/tmp/pg.sock"]
 
 # "session", "transaction", or "statement".
 pool_mode = "session"
@@ -57,7 +62,8 @@ auth_type = "scram-sha-256"
 # admin_users = ["postgres"]
 
 # Optional Prometheus metrics listener. Port 0 disables it.
-# metrics_host may be "127.0.0.1" or "0.0.0.0".
+# metrics_host accepts the same forms as listen_host. For a Unix socket, set a
+# non-zero port to enable the listener; "unix:/path" uses the exact path.
 metrics_host = "127.0.0.1"
 metrics_port = 0
 
@@ -86,11 +92,14 @@ password = "bloodpool_test"
 # Optional per-database upstream mappings. Exact names match before "*" wildcard.
 # upstream_database defaults to the client database name (pass through for "*").
 # Omit user/password to authenticate upstream with the client's credentials;
-# set both to use a fixed upstream role. upstream_hosts/port must differ from
-# listen_port. Mapping changes require a restart.
+# set both to use a fixed upstream role. upstream_host accepts the same forms as
+# global upstream_host. upstream_hosts uses the same failover entry forms.
+# upstream_hosts/port must differ from listen_port. Mapping changes require a
+# restart.
 # [[databases]]
 # name = "app"
 # upstream_database = "postgres"
+# upstream_host = "127.0.0.1"
 # upstream_port = 5432
 # user = "postgres"
 # password = "bloodpool_test"

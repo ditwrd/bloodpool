@@ -1,6 +1,6 @@
 Package {
     name: "bloodpool.authquery"
-    caps: [.Net, .Random]
+    caps: [.Net, .Clock, .Random]
     deps: [
         Dep { name: "bloodpool.wire", caps: [] }
         Dep { name: "bloodpool.upstream", caps: [.Random] }

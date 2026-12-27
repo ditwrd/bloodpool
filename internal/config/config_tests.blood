@@ -43,8 +43,30 @@ test "defaults apply to optional keys and required keys parse" {
     let cfg = parse_config(base_config())?
     assert cfg.listen_host == "127.0.0.1"
     assert cfg.listen_port == 6432
+    match cfg.listen_spec {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 6432
+        },
+        _ => assert false,
+    }
     assert cfg.upstream_host == "127.0.0.1"
     assert cfg.upstream_port == 5432
+    match cfg.upstream_spec {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 5432
+        },
+        _ => assert false,
+    }
+    assert cfg.upstream_host_specs.len() == 0
+    match cfg.metrics_spec {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 0
+        },
+        _ => assert false,
+    }
     assert cfg.pool_mode == "session"
     assert cfg.pool_mode_kind == PoolMode.Session
     assert cfg.pool_size == 10
@@ -135,12 +157,31 @@ test "unknown top-level and user keys are rejected" {
 }
 
 test "hosts, pool mode, and log level are validated" {
-    assert error_contains(config_with_extra("listen_host = \"0.0.0.0\""), "listen_host")
-    assert error_contains(config_with_extra("listen_host = \"localhost\""), "listen_host")
     assert error_contains(config_with_extra("listen_host = \"\""), "listen_host")
-    assert error_contains(config_with_extra("upstream_host = \"0.0.0.0\""), "upstream_host")
-    assert error_contains(config_with_extra("upstream_host = \"127.0.0.2\""), "upstream_host")
-    assert error_contains(config_with_extra("upstream_host = \"example.com\""), "upstream_host")
+    assert error_contains(config_with_extra("listen_host = \"bad host\""), "listen_host")
+    assert error_contains(config_with_extra("listen_host = \"999.1.1.1\""), "listen_host")
+    assert error_contains(config_with_extra("listen_host = \"[::1]\""), "listen_host")
+    assert error_contains(config_with_extra("listen_host = \"-bad.example\""), "listen_host")
+    assert error_contains(config_with_extra("upstream_host = \"*\""), "upstream_host")
+    assert error_contains(config_with_extra("upstream_host = \"\""), "upstream_host")
+    assert error_contains(config_with_extra("upstream_host = \"bad:host\""), "upstream_host")
+    assert error_contains(config_with_extra("upstream_host = \"host-\""), "upstream_host")
+    let wildcard = parse_config(config_with_extra("listen_host = \"*\""))?
+    match wildcard.listen_spec {
+        .Tcp { host, port } => {
+            assert host == "0.0.0.0"
+            assert port == 6432
+        },
+        _ => assert false,
+    }
+    let stars = parse_config(config_with_extra("metrics_host = \"*\"\nmetrics_port = 9187\n"))?
+    match stars.metrics_spec {
+        .Tcp { host, port } => {
+            assert host == "0.0.0.0"
+            assert port == 9187
+        },
+        _ => assert false,
+    }
     assert parse_config(config_with_extra("pool_mode = \"transaction\""))?.pool_mode == "transaction"
     assert parse_config(config_with_extra("pool_mode = \"transaction\""))?.pool_mode_kind == PoolMode.Transaction
     assert parse_config(config_with_extra("pool_mode = \"statement\""))?.pool_mode_kind == PoolMode.Statement
@@ -154,6 +195,118 @@ test "hosts, pool mode, and log level are validated" {
     assert error_contains(config_with_extra("upstream_host = true"), "upstream_host")
     assert error_contains(config_with_extra("pool_mode = true"), "pool_mode")
     assert error_contains(config_with_extra("log_level = 2"), "log_level")
+}
+
+test "non-loopback addresses, IPv6, hostnames, and Unix sockets parse" {
+    let tcp = parse_config(config_with_extra("listen_host = \"0.0.0.0\"\nupstream_host = \"db.internal\"\n"))?
+    match tcp.listen_spec {
+        .Tcp { host, port } => {
+            assert host == "0.0.0.0"
+            assert port == 6432
+        },
+        _ => assert false,
+    }
+    match tcp.upstream_spec {
+        .Tcp { host, port } => {
+            assert host == "db.internal"
+            assert port == 5432
+        },
+        _ => assert false,
+    }
+
+    let v6 = parse_config(config_with_extra("listen_host = \"::\"\nupstream_host = \"2001:db8::1\"\nmetrics_port = 9187\nmetrics_host = \"::1\"\n"))?
+    match v6.listen_spec {
+        .Tcp { host, .. } => assert host == "::",
+        _ => assert false,
+    }
+    match v6.upstream_spec {
+        .Tcp { host, .. } => assert host == "2001:db8::1",
+        _ => assert false,
+    }
+    match v6.metrics_spec {
+        .Tcp { host, port } => {
+            assert host == "::1"
+            assert port == 9187
+        },
+        _ => assert false,
+    }
+
+    let unix = parse_config(config_with_extra("listen_host = \"unix:/tmp/bp.sock\"\nupstream_host = \"/var/run/postgresql\"\nmetrics_port = 9187\nmetrics_host = \"/tmp\"\n"))?
+    match unix.listen_spec {
+        .Unix { path } => assert path == "/tmp/bp.sock",
+        _ => assert false,
+    }
+    match unix.upstream_spec {
+        .Unix { path } => assert path == "/var/run/postgresql/.s.PGSQL.5432",
+        _ => assert false,
+    }
+    match unix.metrics_spec {
+        .Unix { path } => assert path == "/tmp/.s.PGSQL.9187",
+        _ => assert false,
+    }
+
+    let trailing = parse_config(config_with_extra("listen_host = \"/tmp/pg/\""))?
+    match trailing.listen_spec {
+        .Unix { path } => assert path == "/tmp/pg/.s.PGSQL.6432",
+        _ => assert false,
+    }
+
+    let max_path: str = "/${std.text.repeat("a", 106)}"
+    let exact = parse_config(config_with_extra("listen_host = \"unix:$max_path\""))?
+    match exact.listen_spec {
+        .Unix { path } => assert path == max_path,
+        _ => assert false,
+    }
+    let too_long_path: str = "/${std.text.repeat("a", 107)}"
+    assert error_contains(config_with_extra("listen_host = \"unix:$too_long_path\""), "listen_host")
+    assert error_contains(config_with_extra("listen_host = \"unix:\""), "listen_host")
+    assert error_contains(config_with_extra("upstream_host = \"unix:/tmp/a\\u0000b\""), "NUL")
+}
+
+test "upstream_hosts accepts IPv4, hostnames, IPv6, and Unix entries" {
+    let text = config_with_extra("upstream_hosts = [\"10.0.0.2:5433\", \"db.internal:5434\", \"[2001:db8::2]:5435\", \"/tmp/pg:5436\", \"unix:/tmp/exact.sock\"]\n")
+    let cfg = parse_config(text)?
+    assert cfg.upstream_host_specs.len() == 5
+    match cfg.upstream_host_specs[0] {
+        .Tcp { host, port } => {
+            assert host == "10.0.0.2"
+            assert port == 5433
+        },
+        _ => assert false,
+    }
+    match cfg.upstream_host_specs[1] {
+        .Tcp { host, port } => {
+            assert host == "db.internal"
+            assert port == 5434
+        },
+        _ => assert false,
+    }
+    match cfg.upstream_host_specs[2] {
+        .Tcp { host, port } => {
+            assert host == "2001:db8::2"
+            assert port == 5435
+        },
+        _ => assert false,
+    }
+    match cfg.upstream_host_specs[3] {
+        .Unix { path } => assert path == "/tmp/pg/.s.PGSQL.5436",
+        _ => assert false,
+    }
+    match cfg.upstream_host_specs[4] {
+        .Unix { path } => assert path == "/tmp/exact.sock",
+        _ => assert false,
+    }
+
+    assert error_contains(config_with_extra("upstream_hosts = [\"host\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"host:abc\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"host:0\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"host:6432\"]\n"), "differ")
+    assert error_contains(config_with_extra("upstream_hosts = [\"::1:5432\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"[2001:db8::2]\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"[2001:db8::2]:0\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"[127.0.0.1]:5432\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"unix:\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("upstream_hosts = [\"a\\u0000b:5432\"]\n"), "NUL")
 }
 
 test "ports are required, ranged, distinct, and typed" {
@@ -288,18 +441,71 @@ test "database mappings parse defaults and resolution order" {
     assert cfg.databases[1].upstream_port == 5433
     assert cfg.databases[1].user == "backend"
     assert cfg.databases[1].password == "backendpw"
-    assert database_upstream_port(cfg, 1) == 5434
+    assert cfg.databases[1].upstream_host_specs.len() == 2
+    match cfg.databases[1].upstream_host_specs[0] {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 5434
+        },
+        _ => assert false,
+    }
+    match cfg.databases[1].upstream_host_specs[1] {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 5435
+        },
+        _ => assert false,
+    }
     assert find_database_index(cfg, "app") is .Some(0)
     assert find_database_index(cfg, "fallback") is .Some(1)
     assert find_database_index(cfg, "missing") is .Some(1)
     assert find_database_index(cfg, "APP") is .Some(1)
-    assert database_upstream_port(cfg, 0) == 5432
+    match cfg.databases[1].upstream_spec {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 5433
+        },
+        _ => assert false,
+    }
+    match cfg.databases[0].upstream_spec {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 5432
+        },
+        _ => assert false,
+    }
 
     let wildcard = "listen_port = 6432\nupstream_port = 5432\n[[users]]\nname = \"postgres\"\npassword = \"secret\"\n[[databases]]\nname = \"*\"\n"
     let wc = parse_config(wildcard)?
     assert wc.databases[0].upstream_database == ""
     assert find_database_index(wc, "anything") is .Some(0)
-    assert database_upstream_port(wc, 0) == 5432
+    match wc.databases[0].upstream_spec {
+        .Tcp { host, port } => {
+            assert host == "127.0.0.1"
+            assert port == 5432
+        },
+        _ => assert false,
+    }
+
+    let remote = config_with_extra("upstream_host = \"db.internal\"\n[[databases]]\nname = \"app\"\nupstream_host = \"/var/run/postgresql\"\nupstream_port = 5433\nupstream_hosts = [\"db2.internal:5434\", \"unix:/tmp/db.sock\"]\n")
+    let rcfg = parse_config(remote)?
+    assert rcfg.databases[0].upstream_host == "/var/run/postgresql"
+    match rcfg.databases[0].upstream_spec {
+        .Unix { path } => assert path == "/var/run/postgresql/.s.PGSQL.5433",
+        _ => assert false,
+    }
+    assert rcfg.databases[0].upstream_host_specs.len() == 2
+    match rcfg.databases[0].upstream_host_specs[0] {
+        .Tcp { host, port } => {
+            assert host == "db2.internal"
+            assert port == 5434
+        },
+        _ => assert false,
+    }
+    match rcfg.databases[0].upstream_host_specs[1] {
+        .Unix { path } => assert path == "/tmp/db.sock",
+        _ => assert false,
+    }
 }
 
 test "database mapping validation rejects invalid entries" {
@@ -308,7 +514,7 @@ test "database mapping validation rejects invalid entries" {
     assert error_contains(config_with_extra("[[databases]]\nname = \"\"\n"), "name")
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nunknown = 1\n"), "unknown")
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\n[[databases]]\nname = \"a\"\n"), "duplicate")
-    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_host = \"10.0.0.1\"\n"), "upstream_host")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_host = \"bad host\"\n"), "upstream_host")
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_port = 0\n"), "upstream_port")
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_port = 65536\n"), "upstream_port")
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_port = 6432\n"), "differ")
@@ -316,7 +522,8 @@ test "database mapping validation rejects invalid entries" {
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\npassword = \"p\"\n"), "together")
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_database = \"\"\n"), "upstream_database")
     assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_hosts = [\"127.0.0.1:0\"]\n"), "upstream_hosts")
-    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_hosts = [\"127.0.0.2:5432\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_hosts = [\"host\"]\n"), "upstream_hosts")
+    assert error_contains(config_with_extra("[[databases]]\nname = \"a\"\nupstream_hosts = [\"host:6432\"]\n"), "differ")
 }
 
 test "parse errors never contain password values" {

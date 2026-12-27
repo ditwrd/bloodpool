@@ -140,7 +140,16 @@ pub struct BackendConn {
 }
 
 pub struct UpstreamRoute {
-    pub addrs: Vec<std.sys.SocketAddr>,
+    pub targets: Vec<bloodpool.upstream.ConnectTarget>,
+}
+
+pub struct Listener {
+    pub fd: i32,
+    pub unix_path: str,
+}
+
+pub fn Listener.is_unix(l: Listener) -> bool {
+    l.unix_path.len() > 0
 }
 
 // Sparse fd -> dense array index map. Stored values are index + 1 so zero
@@ -189,8 +198,7 @@ pub struct Server {
     pub cfg: bloodpool.config.Config,
     pub poll: std.sys.Poller,
     pub timers: std.sys.TimerHeap,
-    pub listener_fd: i32,
-    pub listener_active: bool,
+    pub listeners: Vec<Listener>,
     pub routes: Vec<UpstreamRoute>,
     pub pool: bloodpool.pool.PoolState,
     pub cancel: bloodpool.pool.CancelRouter,
@@ -203,8 +211,7 @@ pub struct Server {
     pub client_slots: FdSlots,
     pub backend_slots: FdSlots,
     pub lifecycle: bloodpool.lifecycle.ServerState,
-    pub metrics_fd: i32,
-    pub metrics_active: bool,
+    pub metrics_listeners: Vec<Listener>,
     pub synth_counter: u64,
     pub connection_seq: u64,
     pub client_tls_cert_pem: Vec<u8>,
