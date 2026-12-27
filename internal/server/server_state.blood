@@ -9,7 +9,6 @@ pub const HIGH_WATER: u64 = 262_144
 pub const LOW_WATER: u64 = 131_072
 pub const READ_CHUNK: u64 = 16_384
 priv const MAX_AUTH_FRAME: u64 = 4_096
-priv const POLL_TIMEOUT_NS: u64 = 20_000_000
 priv const DUMMY_PASSWORD: str = "not-a-configured-user-password"
 
 @derive(Copy, Eq, Show)
@@ -176,6 +175,7 @@ pub fn FdSlots.clear_at(mut f: FdSlots, key: u64) {
 pub struct Server {
     pub cfg: bloodpool.config.Config,
     pub poll: std.sys.Poller,
+    pub timers: std.sys.TimerHeap,
     pub listener_fd: i32,
     pub listener_active: bool,
     pub routes: Vec<UpstreamRoute>,

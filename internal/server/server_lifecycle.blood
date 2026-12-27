@@ -30,6 +30,7 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
         let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq, reuse)
         push_client(mut s, move c)
         let ci = s.clients.len() - 1
+        note_timer_deadline(mut s, s.clients[ci].deadline_ms)
         update_client_watch(mut s, ci)
         if log_enabled(s, .Debug) {
             log_event(s, .Debug, "client accepted fd=${raw}")
@@ -121,6 +122,7 @@ fn start_shutdown(mut s: Server, now: u64, reason: str) needs { std.sys.Net, std
         log_event(s, .Info, "graceful shutdown started: ${reason}")
     }
     apply_server_step(mut s, step, now)
+    schedule_next_timer(mut s, now)
 }
 
 fn apply_client_event(mut s: Server, ci: u64, event: bloodpool.lifecycle.ClientEvent) -> bool needs { std.sys.Stdio } {
@@ -134,6 +136,125 @@ fn apply_client_event(mut s: Server, ci: u64, event: bloodpool.lifecycle.ClientE
             log_event(s, .Error, "invalid client state transition from=${from} event=${event}")
             false
         },
+    }
+}
+
+priv const TIMER_SLOT: u64 = 0
+
+fn deadline_to_ns(deadline_ms: u64) -> u64 {
+    if deadline_ms > std.u64.MAX / 1_000_000 {
+        std.u64.MAX
+    } else {
+        deadline_ms * 1_000_000
+    }
+}
+
+fn consider_deadline(current: u64, candidate: u64) -> u64 {
+    if candidate == 0 {
+        current
+    } else if current == 0 || candidate < current {
+        candidate
+    } else {
+        current
+    }
+}
+
+pub fn note_timer_deadline(mut s: Server, deadline_ms: u64) {
+    if deadline_ms == 0 || s.lifecycle.shutting_down() {
+        return
+    }
+    let due = deadline_to_ns(deadline_ms)
+    match s.timers.next() {
+        .None => s.timers.set(TIMER_SLOT, Option.Some(due)),
+        .Some(current) => if due < current {
+            s.timers.set(TIMER_SLOT, Option.Some(due))
+        },
+    }
+}
+
+pub fn note_activity_deadlines(mut s: Server, now: u64) {
+    let timeout: u64 = 0
+    if s.cfg.client_idle_timeout_ms > 0 {
+        timeout = s.cfg.client_idle_timeout_ms
+    }
+    if s.cfg.idle_transaction_timeout_ms > 0 && (timeout == 0 || s.cfg.idle_transaction_timeout_ms < timeout) {
+        timeout = s.cfg.idle_transaction_timeout_ms
+    }
+    if timeout > 0 {
+        note_timer_deadline(mut s, std.u64.saturating_add(now, timeout))
+    }
+}
+
+pub fn note_idle_backend_deadline(mut s: Server, now: u64) {
+    if s.cfg.idle_timeout_ms > 0 {
+        note_timer_deadline(mut s, std.u64.saturating_add(now, s.cfg.idle_timeout_ms))
+    }
+}
+
+pub fn note_backend_control_deadline(mut s: Server, bi: u64) {
+    if bi >= s.backends.len() {
+        return
+    }
+    let b = s.backends[bi]
+    let phase = b.upstream.phase
+    if phase != bloodpool.lifecycle.BackendPhase.Idle && phase != bloodpool.lifecycle.BackendPhase.Active {
+        note_timer_deadline(mut s, b.upstream.deadline_ms)
+    }
+}
+
+pub fn note_backend_control_by_id(mut s: Server, backend_id: u64) {
+    match backend_index(s, backend_id) {
+        .Some(bi) => note_backend_control_deadline(mut s, bi),
+        .None => {},
+    }
+}
+
+fn next_timer_deadline_ms(s: Server) -> u64 {
+    if s.lifecycle.shutting_down() {
+        return s.lifecycle.deadline_ms
+    }
+    let next: u64 = 0
+    for i in 0..s.clients.len() {
+        let c = s.clients[i]
+        if c.phase == bloodpool.lifecycle.ClientPhase.Startup || c.phase == bloodpool.lifecycle.ClientPhase.AuthQuery || c.phase == bloodpool.lifecycle.ClientPhase.Password {
+            next = consider_deadline(next, c.deadline_ms)
+        }
+        if bloodpool.lifecycle.ClientPhase.is_serving(c.phase) {
+            if s.cfg.client_idle_timeout_ms > 0 {
+                next = consider_deadline(next, std.u64.saturating_add(c.last_activity_ms, s.cfg.client_idle_timeout_ms))
+            }
+            if s.cfg.idle_transaction_timeout_ms > 0 {
+                next = consider_deadline(next, std.u64.saturating_add(c.last_activity_ms, s.cfg.idle_transaction_timeout_ms))
+            }
+        }
+    }
+    for i in 0..s.pool.waiters.len() {
+        next = consider_deadline(next, s.pool.waiters[i].deadline_ms)
+    }
+    for i in 0..s.backends.len() {
+        let phase = s.backends[i].upstream.phase
+        if phase != bloodpool.lifecycle.BackendPhase.Idle && phase != bloodpool.lifecycle.BackendPhase.Active {
+            next = consider_deadline(next, s.backends[i].upstream.deadline_ms)
+        }
+    }
+    if s.cfg.idle_timeout_ms > 0 {
+        for i in 0..s.pool.backends.len() {
+            let b = s.pool.backends[i]
+            if b.state == bloodpool.pool.BackendState.Idle {
+                next = consider_deadline(next, std.u64.saturating_add(b.idle_since_ms, s.cfg.idle_timeout_ms))
+            }
+        }
+    }
+    next
+}
+
+pub fn schedule_next_timer(mut s: Server, now: u64) {
+    let _ = now
+    let next = next_timer_deadline_ms(s)
+    if next != 0 {
+        s.timers.set(TIMER_SLOT, Option.Some(deadline_to_ns(next)))
+    } else {
+        s.timers.set(TIMER_SLOT, Option<u64>.None)
     }
 }
 

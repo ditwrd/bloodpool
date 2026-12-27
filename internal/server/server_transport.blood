@@ -397,6 +397,7 @@ fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, s
                     s.backends[bi].tls.put_handshake(Option.Some(next))
                     s.backends[bi].tls.pending_write = pw
                     update_backend_watch(mut s, bi)
+                    note_backend_control_deadline(mut s, bi)
                 },
                 .Open { stream } => {
                     let pw = tls.io.Stream.wants_write(stream)
@@ -405,6 +406,7 @@ fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, s
                     s.backends[bi].upstream.begin_startup(now)
                     let _ = flush_backend(mut s, bi)
                     update_backend_watch(mut s, bi)
+                    note_backend_control_deadline(mut s, bi)
                     log_event(s, .Debug, "backend TLS established backend_id=${s.backends[bi].id}")
                 },
             }

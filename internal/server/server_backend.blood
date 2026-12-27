@@ -236,6 +236,7 @@ fn start_probe_idle(mut s: Server, backend_id: u64, now: u64) needs { std.sys.Ne
     s.backends[idx].upstream.begin_probe(now)
     let _ = flush_backend(mut s, idx)
     update_backend_watch(mut s, idx)
+    note_backend_control_deadline(mut s, idx)
     if log_enabled(s, .Debug) {
         log_event(s, .Debug, "probe started backend_id=${backend_id}")
     }
@@ -327,6 +328,7 @@ fn start_connect_new_at(mut s: Server, backend_id: u64, waiter: bloodpool.pool.W
             log_event(s, .Debug, "backend connect pending backend_id=${backend_id}")
         }
     }
+    note_backend_control_deadline(mut s, bi)
 }
 
 fn start_connect_new(mut s: Server, backend_id: u64, waiter: bloodpool.pool.Waiter, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
@@ -525,6 +527,7 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                             s.backends[idx].needs_reset = false
                             s.backends[idx].upstream.enter_idle()
                             update_backend_watch(mut s, idx)
+                            note_idle_backend_deadline(mut s, now)
                         },
                         .None => {},
                     }
@@ -591,6 +594,7 @@ fn handle_backend_connect_writable(mut s: Server, bi: u64, now: u64) needs { std
         return
     }
     begin_backend_transport(mut s, bi, now)
+    note_backend_control_deadline(mut s, bi)
     if log_enabled(s, .Debug) {
         log_event(s, .Debug, "backend connected backend_id=${backend_id}")
     }
@@ -612,6 +616,7 @@ fn handle_control_failure(mut s: Server, backend_id: u64, phase: bloodpool.lifec
 }
 
 fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let bid = s.backends[bi].id
     if s.backends[bi].upstream.phase == bloodpool.lifecycle.BackendPhase.TlsRequest {
         let temp = std.bytes.Bytes.with_capacity(1)
         match read_some(s.backends[bi].fd, mut temp, 1) {
@@ -635,6 +640,7 @@ fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, 
                 handle_control_failure(mut s, backend_id, bloodpool.lifecycle.BackendPhase.TlsRequest, now)
             },
         }
+        note_backend_control_by_id(mut s, bid)
         return
     }
     let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
@@ -651,6 +657,7 @@ fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, 
                 return
             }
             process_control_event(mut s, bi, ev, now)
+            note_backend_control_by_id(mut s, backend_id)
         },
         .Blocked => {
             s.read_scratch = temp

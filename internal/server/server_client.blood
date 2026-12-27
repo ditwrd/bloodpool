@@ -45,7 +45,8 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                             .None => {},
                         }
                     }
-                    let _ = s.pool.enqueue_waiter(client_id, key, now)
+                    let waiter = s.pool.enqueue_waiter(client_id, key, now)
+                    note_timer_deadline(mut s, waiter.deadline_ms)
                     if log_enabled(s, .Debug) {
                         log_event(s, .Debug, "client waiting for transaction backend id=${s.clients[ci].id}")
                     }
@@ -310,6 +311,7 @@ pub fn on_client_event(mut s: Server, ci: u64, readable: bool, writable: bool, h
     }
     if readable || writable {
         s.clients[ci].last_activity_ms = now
+        note_activity_deadlines(mut s, now)
     }
     let phase = s.clients[ci].phase
     if bloodpool.lifecycle.ClientPhase.is_serving(phase) {

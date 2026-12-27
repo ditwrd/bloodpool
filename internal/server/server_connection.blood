@@ -247,6 +247,7 @@ fn release_backend_clean_idle(mut s: Server, idx: u64, now: u64) needs { std.sys
     s.backends[idx].needs_reset = false
     s.backends[idx].upstream.enter_idle()
     update_backend_watch(mut s, idx)
+    note_idle_backend_deadline(mut s, now)
 }
 
 fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
@@ -289,11 +290,13 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
                 s.backends[ri_idx].needs_reset = false
                 s.backends[ri_idx].upstream.enter_idle()
                 update_backend_watch(mut s, ri_idx)
+                note_idle_backend_deadline(mut s, now)
                 return
             }
             s.backends[ri_idx].upstream.begin_reset(now)
             let _ = flush_backend(mut s, ri_idx)
             update_backend_watch(mut s, ri_idx)
+            note_backend_control_deadline(mut s, ri_idx)
             if log_enabled(s, .Info) {
                 log_event(s, .Info, "backend reset started id=${reset_id}")
             }

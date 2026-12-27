@@ -248,6 +248,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
     let s = Server {
         cfg: cfg,
         poll: poll,
+        timers: std.sys.TimerHeap.new(),
         listener_fd: listener_fd,
         listener_active: true,
         routes: routes,
@@ -278,12 +279,8 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         let cancel_worker_task = fork { run_cancel_worker(cancel_jobs_ch, cancel_results_ch, worker_waker) }
         let code: u8 = 0
         let now = now_ms()
-        let last_timers_ms = 0
+        schedule_next_timer(mut s, now)
         loop {
-            if s.lifecycle.shutting_down() || now - last_timers_ms >= 10 {
-                run_timers(mut s, now)
-                last_timers_ms = now
-            }
             while s.pool.waiters.len() > 0 {
                 let waiters_before = s.pool.waiters.len()
                 advance_waiters(mut s, now)
@@ -302,52 +299,65 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
                 }
             }
             let failed: Option<std.sys.IoError> = try {
-                let _ = std.sys.Poll.wait(mut s.poll, mut ready, Option.Some(POLL_TIMEOUT_NS))?
+                let _ = std.sys.Poll.wait_timers(mut s.poll, mut s.timers, mut ready, Option<u64>.None)?
                 now = now_ms()
+                let timer_fired = false
                 for i in 0..ready.len() {
                     let ev = ready[i]
                     let raw = ev.token.raw
                     let ev_now = now
-                    if raw == WORKER_TOKEN {
-                        drain_worker_results(mut s, auth_results_ch, cancel_results_ch, ev_now)
-                    } else if raw == LISTENER_TOKEN {
-                        accept_all(mut s, ev_now)
-                    } else if raw == METRICS_TOKEN {
-                        accept_metrics(mut s)
-                    } else if raw == SIGNAL_TOKEN {
-                        loop {
-                            let sig: Option<std.sys.Signal> = try {
-                                std.sys.Signals.try_recv(sigs)?
-                            } catch {
-                                _ => .None,
-                            }
-                            match sig {
-                                .None => break,
-                                .Some(sv) => {
-                                    match sv {
-                                        .Hup => reload_config(mut s, config_path),
-                                        .Term => start_shutdown(mut s, ev_now, "SIGTERM"),
-                                        .Int => start_shutdown(mut s, ev_now, "SIGINT"),
-                                        _ => log_event(s, .Info, "ignoring unsupported signal"),
+                    match ev.token.timer_slot() {
+                        .Some(slot) => {
+                            let _ = s.timers.take_fired(slot)
+                            timer_fired = true
+                        },
+                        .None => {
+                            if raw == WORKER_TOKEN {
+                                drain_worker_results(mut s, auth_results_ch, cancel_results_ch, ev_now)
+                            } else if raw == LISTENER_TOKEN {
+                                accept_all(mut s, ev_now)
+                            } else if raw == METRICS_TOKEN {
+                                accept_metrics(mut s)
+                            } else if raw == SIGNAL_TOKEN {
+                                loop {
+                                    let sig: Option<std.sys.Signal> = try {
+                                        std.sys.Signals.try_recv(sigs)?
+                                    } catch {
+                                        _ => .None,
                                     }
-                                },
+                                    match sig {
+                                        .None => break,
+                                        .Some(sv) => {
+                                            match sv {
+                                                .Hup => reload_config(mut s, config_path),
+                                                .Term => start_shutdown(mut s, ev_now, "SIGTERM"),
+                                                .Int => start_shutdown(mut s, ev_now, "SIGINT"),
+                                                _ => log_event(s, .Info, "ignoring unsupported signal"),
+                                            }
+                                        },
+                                    }
+                                }
+                            } else if (raw & BACKEND_TAG) != 0 {
+                                let fd = (raw & 0xffff_ffff).to_i32() - 1
+                                let bi = backend_index_by_fd(s, fd)
+                                match bi {
+                                    .Some(idx) => on_backend_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
+                                    .None => {},
+                                }
+                            } else {
+                                let fd = ((raw - CLIENT_TOKEN_BASE) & 0xffff_ffff).to_i32() - 1
+                                let ci = client_index_by_fd(s, fd)
+                                match ci {
+                                    .Some(idx) => on_client_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
+                                    .None => {},
+                                }
                             }
-                        }
-                    } else if (raw & BACKEND_TAG) != 0 {
-                        let fd = (raw & 0xffff_ffff).to_i32() - 1
-                        let bi = backend_index_by_fd(s, fd)
-                        match bi {
-                            .Some(idx) => on_backend_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
-                            .None => {},
-                        }
-                    } else {
-                        let fd = ((raw - CLIENT_TOKEN_BASE) & 0xffff_ffff).to_i32() - 1
-                        let ci = client_index_by_fd(s, fd)
-                        match ci {
-                            .Some(idx) => on_client_event(mut s, idx, ev.readable, ev.writable, ev.hangup, ev.error, ev_now),
-                            .None => {},
-                        }
+                        },
                     }
+                }
+                if timer_fired {
+                    run_timers(mut s, now)
+                    schedule_next_timer(mut s, now)
                 }
                 .None
             } catch {

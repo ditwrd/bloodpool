@@ -133,6 +133,7 @@ fn finish_startup_with_user(
     }
     let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.PasswordRequired)
     s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+    note_timer_deadline(mut s, s.clients[ci].deadline_ms)
     if s.cfg.auth_type == "md5" {
         let salt_opt = random_bytes_count(4)
         let .Some(salt_raw) = salt_opt else {
@@ -321,6 +322,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                                     move_startup_leftover(mut s, ci)
                                     let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthQueryStarted)
                                     s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                                    note_timer_deadline(mut s, s.clients[ci].deadline_ms)
                                     let job = AuthQueryJob {
                                         stop: false,
                                         client_id: s.clients[ci].id,
@@ -409,7 +411,8 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
     if s.cfg.pool_mode_kind == .Session {
         let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthWaiting)
         s.clients[ci].deadline_ms = 0
-        let _ = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
+        let waiter = s.pool.enqueue_waiter(s.clients[ci].id, key, now)
+        note_timer_deadline(mut s, waiter.deadline_ms)
         update_client_watch(mut s, ci)
         if log_enabled(s, .Info) {
             log_event(s, .Info, "client authenticated and queued id=${s.clients[ci].id}")
@@ -587,6 +590,7 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
                         let server_first = s.clients[ci].scram.server_first.clone()
                         bloodpool.protocol.push_auth_sasl_continue(mut s.clients[ci].outbox, server_first)
                         s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
+                        note_timer_deadline(mut s, s.clients[ci].deadline_ms)
                         let _ = flush_client(mut s, ci)
                         update_client_watch(mut s, ci)
                         if log_enabled(s, .Debug) {
