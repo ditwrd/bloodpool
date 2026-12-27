@@ -806,32 +806,108 @@ pub struct CancelEntry {
 }
 
 pub struct CancelRouter {
-    pub entries: Vec<CancelEntry>
+    pub entries: Vec<CancelEntry>,
+    priv slots: Vec<u32>,
+    priv tombstones: u64,
+}
+
+priv const CANCEL_SLOT_EMPTY: u32 = 0
+priv const CANCEL_SLOT_TOMBSTONE: u32 = 0xffff_ffff
+
+priv fn cancel_key(pid: u32, secret: u32) -> u64 {
+    (pid.to_u64() << 32u64) | secret.to_u64()
+}
+
+priv fn cancel_hash(key: u64) -> u64 {
+    let h = key
+    h = h ^ (h >> 33u64)
+    h = std.u64.wrapping_mul(h, 2654435761)
+    h = h ^ (h >> 29u64)
+    h = std.u64.wrapping_mul(h, 2246822519)
+    h ^ (h >> 32u64)
+}
+
+priv fn new_cancel_slots(n: u64) -> Vec<u32> {
+    let slots = Vec.with_capacity<u32>(n)
+    let i: u64 = 0
+    while i < n {
+        slots.push(CANCEL_SLOT_EMPTY)
+        i += 1
+    }
+    slots
+}
+
+priv fn rebuild_cancel_slots(mut r: CancelRouter, capacity: u64) {
+    let cap = if capacity < 16 { 16 } else { capacity }
+    let slots = new_cancel_slots(cap)
+    let mask = cap - 1
+    for i in 0..r.entries.len() {
+        let e = r.entries[i]
+        let key = cancel_key(e.pid, e.secret)
+        let pos = cancel_hash(key) & mask
+        while slots[pos] != CANCEL_SLOT_EMPTY {
+            pos = (pos + 1) & mask
+        }
+        slots[pos] = (i + 1).to_u32()
+    }
+    r.slots = slots
+    r.tombstones = 0
 }
 
 pub fn CancelRouter.new() -> CancelRouter {
-    CancelRouter { entries: Vec.new<CancelEntry>() }
+    CancelRouter {
+        entries: Vec.new<CancelEntry>(),
+        slots: new_cancel_slots(16),
+        tombstones: 0,
+    }
 }
 
 pub fn CancelRouter.register(mut r: CancelRouter, pid: u32, secret: u32, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool {
-if pid == 0 || secret == 0 {
-return false
-}
-for i in 0..r.entries.len() {
-let e = r.entries[i]
-if e.pid == pid && e.secret == secret {
-return false
-}
-}
-r.entries.push(CancelEntry {
-pid: pid,
-secret: secret,
-backend_pid: backend_pid,
-backend_secret: backend_secret,
-route_id: route_id,
-addr_index: addr_index,
-discard: false,
-})
+    if pid == 0 || secret == 0 {
+        return false
+    }
+    if locate(r, pid, secret) is .Some(_) {
+        return false
+    }
+    if (r.entries.len() + 1) * 2 >= r.slots.len() {
+        rebuild_cancel_slots(mut r, r.slots.len() * 2)
+    } else if r.tombstones * 2 >= r.slots.len() {
+        rebuild_cancel_slots(mut r, r.slots.len())
+    }
+    let key = cancel_key(pid, secret)
+    let mask = r.slots.len() - 1
+    let pos = cancel_hash(key) & mask
+    let insert_pos: Option<u64> = .None
+    let steps: u64 = 0
+    while steps < r.slots.len() {
+        let v = r.slots[pos]
+        if v == CANCEL_SLOT_EMPTY {
+            break
+        }
+        if v == CANCEL_SLOT_TOMBSTONE && insert_pos is .None {
+            insert_pos = .Some(pos)
+        }
+        pos = (pos + 1) & mask
+        steps += 1
+    }
+    let target = match insert_pos {
+        .Some(t) => t,
+        .None => pos,
+    }
+    if r.slots[target] == CANCEL_SLOT_TOMBSTONE {
+        r.tombstones -= 1
+    }
+    r.entries.push(CancelEntry {
+        pid: pid,
+        secret: secret,
+        backend_pid: backend_pid,
+        backend_secret: backend_secret,
+        route_id: route_id,
+        addr_index: addr_index,
+        discard: false,
+    })
+    let idx = r.entries.len() - 1
+    r.slots[target] = (idx + 1).to_u32()
     true
 }
 
@@ -839,33 +915,68 @@ pub fn CancelRouter.remove(mut r: CancelRouter, pid: u32, secret: u32) -> bool {
     if pid == 0 || secret == 0 {
         return false
     }
-    let idx: Option<u64> = .None
-    for i in 0..r.entries.len() {
-        let e = r.entries[i]
-        if idx is .None && e.pid == pid && e.secret == secret {
-            idx = .Some(i)
+    let found = match locate(r, pid, secret) {
+        .Some(pair) => pair,
+        .None => return false,
+    }
+    let (slot, idx) = found
+    let last_idx = r.entries.len() - 1
+    let removed: CancelEntry = try {
+        r.entries.swap_remove(idx)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    let _ = removed
+    if idx < r.entries.len() {
+        let old_marker = (last_idx + 1).to_u32()
+        let i: u64 = 0
+        while i < r.slots.len() {
+            if r.slots[i] == old_marker {
+                r.slots[i] = (idx + 1).to_u32()
+                break
+            }
+            i += 1
         }
     }
-    match idx {
-        .Some(i) => {
-            let _ = r.entries.try_remove(i)
-            true
-        },
-        .None => false
-    }
+    r.slots[slot] = CANCEL_SLOT_TOMBSTONE
+    r.tombstones += 1
+    true
 }
 
-pub fn CancelRouter.lookup(r: CancelRouter, pid: u32, secret: u32) -> Option<CancelEntry> {
+priv fn locate(r: CancelRouter, pid: u32, secret: u32) -> Option<(u64, u64)> {
     if pid == 0 || secret == 0 {
         return .None
     }
-    for i in 0..r.entries.len() {
-        let e = r.entries[i]
-        if e.pid == pid && e.secret == secret {
-            return .Some(e)
+    let key = cancel_key(pid, secret)
+    let mask = r.slots.len() - 1
+    let pos = cancel_hash(key) & mask
+    let total = r.slots.len()
+    let steps: u64 = 0
+    while steps < total {
+        let v = r.slots[pos]
+        if v == CANCEL_SLOT_EMPTY {
+            return .None
         }
+        if v != CANCEL_SLOT_TOMBSTONE {
+            let idx = v.to_u64() - 1
+            if idx < r.entries.len() {
+                let e = r.entries[idx]
+                if e.pid == pid && e.secret == secret {
+                    return .Some((pos, idx))
+                }
+            }
+        }
+        pos = (pos + 1) & mask
+        steps += 1
     }
     .None
+}
+
+pub fn CancelRouter.lookup(r: CancelRouter, pid: u32, secret: u32) -> Option<CancelEntry> {
+    match locate(r, pid, secret) {
+        .Some((_, idx)) => .Some(r.entries[idx]),
+        .None => .None,
+    }
 }
 
 pub fn CancelRouter.mark_backend_discard(mut r: CancelRouter, backend_pid: u32, backend_secret: u32) -> bool {

@@ -245,6 +245,7 @@ fn release_backend_clean_idle(mut s: Server, idx: u64, now: u64) needs { std.sys
         return
     }
     s.backends[idx].needs_reset = false
+    s.backends[idx].needs_full_reset = false
     s.backends[idx].upstream.enter_idle()
     update_backend_watch(mut s, idx)
     note_idle_backend_deadline(mut s, now)
@@ -262,6 +263,7 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
             .Some(w) => match client_index(s, w.client_id) {
                 .Some(next_ci) => {
                     s.backends[idx].needs_reset = false
+                    s.backends[idx].needs_full_reset = false
                     activate_backend(mut s, idx, next_ci, now)
                     return
                 },
@@ -288,12 +290,17 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
                     return
                 }
                 s.backends[ri_idx].needs_reset = false
+                s.backends[ri_idx].needs_full_reset = false
                 s.backends[ri_idx].upstream.enter_idle()
                 update_backend_watch(mut s, ri_idx)
                 note_idle_backend_deadline(mut s, now)
                 return
             }
-            s.backends[ri_idx].upstream.begin_reset(now)
+            if s.backends[ri_idx].needs_full_reset {
+                s.backends[ri_idx].upstream.begin_reset(now)
+            } else {
+                s.backends[ri_idx].upstream.begin_param_reset(now)
+            }
             let _ = flush_backend(mut s, ri_idx)
             update_backend_watch(mut s, ri_idx)
             note_backend_control_deadline(mut s, ri_idx)

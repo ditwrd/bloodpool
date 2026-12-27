@@ -17,3 +17,59 @@ test "safe readonly select classifier rejects session changes and side effects" 
     assert !bloodpool.prepared.sql_is_readonly_select(b"SELECT 1::int")
     assert !bloodpool.prepared.sql_is_readonly_select(b"SELECT 1 INTO t")
 }
+
+test "parameter-only classifier accepts whitelisted GUC set and reset" {
+    assert bloodpool.prepared.sql_is_parameter_only(b"SET application_name = 'x'")
+    assert bloodpool.prepared.sql_is_parameter_only(b"set session application_name to 'x'")
+    assert bloodpool.prepared.sql_is_parameter_only(b"SET client_encoding = 'UTF8';")
+    assert bloodpool.prepared.sql_is_parameter_only(b"RESET application_name")
+    assert bloodpool.prepared.sql_is_parameter_only(b"RESET ALL;")
+    assert !bloodpool.prepared.sql_is_parameter_only(b"SET work_mem = '1MB'")
+    assert !bloodpool.prepared.sql_is_parameter_only(b"SET LOCAL application_name = 'x'")
+    assert !bloodpool.prepared.sql_is_parameter_only(b"SET application_name = 'x'; RESET ALL")
+    assert !bloodpool.prepared.sql_is_parameter_only(b"SET ROLE admin")
+    assert !bloodpool.prepared.sql_is_parameter_only(b"RESET ALL; DROP TABLE t")
+    assert !bloodpool.prepared.sql_is_parameter_only(b"SELECT 1")
+}
+
+test "global prepared cache reuses names and synthesizes parse complete" {
+    let cache = bloodpool.prepared.GlobalPrepared.new()
+    let cp1 = bloodpool.prepared.ClientPrepared.new(1)
+    let cp2 = bloodpool.prepared.ClientPrepared.new(2)
+    let cp3 = bloodpool.prepared.ClientPrepared.new(3)
+    let bp = bloodpool.prepared.BackendPrepared.new()
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("s1")
+    payload.push_byte(0)
+    payload.push_str("SELECT 1")
+    payload.push_byte(0)
+    let out1 = std.bytes.Bytes.new()
+    let synth1 = std.bytes.Bytes.new()
+    bloodpool.prepared.rewrite_frame('P', payload.view_of(), mut cp1, mut bp, mut cache, mut synth1, true, mut out1, 16)
+    assert bp.names.len() == 1
+    assert synth1.len() == 0
+    assert out1.len() > 0
+    let out2 = std.bytes.Bytes.new()
+    let synth2 = std.bytes.Bytes.new()
+    bloodpool.prepared.rewrite_frame('P', payload.view_of(), mut cp2, mut bp, mut cache, mut synth2, true, mut out2, 16)
+    assert out2.len() == 0
+    assert synth2.len() == 5
+    assert synth2.byte(0) == '1'
+    assert std.bytes.load_u32_be(synth2.view_of(), 1) == 4
+    let out3 = std.bytes.Bytes.new()
+    let synth3 = std.bytes.Bytes.new()
+    bloodpool.prepared.rewrite_frame('P', payload.view_of(), mut cp3, mut bp, mut cache, mut synth3, false, mut out3, 16)
+    assert synth3.len() == 0
+    assert out3.len() > 0
+    assert bp.names.len() == 2
+}
+
+test "global prepared cache bounds distinct bodies and keeps stable names" {
+    let cache = bloodpool.prepared.GlobalPrepared.new()
+    let first = bloodpool.prepared.GlobalPrepared.resolve(mut cache, b"SELECT 1", 2)
+    let second = bloodpool.prepared.GlobalPrepared.resolve(mut cache, b"SELECT 2", 2)
+    assert bloodpool.prepared.GlobalPrepared.resolve(mut cache, b"SELECT 1", 2) == first
+    assert bloodpool.prepared.GlobalPrepared.resolve(mut cache, b"SELECT 3", 2) != first
+    assert cache.entries.len() == 2
+    assert bloodpool.prepared.GlobalPrepared.resolve(mut cache, b"SELECT 2", 2) != second
+}

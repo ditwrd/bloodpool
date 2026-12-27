@@ -84,6 +84,69 @@ pub fn BackendPrepared.touch(mut bp: BackendPrepared, name: str) -> bool {
     false
 }
 
+pub struct GlobalPreparedEntry {
+    pub body: std.bytes.Bytes,
+    pub internal: str,
+}
+
+pub struct GlobalPrepared {
+    pub entries: Vec<GlobalPreparedEntry>,
+    pub next_seq: u64,
+}
+
+pub fn GlobalPrepared.new() -> GlobalPrepared {
+    GlobalPrepared {
+        entries: Vec.new<GlobalPreparedEntry>(),
+        next_seq: 1,
+    }
+}
+
+priv fn bytes_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Return a stable internal name for an exact Parse body. Hits move to the
+// newest position; the cache is bounded to cap distinct bodies.
+pub fn GlobalPrepared.resolve(mut g: GlobalPrepared, body: [u8], cap: u64) -> str {
+    let i: u64 = 0
+    while i < g.entries.len() {
+        if bytes_same(g.entries[i].body.view_of(), body) {
+            let internal = g.entries[i].internal.clone()
+            if i + 1 != g.entries.len() {
+                match g.entries.try_remove(i) {
+                    .Some(moved) => g.entries.push(moved),
+                    .None => return internal,
+                }
+            }
+            return internal
+        }
+        i += 1
+    }
+    let seq = g.next_seq
+    g.next_seq += 1
+    let internal = make_name("__bpg", 0, seq)
+    if cap > 0 && g.entries.len() >= cap {
+        let _ = g.entries.try_remove(0)
+    }
+    let stored = std.bytes.Bytes.with_capacity(body.len())
+    stored.push_bytes(body)
+    g.entries.push(GlobalPreparedEntry {
+        body: stored,
+        internal: internal.clone(),
+    })
+    internal
+}
+
 priv fn find_nul(payload: [u8], start: u64) -> Option<u64> {
     let i = start
     let n = payload.len()
@@ -178,6 +241,11 @@ priv fn push_parse(internal: str, rest: [u8], mut out: std.bytes.Bytes) {
     out.push_bytes(rest)
 }
 
+priv fn push_parse_complete(mut out: std.bytes.Bytes) {
+    out.push_byte('1')
+    out.push_u32_be(4)
+}
+
 priv fn inject_parse(internal: str, rest: [u8], mut bp: BackendPrepared, mut out: std.bytes.Bytes, cap: u64) {
     if BackendPrepared.touch(mut bp, internal) {
         return
@@ -204,7 +272,7 @@ priv fn push_replaced(
     out.push_bytes(payload[end..])
 }
 
-priv fn rewrite_parse(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrepared, mut out: std.bytes.Bytes, cap: u64) {
+priv fn rewrite_parse(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrepared, mut cache: GlobalPrepared, mut client_out: std.bytes.Bytes, synth_ok: bool, mut out: std.bytes.Bytes, cap: u64) {
     let nul = match find_nul(payload, 0) {
         .Some(i) => i,
         .None => {
@@ -230,18 +298,30 @@ priv fn rewrite_parse(payload: [u8], mut cp: ClientPrepared, mut bp: BackendPrep
             push_parse(cp.stmts[idx].internal, payload[nul + 1..], mut out)
         },
         .None => {
-            let seq = cp.next_seq
-            cp.next_seq += 1
-            let new_internal = make_name("__bp", cp.client_id, seq)
-            let rest = std.bytes.Bytes.with_capacity(payload.len() - nul - 1)
-            rest.push_bytes(payload[nul + 1..])
+            let body = payload[nul + 1..]
+            let internal = GlobalPrepared.resolve(mut cache, body, cap)
+            let rest = std.bytes.Bytes.with_capacity(body.len())
+            rest.push_bytes(body)
             cp.stmts.push(Stmt {
                 name: name,
-                internal: new_internal.clone(),
+                internal: internal.clone(),
                 rest: rest,
             })
-            register_prepared(mut bp, new_internal, cap, mut out)
-            push_parse(new_internal, payload[nul + 1..], mut out)
+            if BackendPrepared.has(bp, internal) {
+                if synth_ok {
+                    push_parse_complete(mut client_out)
+                } else {
+                    let seq = cp.next_seq
+                    cp.next_seq += 1
+                    let fresh = make_name("__bp", cp.client_id, seq)
+                    cp.stmts[cp.stmts.len() - 1].internal = fresh.clone()
+                    register_prepared(mut bp, fresh, cap, mut out)
+                    push_parse(fresh, body, mut out)
+                }
+            } else {
+                register_prepared(mut bp, internal, cap, mut out)
+                push_parse(internal, body, mut out)
+            }
         },
     }
 }
@@ -404,11 +484,14 @@ pub fn rewrite_frame(
     payload: [u8],
     mut cp: ClientPrepared,
     mut bp: BackendPrepared,
+    mut cache: GlobalPrepared,
+    mut client_out: std.bytes.Bytes,
+    synth_ok: bool,
     mut out: std.bytes.Bytes,
     max_prepared_statements: u64,
 ) {
     if tag == 'P' {
-        rewrite_parse(payload, mut cp, mut bp, mut out, max_prepared_statements)
+        rewrite_parse(payload, mut cp, mut bp, mut cache, mut client_out, synth_ok, mut out, max_prepared_statements)
     } else if tag == 'B' {
         rewrite_bind(payload, mut cp, mut bp, mut out, max_prepared_statements)
     } else if tag == 'D' {
@@ -562,6 +645,151 @@ priv fn is_session_changing_word(word: [u8]) -> bool {
         if c0 == 'd' { return eq_ignore_case(word, "deallocate") }
         if c0 == 'c' { return eq_ignore_case(word, "checkpoint") }
         return false
+    }
+    false
+}
+
+priv fn str_name_is(name: str, lower: str) -> bool {
+    if name.len() != lower.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower.len() {
+        if lower_ascii(name.byte(i)) != lower.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn slice_name_is(name: [u8], lower: str) -> bool {
+    if name.len() != lower.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower.len() {
+        if lower_ascii(name[i]) != lower.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn parameter_name_allowed(name: str) -> bool {
+    str_name_is(name, "application_name")
+        || str_name_is(name, "client_encoding")
+        || str_name_is(name, "datestyle")
+        || str_name_is(name, "intervalstyle")
+        || str_name_is(name, "timezone")
+        || str_name_is(name, "standard_conforming_strings")
+        || str_name_is(name, "default_transaction_read_only")
+}
+
+priv fn parameter_name_allowed_slice(name: [u8]) -> bool {
+    slice_name_is(name, "application_name")
+        || slice_name_is(name, "client_encoding")
+        || slice_name_is(name, "datestyle")
+        || slice_name_is(name, "intervalstyle")
+        || slice_name_is(name, "timezone")
+        || slice_name_is(name, "standard_conforming_strings")
+        || slice_name_is(name, "default_transaction_read_only")
+}
+
+priv fn skip_space_bytes(sql: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_space_byte(sql[i]) {
+        i += 1
+    }
+    i
+}
+
+// Conservative classifier for statements that only change GUCs reported via
+// ParameterStatus. Any ambiguity returns false so the backend gets the full
+// reset statement instead of the parameter-restoration path.
+pub fn sql_is_parameter_only(sql: [u8]) -> bool {
+    let n = sql.len()
+    let start = skip_space_bytes(sql, 0, n)
+    let end = n
+    while end > start && is_space_byte(sql[end - 1]) {
+        end -= 1
+    }
+    if end > start && sql[end - 1] == ';' {
+        end -= 1
+        while end > start && is_space_byte(sql[end - 1]) {
+            end -= 1
+        }
+    }
+    if end <= start {
+        return false
+    }
+    let scan: u64 = start
+    while scan < end {
+        let b = sql[scan]
+        if b == ';' || b == '(' || b == ')' || b == 0 {
+            return false
+        }
+        scan += 1
+    }
+    let first_end = word_end(sql, start, end)
+    if first_end == start {
+        return false
+    }
+    let first = sql[start..first_end]
+    if eq_ignore_case(first, "set") {
+        let pos = skip_space_bytes(sql, first_end, end)
+        if pos >= end {
+            return false
+        }
+        let we = word_end(sql, pos, end)
+        if we == pos {
+            return false
+        }
+        let opt = sql[pos..we]
+        if eq_ignore_case(opt, "local") {
+            return false
+        }
+        if eq_ignore_case(opt, "session") {
+            pos = skip_space_bytes(sql, we, end)
+            if pos >= end {
+                return false
+            }
+            we = word_end(sql, pos, end)
+            if we == pos {
+                return false
+            }
+        }
+        let target = sql[pos..we]
+        if !parameter_name_allowed_slice(target) {
+            return false
+        }
+        if we >= end {
+            return false
+        }
+        let after = sql[we]
+        if after != '=' && !is_space_byte(after) {
+            return false
+        }
+        return true
+    }
+    if eq_ignore_case(first, "reset") {
+        let pos = skip_space_bytes(sql, first_end, end)
+        if pos >= end {
+            return false
+        }
+        let we = word_end(sql, pos, end)
+        if we == pos {
+            return false
+        }
+        let target = sql[pos..we]
+        if eq_ignore_case(target, "all") {
+            return we == end
+        }
+        if !parameter_name_allowed_slice(target) {
+            return false
+        }
+        return we == end
     }
     false
 }

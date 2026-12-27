@@ -39,6 +39,14 @@ pub fn ParamCache.new() -> ParamCache {
     ParamCache { entries: [], total_bytes: 0, wire: std.bytes.Bytes.new(), wire_dirty: false }
 }
 
+pub fn ParamCache.duplicate(c: ParamCache) -> ParamCache {
+    let out = ParamCache.new()
+    for e in c.entries {
+        let _ = out.set(e.0, e.1)
+    }
+    out
+}
+
 pub fn ParamCache.set(mut c: ParamCache, name: str, value: str) -> bool {
     let add_bytes = name.len() + value.len()
     if add_bytes > PARAM_MAX_VALUE_BYTES || c.total_bytes + add_bytes > PARAM_MAX_BYTES {
@@ -186,6 +194,7 @@ pub struct Upstream {
     pub backend_pid: u32,
     pub backend_secret: u32,
     pub params: ParamCache,
+    pub baseline_params: ParamCache,
     pub inbox: std.bytes.Bytes,
     pub outbox: std.bytes.Bytes,
     pub outbox_head: u64,
@@ -226,6 +235,7 @@ pub fn Upstream.new(
         backend_pid: 0,
         backend_secret: 0,
         params: ParamCache.new(),
+        baseline_params: ParamCache.new(),
         inbox: std.bytes.Bytes.with_capacity(4096),
         outbox: std.bytes.Bytes.with_capacity(1024),
         outbox_head: 0,
@@ -258,6 +268,7 @@ pub fn Upstream.placeholder() -> Upstream {
         backend_pid: 0,
         backend_secret: 0,
         params: ParamCache.new(),
+        baseline_params: ParamCache.new(),
         inbox: std.bytes.Bytes.new(),
         outbox: std.bytes.Bytes.new(),
         outbox_head: 0,
@@ -276,6 +287,7 @@ pub fn Upstream.begin_startup(mut u: Upstream, now_ms: u64) {
     u.backend_pid = 0
     u.backend_secret = 0
     u.params = ParamCache.new()
+    u.baseline_params = ParamCache.new()
     u.inbox.clear()
     u.outbox.clear()
     u.outbox_head = 0
@@ -300,6 +312,84 @@ pub fn Upstream.begin_reset(mut u: Upstream, now_ms: u64) {
     u.outbox_head = 0
     u.deadline_ms = now_ms + u.timeout_ms
     bloodpool.protocol.push_query_message(mut u.outbox, bloodpool.pool.reset_statement())
+}
+
+pub fn Upstream.begin_param_reset(mut u: Upstream, now_ms: u64) {
+    u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.ResetRequested)
+    u.inbox.clear()
+    u.outbox.clear()
+    u.outbox_head = 0
+    u.deadline_ms = now_ms + u.timeout_ms
+    let sql = restore_parameters_statement(u.baseline_params, u.params)
+    bloodpool.protocol.push_query_message(mut u.outbox, sql)
+}
+
+priv fn param_has_name(c: ParamCache, name: str) -> bool {
+    for e in c.entries {
+        if e.0 == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn param_value_matches(c: ParamCache, name: str, value: str) -> bool {
+    for e in c.entries {
+        if e.0 == name {
+            return e.1 == value
+        }
+    }
+    false
+}
+
+priv fn push_escaped_e_string(mut out: std.bytes.Bytes, value: str) {
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 39 {
+            out.push_byte(39)
+            out.push_byte(39)
+        } else if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+// For parameter-only dirty state: clean prepared statements plus restore every
+// changed reportable parameter to the value captured at backend startup.
+pub fn restore_parameters_statement(baseline: ParamCache, current: ParamCache) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("DEALLOCATE ALL; CLOSE ALL;")
+    for e in baseline.entries {
+        let name = e.0
+        let value = e.1
+        if bloodpool.prepared.parameter_name_allowed(name) {
+            if !param_value_matches(current, name, value) {
+                out.push_str(" SET ")
+                out.push_str(name)
+                out.push_str(" = E'")
+                push_escaped_e_string(mut out, value)
+                out.push_str("';")
+            }
+        }
+    }
+    for e in current.entries {
+        let name = e.0
+        if bloodpool.prepared.parameter_name_allowed(name) && !param_has_name(baseline, name) {
+            out.push_str(" RESET ")
+            out.push_str(name)
+            out.push_str(";")
+        }
+    }
+    try {
+        std.bytes.to_str(out.view_of())?
+    } catch {
+        std.Malformed { .. } => return bloodpool.pool.reset_statement(),
+    }
 }
 
 pub fn Upstream.enter_idle(mut u: Upstream) {
@@ -500,6 +590,7 @@ priv fn handle_startup_frame(mut u: Upstream, tag: u8, payload: [u8], now_ms: u6
         if payload.len() != 1 || payload[0] != 'I' || !u.have_backend_key {
             return .Fatal
         }
+        u.baseline_params = ParamCache.duplicate(u.params)
         return .StartupComplete
     }
     .Fatal

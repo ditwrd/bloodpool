@@ -50,20 +50,29 @@ fn handle_active_backend_failure(mut s: Server, backend_id: u64, now: u64) needs
 pub fn generate_unique_key(mut s: Server, ci: u64, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool needs { std.sys.Random } {
     let attempt: u64 = 0
     while attempt < 32 {
-        let rnd = try {
-            std.sys.Random.bytes(8)?
-        } catch {
-            _ => Vec.new<u8>(),
+        if s.cancel_random_pos + 8 > s.cancel_random_buf.len() {
+            let batch = try {
+                std.sys.Random.bytes(256)?
+            } catch {
+                _ => Vec.new<u8>(),
+            }
+            s.cancel_random_buf = batch
+            s.cancel_random_pos = 0
         }
-        let pid: u32 = if rnd.len() >= 4 {
-            std.bytes.load_u32_be(rnd, 0) & 0x7fff_ffff
+        let base = s.cancel_random_pos
+        let have_key = base + 8 <= s.cancel_random_buf.len()
+        let pid: u32 = if have_key {
+            std.bytes.load_u32_be(s.cancel_random_buf, base) & 0x7fff_ffff
         } else {
             0
         }
-        let secret: u32 = if rnd.len() >= 8 {
-            std.bytes.load_u32_be(rnd, 4)
+        let secret: u32 = if have_key {
+            std.bytes.load_u32_be(s.cancel_random_buf, base + 4)
         } else {
             0
+        }
+        if have_key {
+            s.cancel_random_pos = base + 8
         }
         if pid != 0 && secret != 0 {
             if s.cancel.register(pid, secret, backend_pid, backend_secret, route_id, addr_index) {
@@ -189,13 +198,23 @@ fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std
                 mut s.backends[b_idx].upstream.outbox,
                 mut s.clients[c_idx].prepared,
                 mut s.backends[b_idx].prepared,
+                mut s.global_prepared,
+                mut s.clients[c_idx].outbox,
+                !s.backends[b_idx].needs_reset,
                 s.cfg.max_prepared_statements,
             )
             s.clients[c_idx].input_buf.clear()
         }
         if s.clients[c_idx].relay_front.state_dirty {
             s.backends[b_idx].needs_reset = true
+            if s.clients[c_idx].relay_front.state_full_dirty {
+                s.backends[b_idx].needs_full_reset = true
+            }
             s.clients[c_idx].relay_front.state_dirty = false
+            s.clients[c_idx].relay_front.state_full_dirty = false
+        } else if s.clients[c_idx].relay_front.state_full_dirty {
+            s.backends[b_idx].needs_full_reset = true
+            s.clients[c_idx].relay_front.state_full_dirty = false
         }
     }
     if feed_event != bloodpool.relay.RelayResult.Ok {
@@ -525,6 +544,7 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                         .Some(idx) => {
                             s.backends[idx].prepared.reset()
                             s.backends[idx].needs_reset = false
+                            s.backends[idx].needs_full_reset = false
                             s.backends[idx].upstream.enter_idle()
                             update_backend_watch(mut s, idx)
                             note_idle_backend_deadline(mut s, now)
@@ -540,6 +560,7 @@ fn process_control_event(mut s: Server, bi: u64, ev: bloodpool.upstream.ControlE
                         .Some(idx) => {
                             s.backends[idx].prepared.reset()
                             s.backends[idx].needs_reset = false
+                            s.backends[idx].needs_full_reset = false
                         },
                         .None => {},
                     }
@@ -758,10 +779,22 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                         .Some(w) => {
                             match client_index(s, w.client_id) {
                                 .Some(next_ci) => activate_backend(mut s, bi, next_ci, now),
-                                .None => release_backend_clean_idle(mut s, bi, now),
+                                .None => {
+                                    if s.backends[bi].needs_reset {
+                                        release_backend_at(mut s, bi, true, now)
+                                    } else {
+                                        release_backend_clean_idle(mut s, bi, now)
+                                    }
+                                },
                             }
                         },
-                        .None => release_backend_clean_idle(mut s, bi, now),
+                        .None => {
+                            if s.backends[bi].needs_reset {
+                                release_backend_at(mut s, bi, true, now)
+                            } else {
+                                release_backend_clean_idle(mut s, bi, now)
+                            }
+                        },
                     }
                 } else if !fast_stable && !active_pair_watches_are_readable_only(s, owner_idx, bi) {
                     update_client_watch(mut s, owner_idx)

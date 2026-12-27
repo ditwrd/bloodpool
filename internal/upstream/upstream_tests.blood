@@ -1,0 +1,34 @@
+namespace bloodpool.upstream_tests
+
+test "param cache duplicate isolates baseline changes" {
+    let baseline = bloodpool.upstream.ParamCache.new()
+    assert baseline.set("application_name", "bloodpool")
+    assert baseline.set("client_encoding", "UTF8")
+    let current = bloodpool.upstream.ParamCache.duplicate(baseline)
+    assert current.set("application_name", "other")
+    assert current.entries.len() == 2
+    assert baseline.entries.len() == 2
+    assert match baseline.entries[0] {
+        (name, value) => name == "application_name" && value == "bloodpool"
+    }
+}
+
+test "restore parameters statement resets only changed whitelisted parameters" {
+    let baseline = bloodpool.upstream.ParamCache.new()
+    assert baseline.set("application_name", "bloodpool")
+    assert baseline.set("client_encoding", "UTF8")
+    let unchanged = bloodpool.upstream.ParamCache.duplicate(baseline)
+    assert bloodpool.upstream.restore_parameters_statement(baseline, unchanged) == "DEALLOCATE ALL; CLOSE ALL;"
+    let quoted = bloodpool.upstream.ParamCache.duplicate(baseline)
+    assert quoted.set("application_name", "a'b")
+    assert quoted.set("work_mem", "1MB")
+    assert bloodpool.upstream.restore_parameters_statement(baseline, quoted) == "DEALLOCATE ALL; CLOSE ALL; SET application_name = E'bloodpool';"
+    let quoted_baseline = bloodpool.upstream.ParamCache.new()
+    assert quoted_baseline.set("application_name", "a'b")
+    let quoted_current = bloodpool.upstream.ParamCache.duplicate(quoted_baseline)
+    assert quoted_current.set("application_name", "other")
+    assert bloodpool.upstream.restore_parameters_statement(quoted_baseline, quoted_current) == "DEALLOCATE ALL; CLOSE ALL; SET application_name = E'a''b';"
+    let extra = bloodpool.upstream.ParamCache.duplicate(baseline)
+    assert extra.set("timezone", "UTC")
+    assert bloodpool.upstream.restore_parameters_statement(baseline, extra) == "DEALLOCATE ALL; CLOSE ALL; RESET timezone;"
+}

@@ -117,12 +117,22 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                     mut s.backends[bi].upstream.outbox,
                     mut s.clients[ci].prepared,
                     mut s.backends[bi].prepared,
+                    mut s.global_prepared,
+                    mut s.clients[ci].outbox,
+                    !s.backends[bi].needs_reset,
                     s.cfg.max_prepared_statements,
                 )
             }
             if s.clients[ci].relay_front.state_dirty {
                 s.backends[bi].needs_reset = true
+                if s.clients[ci].relay_front.state_full_dirty {
+                    s.backends[bi].needs_full_reset = true
+                }
                 s.clients[ci].relay_front.state_dirty = false
+                s.clients[ci].relay_front.state_full_dirty = false
+            } else if s.clients[ci].relay_front.state_full_dirty {
+                s.backends[bi].needs_full_reset = true
+                s.clients[ci].relay_front.state_full_dirty = false
             }
             match ev {
                 .Ok => {
