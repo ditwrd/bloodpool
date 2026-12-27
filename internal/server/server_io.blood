@@ -38,13 +38,6 @@ pub fn read_some(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Step nee
     got
 }
 
-pub fn set_tcp_nodelay(fd: i32) needs { std.os.Libc } {
-    let opt = std.os.SockOpt { value: 1 }
-    let _ = std.os.Libc.setsockopt(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, opt, 4) catch {
-        _ => 0,
-    }
-}
-
 pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.os.Libc } {
     let f = std.os.from_raw(fd)
     let all = tx.view_of()

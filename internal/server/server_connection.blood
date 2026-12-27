@@ -1,5 +1,23 @@
 namespace bloodpool.server
 
+const OUTBOX_COMPACT_BYTES: u64 = 65_536
+
+fn advance_outbox(mut buf: std.bytes.Bytes, head: u64, n: u64) -> u64 {
+    let total = buf.len()
+    let next = head + n
+    if next >= total {
+        buf.clear()
+        return 0
+    }
+    if next >= OUTBOX_COMPACT_BYTES {
+        let remaining = total - next
+        buf.copy_within(0, next, remaining)
+        buf.truncate(remaining)
+        return 0
+    }
+    next
+}
+
 pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.os.Libc } {
     if ci >= s.clients.len() {
         return false
@@ -7,13 +25,22 @@ pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.os.
     if !s.clients[ci].tls.active {
         let fd = s.clients[ci].fd
         loop {
-            let len = s.clients[ci].outbox.len()
-            if len == 0 {
+            let head = s.clients[ci].outbox_head
+            let pending = outbox_pending(s.clients[ci].outbox, head)
+            if pending == 0 {
+                if s.clients[ci].outbox.len() > 0 {
+                    s.clients[ci].outbox.clear()
+                    s.clients[ci].outbox_head = 0
+                }
                 return true
             }
-            match write_some(fd, s.clients[ci].outbox, 0) {
+            if pending > s.clients[ci].outbox_peak {
+                s.clients[ci].outbox_peak = pending
+            }
+            match write_some(fd, s.clients[ci].outbox, head) {
                 .Moved { n: n } => {
-                    s.clients[ci].outbox.consume(n)
+                    let next = advance_outbox(mut s.clients[ci].outbox, head, n)
+                    s.clients[ci].outbox_head = next
                 },
                 .Blocked => return true,
                 _ => return false,
@@ -23,11 +50,18 @@ pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.os.
     let st_opt = s.clients[ci].tls.take_stream()
     match st_opt {
         .Some(st0) => {
-            let st1 = if s.clients[ci].outbox.len() > 0 {
-                let (st_next, flow) = st0.write(s.clients[ci].outbox.view_of())
+            let head = s.clients[ci].outbox_head
+            let len = s.clients[ci].outbox.len()
+            let pending = outbox_pending(s.clients[ci].outbox, head)
+            if pending > s.clients[ci].outbox_peak {
+                s.clients[ci].outbox_peak = pending
+            }
+            let st1 = if pending > 0 {
+                let (st_next, flow) = st0.write(s.clients[ci].outbox.view_of()[head..])
                 match flow {
-                    .Moved { n: _ } => {
-                        s.clients[ci].outbox.clear()
+                    .Moved { n: n } => {
+                        let next = advance_outbox(mut s.clients[ci].outbox, head, n)
+                        s.clients[ci].outbox_head = next
                         st_next
                     },
                     .Failed { error: _ } => {
@@ -39,6 +73,10 @@ pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.os.
                     _ => st_next,
                 }
             } else {
+                if len > 0 {
+                    s.clients[ci].outbox.clear()
+                    s.clients[ci].outbox_head = 0
+                }
                 st0
             }
             let flush_res = st1.flush()
@@ -53,13 +91,22 @@ pub fn flush_client(mut s: Server, ci: u64) -> bool needs { std.sys.Net, std.os.
         .None => {
             let fd = s.clients[ci].fd
             loop {
-                let len = s.clients[ci].outbox.len()
-                if len == 0 {
+                let head = s.clients[ci].outbox_head
+                let pending = outbox_pending(s.clients[ci].outbox, head)
+                if pending == 0 {
+                    if s.clients[ci].outbox.len() > 0 {
+                        s.clients[ci].outbox.clear()
+                        s.clients[ci].outbox_head = 0
+                    }
                     return true
                 }
-                match write_some(fd, s.clients[ci].outbox, 0) {
+                if pending > s.clients[ci].outbox_peak {
+                    s.clients[ci].outbox_peak = pending
+                }
+                match write_some(fd, s.clients[ci].outbox, head) {
                     .Moved { n: n } => {
-                        s.clients[ci].outbox.consume(n)
+                        let next = advance_outbox(mut s.clients[ci].outbox, head, n)
+                        s.clients[ci].outbox_head = next
                     },
                     .Blocked => return true,
                     _ => return false,
@@ -76,13 +123,19 @@ pub fn flush_backend(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.os
     if !s.backends[bi].tls.active {
         let fd = s.backends[bi].fd
         loop {
-            let len = s.backends[bi].upstream.outbox.len()
-            if len == 0 {
+            let head = s.backends[bi].upstream.outbox_head
+            let pending = s.backends[bi].upstream.outbox_pending()
+            if pending == 0 {
+                if s.backends[bi].upstream.outbox.len() > 0 {
+                    s.backends[bi].upstream.outbox.clear()
+                    s.backends[bi].upstream.outbox_head = 0
+                }
                 return true
             }
-            match write_some(fd, s.backends[bi].upstream.outbox, 0) {
+            match write_some(fd, s.backends[bi].upstream.outbox, head) {
                 .Moved { n: n } => {
-                    s.backends[bi].upstream.outbox.consume(n)
+                    let next = advance_outbox(mut s.backends[bi].upstream.outbox, head, n)
+                    s.backends[bi].upstream.outbox_head = next
                 },
                 .Blocked => return true,
                 _ => return false,
@@ -92,11 +145,15 @@ pub fn flush_backend(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.os
     let st_opt = s.backends[bi].tls.take_stream()
     match st_opt {
         .Some(st0) => {
-            let st1 = if s.backends[bi].upstream.outbox.len() > 0 {
-                let (st_next, flow) = st0.write(s.backends[bi].upstream.outbox.view_of())
+            let head = s.backends[bi].upstream.outbox_head
+            let len = s.backends[bi].upstream.outbox.len()
+            let pending = s.backends[bi].upstream.outbox_pending()
+            let st1 = if pending > 0 {
+                let (st_next, flow) = st0.write(s.backends[bi].upstream.outbox.view_of()[head..])
                 match flow {
-                    .Moved { n: _ } => {
-                        s.backends[bi].upstream.outbox.clear()
+                    .Moved { n: n } => {
+                        let next = advance_outbox(mut s.backends[bi].upstream.outbox, head, n)
+                        s.backends[bi].upstream.outbox_head = next
                         st_next
                     },
                     .Failed { error: _ } => {
@@ -108,6 +165,10 @@ pub fn flush_backend(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.os
                     _ => st_next,
                 }
             } else {
+                if len > 0 {
+                    s.backends[bi].upstream.outbox.clear()
+                    s.backends[bi].upstream.outbox_head = 0
+                }
                 st0
             }
             let flush_res = st1.flush()
@@ -122,13 +183,19 @@ pub fn flush_backend(mut s: Server, bi: u64) -> bool needs { std.sys.Net, std.os
         .None => {
             let fd = s.backends[bi].fd
             loop {
-                let len = s.backends[bi].upstream.outbox.len()
-                if len == 0 {
+                let head = s.backends[bi].upstream.outbox_head
+                let pending = s.backends[bi].upstream.outbox_pending()
+                if pending == 0 {
+                    if s.backends[bi].upstream.outbox.len() > 0 {
+                        s.backends[bi].upstream.outbox.clear()
+                        s.backends[bi].upstream.outbox_head = 0
+                    }
                     return true
                 }
-                match write_some(fd, s.backends[bi].upstream.outbox, 0) {
+                match write_some(fd, s.backends[bi].upstream.outbox, head) {
                     .Moved { n: n } => {
-                        s.backends[bi].upstream.outbox.consume(n)
+                        let next = advance_outbox(mut s.backends[bi].upstream.outbox, head, n)
+                        s.backends[bi].upstream.outbox_head = next
                     },
                     .Blocked => return true,
                     _ => return false,
@@ -170,6 +237,18 @@ pub fn close_backend_conn(mut s: Server, backend_id: u64) needs { std.sys.Net, s
     }
 }
 
+fn release_backend_clean_idle(mut s: Server, idx: u64, now: u64) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll } {
+    let backend_id = s.backends[idx].id
+    s.backends[idx].owner_client = 0
+    if !s.pool.release_clean_idle(backend_id, s.lifecycle.shutting_down(), now) {
+        close_backend_conn(mut s, backend_id)
+        return
+    }
+    s.backends[idx].needs_reset = false
+    s.backends[idx].upstream.enter_idle()
+    update_backend_watch(mut s, idx)
+}
+
 fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     if idx >= s.backends.len() {
         return
@@ -189,13 +268,7 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
             },
             .None => {},
         }
-        if !s.pool.release_clean_idle(backend_id, s.lifecycle.shutting_down(), now) {
-            close_backend_conn(mut s, backend_id)
-            return
-        }
-        s.backends[idx].needs_reset = false
-        s.backends[idx].upstream.enter_idle()
-        update_backend_watch(mut s, idx)
+        release_backend_clean_idle(mut s, idx, now)
         return
     }
     let outcome = s.pool.begin_release(backend_id, clean, s.lifecycle.shutting_down(), now)
@@ -296,7 +369,7 @@ pub fn close_client_detached(
         send_client_error_best_effort(mut c, msg)
     }
     let cid = c.id
-    consume_client_conn(move c)
+    consume_client_conn_recycle(mut s, move c)
     if log_enabled(s, .Info) {
         log_event(s, .Info, "client closed id=${cid}")
     }

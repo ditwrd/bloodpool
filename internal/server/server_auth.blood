@@ -83,9 +83,7 @@ fn md5_password_response(password: str, username: str, salt: [u8]) -> str {
 fn move_startup_leftover(mut s: Server, ci: u64) {
     if s.clients[ci].startup_buf.len() > 0 {
         let leftover = s.clients[ci].startup_buf.view_of()
-        for j in 0..leftover.len() {
-            s.clients[ci].frame_buf.push_byte(leftover[j])
-        }
+        s.clients[ci].frame_buf.push_bytes(leftover)
         s.clients[ci].startup_buf.clear()
     }
 }
@@ -143,9 +141,9 @@ fn finish_startup_with_user(
         }
         let salt: [u8; 4] = [salt_raw[0], salt_raw[1], salt_raw[2], salt_raw[3]]
         s.clients[ci].md5_salt = salt
-        s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_md5(salt))
+        bloodpool.protocol.push_auth_md5(mut s.clients[ci].outbox, salt)
     } else if s.cfg.auth_type == "scram-sha-256" {
-        s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl())
+        bloodpool.protocol.push_auth_sasl(mut s.clients[ci].outbox)
     } else {
         bloodpool.protocol.push_auth_cleartext(mut s.clients[ci].outbox)
     }
@@ -180,12 +178,21 @@ pub fn on_auth_query_result(
 }
 
 fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
-    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
-    temp.clear()
-    match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
-        .Moved { n: _ } => {
+    let read_step = if !s.clients[ci].tls.active {
+        let fd = s.clients[ci].fd
+        read_some(fd, mut s.clients[ci].startup_buf, READ_CHUNK)
+    } else {
+        let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
+        temp.clear()
+        let st = read_client_some(mut s, ci, mut temp, READ_CHUNK)
+        if st is .Moved { n: _ } {
             s.clients[ci].startup_buf.push_bytes(temp.view_of())
-            s.read_scratch = temp
+        }
+        s.read_scratch = temp
+        st
+    }
+    match read_step {
+        .Moved { n: _ } => {
             if s.clients[ci].startup_buf.len() > bloodpool.protocol.MAX_STARTUP_PACKET + 1024 {
                 drop_client(mut s, ci, true, "08P01", "startup packet too large", true, now)
                 return
@@ -233,7 +240,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                         } else {
                             s.clients[ci].outbox.push_byte('S')
                             let flushed = flush_client(mut s, ci)
-                            if !flushed || s.clients[ci].outbox.len() > 0 {
+                            if !flushed || outbox_pending(s.clients[ci].outbox, s.clients[ci].outbox_head) > 0 {
                                 close_client_on_disconnect(mut s, ci, now)
                                 return
                             }
@@ -281,17 +288,18 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                             .Some(name) => name.clone(),
                             .None => user.clone(),
                         }
-                        let auth_port: u16 = match bloodpool.config.find_database_index(s.cfg, candidate_db) {
-                            .Some(idx) => bloodpool.config.database_upstream_port(s.cfg, idx),
-                            .None => s.cfg.upstream_port,
+                        let route_id: u64 = match bloodpool.config.find_database_index(s.cfg, candidate_db) {
+                            .Some(idx) => idx + 1,
+                            .None => 0,
+                        }
+                        let auth_port: u16 = if route_id > 0 {
+                            bloodpool.config.database_upstream_port(s.cfg, route_id - 1)
+                        } else {
+                            s.cfg.upstream_port
                         }
                         let app_name: str = match app_opt {
                             .Some(name) => name,
                             .None => "bloodpool",
-                        }
-                        let route_id: u64 = match bloodpool.config.find_database_index(s.cfg, candidate_db) {
-                            .Some(idx) => idx + 1,
-                            .None => 0,
                         }
                         match bloodpool.config.find_user(s.cfg, user) {
                             .Some(u) => {
@@ -343,15 +351,11 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                 }
             }
         },
-        .Blocked => {
-            s.read_scratch = temp
-        },
+        .Blocked => {},
         .Ended => {
-            s.read_scratch = temp
             close_client_on_disconnect(mut s, ci, now)
         },
         .Failed => {
-            s.read_scratch = temp
             close_client_on_disconnect(mut s, ci, now)
         },
     }
@@ -425,24 +429,29 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
 }
 
 fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
-    let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
-    temp.clear()
-    match read_client_some(mut s, ci, mut temp, READ_CHUNK) {
-        .Moved { n: _ } => {
+    let read_step = if !s.clients[ci].tls.active {
+        let fd = s.clients[ci].fd
+        read_some(fd, mut s.clients[ci].frame_buf, READ_CHUNK)
+    } else {
+        let temp = std.mem.replace(mut s.read_scratch, std.bytes.Bytes.new())
+        temp.clear()
+        let st = read_client_some(mut s, ci, mut temp, READ_CHUNK)
+        if st is .Moved { n: _ } {
             s.clients[ci].frame_buf.push_bytes(temp.view_of())
-            s.read_scratch = temp
-        },
+        }
+        s.read_scratch = temp
+        st
+    }
+    match read_step {
+        .Moved { n: _ } => {},
         .Blocked => {
-            s.read_scratch = temp
             return
         },
         .Ended => {
-            s.read_scratch = temp
             close_client_on_disconnect(mut s, ci, now)
             return
         },
         .Failed => {
-            s.read_scratch = temp
             close_client_on_disconnect(mut s, ci, now)
             return
         },
@@ -576,8 +585,7 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
                         s.clients[ci].scram = server
                         s.clients[ci].scram_active = true
                         let server_first = s.clients[ci].scram.server_first.clone()
-                        let challenge = bloodpool.protocol.auth_sasl_continue(server_first)
-                        s.clients[ci].outbox.push_bytes(challenge)
+                        bloodpool.protocol.push_auth_sasl_continue(mut s.clients[ci].outbox, server_first)
                         s.clients[ci].deadline_ms = std.u64.saturating_add(now, s.cfg.connect_timeout_ms)
                         let _ = flush_client(mut s, ci)
                         update_client_watch(mut s, ci)
@@ -608,7 +616,7 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
                         return
                     }
                     s.clients[ci].scram_active = false
-                    s.clients[ci].outbox.push_bytes(bloodpool.protocol.auth_sasl_final(server_final))
+                    bloodpool.protocol.push_auth_sasl_final(mut s.clients[ci].outbox, server_final)
                     complete_client_auth(mut s, ci, now)
                     if log_enabled(s, .Debug) {
                         log_event(s, .Debug, "scram authentication accepted fd=${s.clients[ci].fd}")
@@ -623,9 +631,8 @@ fn process_client_password(mut s: Server, ci: u64, now: u64) needs { std.sys.Net
                         return
                     },
                 }
-                let expected = s.clients[ci].expected_password.clone()
+                let match_ok = constant_time_eq(password, s.clients[ci].expected_password)
                 let user_ok = s.clients[ci].user_name.len() > 0
-                let match_ok = constant_time_eq(password, expected)
                 if !user_ok || !match_ok {
                     drop_client(mut s, ci, true, "28P01", "password authentication failed", true, now)
                     return

@@ -144,6 +144,8 @@ priv fn frontend_sql_is_safe(mut p: RelayParser, tag: u8, payload: [u8]) -> bool
     true
 }
 
+priv const CAPTURE_RETAIN_MAX: u64 = 16_384
+
 priv fn finish_frame(
     mut p: RelayParser,
     mut st: bloodpool.pool.RelayState,
@@ -155,6 +157,7 @@ priv fn finish_frame(
 ) -> RelayResult {
     let kind = p.capture_kind
     let tag = p.tag
+    let release_capture = p.payload_len > CAPTURE_RETAIN_MAX
     p.capture_kind = 0
     p.header_len = 0
     p.tag = 0
@@ -190,6 +193,9 @@ priv fn finish_frame(
         if !safe {
             p.state_dirty = true
         }
+    }
+    if release_capture {
+        p.capture = std.bytes.Bytes.new()
     }
     .Ok
 }

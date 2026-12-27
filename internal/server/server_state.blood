@@ -50,6 +50,26 @@ pub fn TlsState.new() -> TlsState {
     }
 }
 
+pub fn outbox_pending(buf: std.bytes.Bytes, head: u64) -> u64 {
+    let len = buf.len()
+    if head >= len {
+        0
+    } else {
+        len - head
+    }
+}
+
+pub const MAX_REUSED_CLIENTS: u64 = 32
+pub const MAX_REUSED_BUF_BYTES: u64 = 262_144
+
+pub struct ClientBuffers {
+    pub startup_buf: std.bytes.Bytes,
+    pub frame_buf: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub input_buf: std.bytes.Bytes,
+    pub relay_front: bloodpool.relay.RelayParser,
+}
+
 pub struct Client {
     pub id: u64,
     pub fd: i32,
@@ -58,6 +78,8 @@ pub struct Client {
     pub startup_buf: std.bytes.Bytes,
     pub frame_buf: std.bytes.Bytes,
     pub outbox: std.bytes.Bytes,
+    pub outbox_head: u64,
+    pub outbox_peak: u64,
     pub refusals: u64,
     pub user_name: str,
     pub database: str,
@@ -160,6 +182,7 @@ pub struct Server {
     pub pool: bloodpool.pool.PoolState,
     pub cancel: bloodpool.pool.CancelRouter,
     pub clients: Vec<Client>,
+    pub client_buffers: Vec<ClientBuffers>,
     pub backends: Vec<BackendConn>,
     pub client_slots: FdSlots,
     pub backend_slots: FdSlots,
@@ -226,15 +249,34 @@ priv fn push_backend(mut s: Server, move b: BackendConn) {
     s.backend_slots.set(key, idx)
 }
 
-pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u64) -> Client {
+pub fn Client.new(
+    fd: i32,
+    now: u64,
+    connect_timeout_ms: u64,
+    connection_seq: u64,
+    move reuse: Option<ClientBuffers>,
+) -> Client {
+    let bufs = match reuse {
+        .Some(b) => b,
+        .None => ClientBuffers {
+            startup_buf: std.bytes.Bytes.with_capacity(256),
+            frame_buf: std.bytes.Bytes.with_capacity(64),
+            outbox: std.bytes.Bytes.with_capacity(512),
+            input_buf: std.bytes.Bytes.new(),
+            relay_front: bloodpool.relay.RelayParser.new(false),
+        },
+    }
+    let ClientBuffers { startup_buf, frame_buf, outbox, input_buf, relay_front } = bufs
     Client {
         id: fd.to_u64(),
         fd: fd,
         phase: bloodpool.lifecycle.ClientPhase.Startup,
         deadline_ms: std.u64.saturating_add(now, connect_timeout_ms),
-        startup_buf: std.bytes.Bytes.with_capacity(256),
-        frame_buf: std.bytes.Bytes.with_capacity(64),
-        outbox: std.bytes.Bytes.with_capacity(512),
+        startup_buf: startup_buf,
+        frame_buf: frame_buf,
+        outbox: outbox,
+        outbox_head: 0,
+        outbox_peak: 0,
         refusals: 0,
         user_name: "",
         database: "",
@@ -254,13 +296,13 @@ pub fn Client.new(fd: i32, now: u64, connect_timeout_ms: u64, connection_seq: u6
         key: bloodpool.pool.PoolKey { user_id: 0, database_id: 0 },
         backend_id: .None,
         backend_fd: .None,
-        relay_front: bloodpool.relay.RelayParser.new(false),
+        relay_front: relay_front,
         relay_state: bloodpool.pool.RelayState.new(),
         prepared: bloodpool.prepared.ClientPrepared.new(connection_seq),
         synth_pid: 0,
         synth_secret: 0,
         cancel_registered: false,
-        input_buf: std.bytes.Bytes.new(),
+        input_buf: input_buf,
         tls: TlsState.new(),
         watch_interest: std.sys.Interest.empty(),
         watch_registered: false,

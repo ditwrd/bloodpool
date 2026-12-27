@@ -188,6 +188,7 @@ pub struct Upstream {
     pub params: ParamCache,
     pub inbox: std.bytes.Bytes,
     pub outbox: std.bytes.Bytes,
+    pub outbox_head: u64,
     pub deadline_ms: u64,
     pub timeout_ms: u64,
     pub request_pending: bool,
@@ -227,6 +228,7 @@ pub fn Upstream.new(
         params: ParamCache.new(),
         inbox: std.bytes.Bytes.with_capacity(4096),
         outbox: std.bytes.Bytes.with_capacity(1024),
+        outbox_head: 0,
         deadline_ms: now_ms + timeout_ms,
         timeout_ms,
         request_pending: false,
@@ -258,6 +260,7 @@ pub fn Upstream.placeholder() -> Upstream {
         params: ParamCache.new(),
         inbox: std.bytes.Bytes.new(),
         outbox: std.bytes.Bytes.new(),
+        outbox_head: 0,
         deadline_ms: 0,
         timeout_ms: 0,
         request_pending: false,
@@ -275,6 +278,7 @@ pub fn Upstream.begin_startup(mut u: Upstream, now_ms: u64) {
     u.params = ParamCache.new()
     u.inbox.clear()
     u.outbox.clear()
+    u.outbox_head = 0
     u.deadline_ms = now_ms + u.timeout_ms
     let msg = bloodpool.protocol.startup_message(u.user, u.database, u.application_name, u.client_encoding)
     u.outbox.push_bytes(msg)
@@ -284,6 +288,7 @@ pub fn Upstream.begin_probe(mut u: Upstream, now_ms: u64) {
     u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.ProbeRequested)
     u.inbox.clear()
     u.outbox.clear()
+    u.outbox_head = 0
     u.deadline_ms = now_ms + u.timeout_ms
     bloodpool.protocol.push_query_message(mut u.outbox, "")
 }
@@ -292,6 +297,7 @@ pub fn Upstream.begin_reset(mut u: Upstream, now_ms: u64) {
     u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.ResetRequested)
     u.inbox.clear()
     u.outbox.clear()
+    u.outbox_head = 0
     u.deadline_ms = now_ms + u.timeout_ms
     bloodpool.protocol.push_query_message(mut u.outbox, bloodpool.pool.reset_statement())
 }
@@ -301,6 +307,7 @@ pub fn Upstream.enter_idle(mut u: Upstream) {
     u.deadline_ms = 0
     u.inbox.clear()
     u.outbox.clear()
+    u.outbox_head = 0
 }
 
 pub fn Upstream.enter_active(mut u: Upstream) {
@@ -308,12 +315,14 @@ pub fn Upstream.enter_active(mut u: Upstream) {
     u.deadline_ms = 0
     u.inbox.clear()
     u.outbox.clear()
+    u.outbox_head = 0
 }
 
 pub fn Upstream.begin_tls_request(mut u: Upstream, now_ms: u64) {
     u.phase = bloodpool.lifecycle.advance_backend(u.phase, bloodpool.lifecycle.BackendEvent.TlsRequested)
     u.inbox.clear()
     u.outbox.clear()
+    u.outbox_head = 0
     u.deadline_ms = std.u64.saturating_add(now_ms, u.timeout_ms)
     let msg = bloodpool.protocol.ssl_request()
     u.outbox.push_bytes(msg)
@@ -336,6 +345,15 @@ pub fn Upstream.update_param(mut u: Upstream, payload: [u8]) -> bool {
 
 pub fn Upstream.phase_deadline(u: Upstream) -> u64 {
     u.deadline_ms
+}
+
+pub fn Upstream.outbox_pending(u: Upstream) -> u64 {
+    let len = u.outbox.len()
+    if u.outbox_head >= len {
+        0
+    } else {
+        len - u.outbox_head
+    }
 }
 
 priv fn append_auth_payload(mut u: Upstream, tag: u8, payload: std.bytes.Bytes) {

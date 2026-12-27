@@ -170,7 +170,7 @@ priv fn exchange(
     upstream.begin_startup(now)
     let startup_done = false
     while !startup_done {
-        if upstream.outbox.len() > 0 {
+        if upstream.outbox_pending() > 0 {
             let pending = std.mem.replace(mut upstream.outbox, std.bytes.Bytes.new())
             if !send_bytes(fd, pending.view_of()) {
                 return Option<str>.None
@@ -187,7 +187,7 @@ priv fn exchange(
         let event = upstream.feed_control(tmp.view_of(), now)
         if event == bloodpool.upstream.ControlEvent.StartupComplete {
             // Continue to the query phase.
-            if upstream.outbox.len() > 0 {
+            if upstream.outbox_pending() > 0 {
                 let pending = std.mem.replace(mut upstream.outbox, std.bytes.Bytes.new())
                 if !send_bytes(fd, pending.view_of()) {
                     return Option<str>.None

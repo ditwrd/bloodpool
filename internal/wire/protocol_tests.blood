@@ -410,6 +410,21 @@ test "auth and error message builders match wire bytes" {
     assert t_bytes_eq(error_response("42P01", "no table"), b"E\x00\x00\x00\x24SFATAL\x00VFATAL\x00C42P01\x00Mno table\x00\x00")
 }
 
+test "push auth builders match returned auth frames" {
+    let md5 = std.bytes.Bytes.with_capacity(16)
+    push_auth_md5(mut md5, [1, 2, 3, 4])
+    assert t_bytes_eq(md5.into_vec(), auth_md5([1, 2, 3, 4]))
+    let sasl = std.bytes.Bytes.with_capacity(32)
+    push_auth_sasl(mut sasl)
+    assert t_bytes_eq(sasl.into_vec(), auth_sasl())
+    let cont = std.bytes.Bytes.with_capacity(64)
+    push_auth_sasl_continue(mut cont, "r=abc,s=def")
+    assert t_bytes_eq(cont.into_vec(), auth_sasl_continue("r=abc,s=def"))
+    let fin = std.bytes.Bytes.with_capacity(64)
+    push_auth_sasl_final(mut fin, "v=xyz")
+    assert t_bytes_eq(fin.into_vec(), auth_sasl_final("v=xyz"))
+}
+
 test "session and query builders match wire bytes" {
     assert t_bytes_eq(parameter_status("client_encoding", "UTF8"), b"S\x00\x00\x00\x19client_encoding\x00UTF8\x00")
     assert t_bytes_eq(backend_key_data(0x01020304, 0x05060708), b"K\x00\x00\x00\x0c\x01\x02\x03\x04\x05\x06\x07\x08")

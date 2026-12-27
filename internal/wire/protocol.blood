@@ -60,6 +60,18 @@ pub fn parse_startup_length(header: [u8]) -> u64 fails { ProtoError } {
     total
 }
 
+priv fn bytes_equal_str(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
     let total = parse_startup_length(bytes)?
     if bytes.len() != total {
@@ -130,11 +142,10 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
             let value_bytes = bytes[value_start..at]
             at += 1
 
-            let key = decode_utf8(key_bytes)?
             if !std.bytes.is_valid_utf8(value_bytes) {
                 fail ProtoError { sqlstate: "08P01", msg: "invalid UTF-8 startup value" }
             }
-            if key == "user" {
+            if bytes_equal_str(key_bytes, "user") {
                 if seen_user {
                     fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
                 }
@@ -143,7 +154,7 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
                     fail ProtoError { sqlstate: "28P01", msg: "invalid user length" }
                 }
                 user = decode_utf8(value_bytes)?
-            } else if key == "database" {
+            } else if bytes_equal_str(key_bytes, "database") {
                 if database.is_some() {
                     fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
                 }
@@ -151,7 +162,7 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
                     fail ProtoError { sqlstate: "08P01", msg: "invalid database length" }
                 }
                 database = Option<str>.Some(decode_utf8(value_bytes)?)
-            } else if key == "application_name" {
+            } else if bytes_equal_str(key_bytes, "application_name") {
                 if application_name.is_some() {
                     fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
                 }
@@ -159,7 +170,7 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
                     fail ProtoError { sqlstate: "08P01", msg: "application_name too long" }
                 }
                 application_name = Option<str>.Some(decode_utf8(value_bytes)?)
-            } else if key == "client_encoding" {
+            } else if bytes_equal_str(key_bytes, "client_encoding") {
                 if client_encoding.is_some() {
                     fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
                 }
@@ -167,21 +178,22 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
                     fail ProtoError { sqlstate: "08P01", msg: "invalid client_encoding length" }
                 }
                 client_encoding = Option<str>.Some(decode_utf8(value_bytes)?)
-            } else if key == "replication" {
+            } else if bytes_equal_str(key_bytes, "replication") {
                 fail ProtoError { sqlstate: "0A000", msg: "replication startup parameter is not supported" }
             } else {
-                if key.len() > 64 || value_bytes.len() > 1024 {
+                if key_bytes.len() > 64 || value_bytes.len() > 1024 {
                     fail ProtoError { sqlstate: "08P01", msg: "startup parameter is too long" }
                 }
                 if extra.len() >= 32 {
                     fail ProtoError { sqlstate: "08P01", msg: "too many startup parameters" }
                 }
+                let key = decode_utf8(key_bytes)?
                 for j in 0..extra.len() {
                     if extra[j].key == key {
                         fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
                     }
                 }
-                extra.push(StartupParam { key: key.clone(), value: decode_utf8(value_bytes)? })
+                extra.push(StartupParam { key: key, value: decode_utf8(value_bytes)? })
             }
         }
     }
@@ -331,33 +343,57 @@ pub fn auth_cleartext() -> Vec<u8> {
 }
 
 pub fn auth_md5(salt: [u8]) -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(8)
-    payload.push_u32_be(5)
-    payload.push_bytes(salt)
-    typed_message('R', payload)
+    let out = std.bytes.Bytes.with_capacity(13)
+    push_auth_md5(mut out, salt)
+    out.into_vec()
+}
+
+pub fn push_auth_md5(mut out: std.bytes.Bytes, salt: [u8]) {
+    out.push_byte('R')
+    out.push_u32_be(12)
+    out.push_u32_be(5)
+    out.push_bytes(salt)
 }
 
 pub fn auth_sasl() -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(28)
-    payload.push_u32_be(10)
-    payload.push_str("SCRAM-SHA-256")
-    payload.push_byte(0)
-    payload.push_byte(0)
-    typed_message('R', payload)
+    let out = std.bytes.Bytes.with_capacity(23)
+    push_auth_sasl(mut out)
+    out.into_vec()
+}
+
+pub fn push_auth_sasl(mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be(23)
+    out.push_u32_be(10)
+    out.push_str("SCRAM-SHA-256")
+    out.push_byte(0)
+    out.push_byte(0)
 }
 
 pub fn auth_sasl_continue(server_first: str) -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(4 + server_first.len())
-    payload.push_u32_be(11)
-    payload.push_str(server_first)
-    typed_message('R', payload)
+    let out = std.bytes.Bytes.with_capacity(9 + server_first.len())
+    push_auth_sasl_continue(mut out, server_first)
+    out.into_vec()
+}
+
+pub fn push_auth_sasl_continue(mut out: std.bytes.Bytes, server_first: str) {
+    out.push_byte('R')
+    out.push_u32_be((8 + server_first.len()).to_u32())
+    out.push_u32_be(11)
+    out.push_str(server_first)
 }
 
 pub fn auth_sasl_final(server_final: str) -> Vec<u8> {
-    let payload = std.bytes.Bytes.with_capacity(4 + server_final.len())
-    payload.push_u32_be(12)
-    payload.push_str(server_final)
-    typed_message('R', payload)
+    let out = std.bytes.Bytes.with_capacity(9 + server_final.len())
+    push_auth_sasl_final(mut out, server_final)
+    out.into_vec()
+}
+
+pub fn push_auth_sasl_final(mut out: std.bytes.Bytes, server_final: str) {
+    out.push_byte('R')
+    out.push_u32_be((8 + server_final.len()).to_u32())
+    out.push_u32_be(12)
+    out.push_str(server_final)
 }
 
 pub struct SaslInitial {

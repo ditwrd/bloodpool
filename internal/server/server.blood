@@ -254,6 +254,7 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         pool: pool_state,
         cancel: bloodpool.pool.CancelRouter.new(),
         clients: Vec.new<Client>(),
+        client_buffers: Vec.new<ClientBuffers>(),
         backends: Vec.new<BackendConn>(),
         client_slots: FdSlots.new(),
         backend_slots: FdSlots.new(),
@@ -427,4 +428,36 @@ test "auth frame assembler handles partial and complete frames" {
     buf.push_u32_be(3)
     let c = take_auth_frame(mut buf)
     assert c == AuthFrameRead.Fatal
+}
+
+test "outbox head tracks partial writes and compacts once" {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    for i in 0..100 {
+        buf.push_byte('a' + (i % 26).to_u8())
+    }
+    let head = advance_outbox(mut buf, 0, 10)
+    assert head == 10
+    assert outbox_pending(buf, head) == 90
+    let head2 = advance_outbox(mut buf, head, 25)
+    assert head2 == 35
+    assert outbox_pending(buf, head2) == 65
+    let head3 = advance_outbox(mut buf, head2, 65)
+    assert head3 == 0
+    assert buf.len() == 0
+    assert outbox_pending(buf, head3) == 0
+}
+
+test "outbox head compacts partially drained large buffers" {
+    let buf = std.bytes.Bytes.with_capacity(70_000)
+    for i in 0..8200 {
+        buf.push_u64_be(i)
+    }
+    let total = buf.len()
+    assert total > OUTBOX_COMPACT_BYTES
+    let expected = buf.view_of()[OUTBOX_COMPACT_BYTES]
+    let head = advance_outbox(mut buf, 0, OUTBOX_COMPACT_BYTES)
+    assert head == 0
+    assert buf.len() == total - OUTBOX_COMPACT_BYTES
+    assert buf.len() > 0
+    assert buf.view_of()[0] == expected
 }

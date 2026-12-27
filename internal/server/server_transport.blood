@@ -107,6 +107,45 @@ fn consume_client_conn(move c: Client) needs { std.sys.Net } {
     }
 }
 
+fn consume_client_conn_recycle(mut s: Server, move c: Client) needs { std.sys.Net } {
+    let Client {
+        fd,
+        tls,
+        startup_buf,
+        frame_buf,
+        outbox,
+        outbox_peak,
+        input_buf,
+        relay_front,
+        ..
+    } = move c
+    let TlsState { handshakes, streams, .. } = move tls
+    let sc = close_stream_slots(move streams)
+    let hc = close_hs_slots(move handshakes)
+    if !sc && !hc && fd >= 0 {
+        close_fd(fd)
+    }
+    let relay_idle = bloodpool.relay.RelayParser.is_idle(relay_front)
+    if s.client_buffers.len() < MAX_REUSED_CLIENTS
+        && outbox.len() <= MAX_REUSED_BUF_BYTES
+        && outbox_peak <= MAX_REUSED_BUF_BYTES
+        && relay_idle
+    {
+        startup_buf.clear()
+        frame_buf.clear()
+        outbox.clear()
+        input_buf.clear()
+        bloodpool.relay.RelayParser.reset_front(mut relay_front)
+        s.client_buffers.push(ClientBuffers {
+            startup_buf: startup_buf,
+            frame_buf: frame_buf,
+            outbox: outbox,
+            input_buf: input_buf,
+            relay_front: relay_front,
+        })
+    }
+}
+
 fn consume_backend_conn(move b: BackendConn) needs { std.sys.Net } {
     let BackendConn { fd, tls, .. } = move b
     let TlsState { handshakes, streams, .. } = move tls
@@ -374,7 +413,6 @@ fn advance_upstream_tls(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, s
 }
 
 fn begin_backend_transport(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
-    set_tcp_nodelay(s.backends[bi].fd)
     if s.cfg.upstream_tls_mode != "disable" {
         s.backends[bi].upstream.begin_tls_request(now)
         let _ = flush_backend(mut s, bi)

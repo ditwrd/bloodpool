@@ -123,7 +123,7 @@ fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
                     .None => backend_index(s, bid),
                 }
                 match found {
-                    .Some(bi) => s.backends[bi].upstream.outbox.len() < HIGH_WATER
+                    .Some(bi) => s.backends[bi].upstream.outbox_pending() < HIGH_WATER
                     .None => false,
                 }
             },
@@ -132,7 +132,7 @@ fn client_watch_interest(s: Server, c: Client) -> std.sys.Interest {
     } else {
         true
     }
-    let write_ok = c.phase != bloodpool.lifecycle.ClientPhase.Waiting && (c.outbox.len() > 0 || c.tls.pending_write)
+    let write_ok = c.phase != bloodpool.lifecycle.ClientPhase.Waiting && (outbox_pending(c.outbox, c.outbox_head) > 0 || c.tls.pending_write)
     Poll.interest(read_ok, write_ok)
 }
 
@@ -150,10 +150,10 @@ priv fn active_pair_watches_are_readable_only(s: Server, ci: u64, bi: u64) -> bo
     if s.clients[ci].tls.active || s.backends[bi].tls.active || s.clients[ci].tls.pending_write || s.backends[bi].tls.pending_write {
         return false
     }
-    if !bloodpool.lifecycle.ClientPhase.is_serving(s.clients[ci].phase) || s.clients[ci].backend_id != .Some(s.backends[bi].id) || s.clients[ci].outbox.len() != 0 {
+    if !bloodpool.lifecycle.ClientPhase.is_serving(s.clients[ci].phase) || s.clients[ci].backend_id != .Some(s.backends[bi].id) || outbox_pending(s.clients[ci].outbox, s.clients[ci].outbox_head) != 0 {
         return false
     }
-    if s.backends[bi].upstream.phase != bloodpool.lifecycle.BackendPhase.Active || s.backends[bi].upstream.pool_id == 0 || s.backends[bi].upstream.outbox.len() != 0 {
+    if s.backends[bi].upstream.phase != bloodpool.lifecycle.BackendPhase.Active || s.backends[bi].upstream.pool_id == 0 || s.backends[bi].upstream.outbox_pending() != 0 {
         return false
     }
     if !s.clients[ci].watch_registered || !s.backends[bi].watch_registered {
@@ -241,17 +241,17 @@ fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
                 _ => {
                     let owner = frontend_for_backend(s, b)
                     match owner {
-                        .Some(ci) => s.clients[ci].outbox.len() < HIGH_WATER
+                        .Some(ci) => outbox_pending(s.clients[ci].outbox, s.clients[ci].outbox_head) < HIGH_WATER
                         .None => false,
                     }
                 },
             }
-            let write_ok = b.upstream.outbox.len() > 0 || b.tls.pending_write
+            let write_ok = b.upstream.outbox_pending() > 0 || b.tls.pending_write
             Poll.interest(read_ok, write_ok)
         },
         .TlsHandshake => Poll.interest(true, b.tls.pending_write),
         _ => {
-            let write_ok = b.upstream.outbox.len() > 0 || b.tls.pending_write
+            let write_ok = b.upstream.outbox_pending() > 0 || b.tls.pending_write
             Poll.interest(true, write_ok)
         },
     }

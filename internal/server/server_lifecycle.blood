@@ -22,7 +22,12 @@ pub fn accept_all(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
             continue
         }
         s.connection_seq += 1
-        let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq)
+        let reuse = if s.client_buffers.len() > 0 {
+            s.client_buffers.try_remove(s.client_buffers.len() - 1)
+        } else {
+            Option<ClientBuffers>.None
+        }
+        let c = Client.new(raw, now, s.cfg.connect_timeout_ms, s.connection_seq, reuse)
         push_client(mut s, move c)
         let ci = s.clients.len() - 1
         update_client_watch(mut s, ci)
