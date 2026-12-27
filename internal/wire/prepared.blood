@@ -453,6 +453,11 @@ pub fn sql_is_readonly_select(sql: [u8]) -> bool {
     if end <= start {
         return false
     }
+    let first_end = word_end(sql, start, end)
+    let first = sql[start..first_end]
+    if !eq_ignore_case(first, "select") {
+        return false
+    }
     let i = start
     while i < end {
         let b = sql[i]
@@ -460,11 +465,6 @@ pub fn sql_is_readonly_select(sql: [u8]) -> bool {
             return false
         }
         i += 1
-    }
-    let first_end = word_end(sql, start, end)
-    let first = sql[start..first_end]
-    if !eq_ignore_case(first, "select") {
-        return false
     }
     let pos = first_end
     while pos < end {
@@ -501,63 +501,66 @@ priv fn word_end(sql: [u8], start: u64, end: u64) -> u64 {
 
 priv fn is_session_changing_word(word: [u8]) -> bool {
     let n = word.len()
+    if n == 0 {
+        return false
+    }
+    let c0 = lower_ascii(word[0])
     if n == 2 {
-        return eq_ignore_case(word, "do")
+        return c0 == 'd' && eq_ignore_case(word, "do")
     }
     if n == 3 {
-        return eq_ignore_case(word, "set")
+        return c0 == 's' && eq_ignore_case(word, "set")
     }
     if n == 4 {
-        return eq_ignore_case(word, "into")
-            || eq_ignore_case(word, "drop")
-            || eq_ignore_case(word, "copy")
-            || eq_ignore_case(word, "call")
-            || eq_ignore_case(word, "lock")
-            || eq_ignore_case(word, "load")
+        if c0 == 'i' { return eq_ignore_case(word, "into") }
+        if c0 == 'd' { return eq_ignore_case(word, "drop") }
+        if c0 == 'c' { return eq_ignore_case(word, "copy") || eq_ignore_case(word, "call") }
+        if c0 == 'l' { return eq_ignore_case(word, "lock") || eq_ignore_case(word, "load") }
+        return false
     }
     if n == 5 {
-        return eq_ignore_case(word, "merge")
-            || eq_ignore_case(word, "alter")
-            || eq_ignore_case(word, "reset")
-            || eq_ignore_case(word, "begin")
-            || eq_ignore_case(word, "start")
-            || eq_ignore_case(word, "grant")
+        if c0 == 'm' { return eq_ignore_case(word, "merge") }
+        if c0 == 'a' { return eq_ignore_case(word, "alter") }
+        if c0 == 'r' { return eq_ignore_case(word, "reset") }
+        if c0 == 'b' { return eq_ignore_case(word, "begin") }
+        if c0 == 's' { return eq_ignore_case(word, "start") }
+        if c0 == 'g' { return eq_ignore_case(word, "grant") }
+        return false
     }
     if n == 6 {
-        return eq_ignore_case(word, "update")
-            || eq_ignore_case(word, "delete")
-            || eq_ignore_case(word, "insert")
-            || eq_ignore_case(word, "create")
-            || eq_ignore_case(word, "listen")
-            || eq_ignore_case(word, "commit")
-            || eq_ignore_case(word, "revoke")
-            || eq_ignore_case(word, "vacuum")
-            || eq_ignore_case(word, "import")
-            || eq_ignore_case(word, "notify")
+        if c0 == 'u' { return eq_ignore_case(word, "update") }
+        if c0 == 'd' { return eq_ignore_case(word, "delete") }
+        if c0 == 'i' { return eq_ignore_case(word, "insert") || eq_ignore_case(word, "import") }
+        if c0 == 'c' { return eq_ignore_case(word, "create") || eq_ignore_case(word, "commit") }
+        if c0 == 'l' { return eq_ignore_case(word, "listen") }
+        if c0 == 'r' { return eq_ignore_case(word, "revoke") }
+        if c0 == 'v' { return eq_ignore_case(word, "vacuum") }
+        if c0 == 'n' { return eq_ignore_case(word, "notify") }
+        return false
     }
     if n == 7 {
-        return eq_ignore_case(word, "discard")
-            || eq_ignore_case(word, "prepare")
-            || eq_ignore_case(word, "execute")
-            || eq_ignore_case(word, "release")
-            || eq_ignore_case(word, "analyze")
-            || eq_ignore_case(word, "cluster")
-            || eq_ignore_case(word, "reindex")
-            || eq_ignore_case(word, "comment")
-            || eq_ignore_case(word, "refresh")
+        if c0 == 'd' { return eq_ignore_case(word, "discard") }
+        if c0 == 'p' { return eq_ignore_case(word, "prepare") }
+        if c0 == 'e' { return eq_ignore_case(word, "execute") }
+        if c0 == 'a' { return eq_ignore_case(word, "analyze") }
+        if c0 == 'c' { return eq_ignore_case(word, "cluster") || eq_ignore_case(word, "comment") }
+        if c0 == 'r' { return eq_ignore_case(word, "release") || eq_ignore_case(word, "reindex") || eq_ignore_case(word, "refresh") }
+        return false
     }
     if n == 8 {
-        return eq_ignore_case(word, "truncate")
-            || eq_ignore_case(word, "unlisten")
-            || eq_ignore_case(word, "rollback")
-            || eq_ignore_case(word, "security")
+        if c0 == 't' { return eq_ignore_case(word, "truncate") }
+        if c0 == 'u' { return eq_ignore_case(word, "unlisten") }
+        if c0 == 'r' { return eq_ignore_case(word, "rollback") }
+        if c0 == 's' { return eq_ignore_case(word, "security") }
+        return false
     }
     if n == 9 {
-        return eq_ignore_case(word, "savepoint")
+        return c0 == 's' && eq_ignore_case(word, "savepoint")
     }
     if n == 10 {
-        return eq_ignore_case(word, "deallocate")
-            || eq_ignore_case(word, "checkpoint")
+        if c0 == 'd' { return eq_ignore_case(word, "deallocate") }
+        if c0 == 'c' { return eq_ignore_case(word, "checkpoint") }
+        return false
     }
     false
 }

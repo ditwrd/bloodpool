@@ -73,6 +73,7 @@ pub struct PoolState {
     pub idle_timeout_ms: u64
     pub backends: Vec<BackendSlot>
     pub waiters: Vec<Waiter>
+    pub idle_count: u64
     pub next_waiter_id: u64
     pub next_backend_id: u64
 }
@@ -85,6 +86,7 @@ pub fn PoolState.new(max_server_conns: u64, pool_size: u64, wait_timeout_ms: u64
         idle_timeout_ms: idle_timeout_ms,
         backends: Vec.new<BackendSlot>(),
         waiters: Vec.new<Waiter>(),
+        idle_count: 0,
         next_waiter_id: 1,
         next_backend_id: 1,
     }
@@ -231,6 +233,7 @@ pub fn PoolState.try_prepare_head(mut p: PoolState, now_ms: u64) -> PrepareOutco
     match found_idx {
         .Some(idx) => {
             let old = p.backends[idx]
+            p.idle_count -= 1
             let idle_ms = if now_ms >= old.idle_since_ms { now_ms - old.idle_since_ms } else { 0 }
             if idle_ms < SERVER_CHECK_DELAY_MS {
                 let _ = p.waiters.try_remove(0)
@@ -287,6 +290,7 @@ pub fn PoolState.try_prepare_head(mut p: PoolState, now_ms: u64) -> PrepareOutco
                 }
                 match evict_idx {
                     .Some(ei) => {
+                        p.idle_count -= 1
                         let _ = p.backends.try_remove(ei)
                         let id = p.next_backend_id
                         p.next_backend_id += 1
@@ -330,6 +334,9 @@ pub fn PoolState.mark_probing(mut p: PoolState, backend_id: u64) -> bool {
 pub fn PoolState.discard_backend(mut p: PoolState, backend_id: u64) -> bool {
     match p.backend_index(backend_id) {
         .Some(idx) => {
+            if p.backends[idx].state == BackendState.Idle {
+                p.idle_count -= 1
+            }
             let _ = p.backends.try_remove(idx)
             true
         },
@@ -406,6 +413,9 @@ pub fn PoolState.begin_release(mut p: PoolState, backend_id: u64, clean: bool, s
         let _ = std.mem.replace(mut p.backends[idx], move updated)
         ReleaseOutcome.ResetBackend { backend_id: backend_id }
     } else {
+        if b.state == BackendState.Idle {
+            p.idle_count -= 1
+        }
         let _ = p.backends.try_remove(idx)
         ReleaseOutcome.CloseBackend { backend_id: backend_id }
     }
@@ -460,11 +470,17 @@ pub fn PoolState.release_idle(mut p: PoolState, backend_id: u64, shutdown: bool,
         .Some(i) => i,
         .None => return false,
     }
+    let b = p.backends[idx]
     if shutdown {
+        if b.state == BackendState.Idle {
+            p.idle_count -= 1
+        }
         let _ = p.backends.try_remove(idx)
         return false
     }
-    let b = p.backends[idx]
+    if b.state != BackendState.Idle {
+        p.idle_count += 1
+    }
     let updated = BackendSlot {
         state: BackendState.Idle,
         owner_client: 0,
@@ -486,8 +502,14 @@ pub fn PoolState.release_clean_idle(mut p: PoolState, backend_id: u64, shutdown:
     }
     let b = p.backends[idx]
     if shutdown || b.discard_on_release {
+        if b.state == BackendState.Idle {
+            p.idle_count -= 1
+        }
         let _ = p.backends.try_remove(idx)
         return false
+    }
+    if b.state != BackendState.Idle {
+        p.idle_count += 1
     }
     let updated = BackendSlot {
         state: BackendState.Idle,
@@ -505,15 +527,21 @@ pub fn PoolState.finish_reset(mut p: PoolState, backend_id: u64, healthy: bool, 
         .Some(i) => i
         .None => return FinishReset.CloseBackend { backend_id: backend_id }
     }
+    let b = p.backends[idx]
     if !healthy || shutdown {
+        if b.state == BackendState.Idle {
+            p.idle_count -= 1
+        }
         let _ = p.backends.try_remove(idx)
         return FinishReset.CloseBackend { backend_id: backend_id }
     }
-    let b = p.backends[idx]
     match p.head_waiter() {
         .Some(w) => {
             if w.key == b.key && !waiter_has_pending_backend(p, w.client_id) {
                 let _ = p.waiters.try_remove(0)
+                if b.state == BackendState.Idle {
+                    p.idle_count -= 1
+                }
                 let updated = BackendSlot {
                     state: BackendState.Active,
                     owner_client: w.client_id,
@@ -524,6 +552,9 @@ pub fn PoolState.finish_reset(mut p: PoolState, backend_id: u64, healthy: bool, 
                 let _ = std.mem.replace(mut p.backends[idx], move updated)
                 FinishReset.Assign { backend_id: backend_id, waiter: w }
             } else {
+                if b.state != BackendState.Idle {
+                    p.idle_count += 1
+                }
                 let updated = BackendSlot {
                     state: BackendState.Idle,
                     owner_client: 0,
@@ -536,6 +567,9 @@ pub fn PoolState.finish_reset(mut p: PoolState, backend_id: u64, healthy: bool, 
             }
         },
         .None => {
+            if b.state != BackendState.Idle {
+                p.idle_count += 1
+            }
             let updated = BackendSlot {
                 state: BackendState.Idle,
                 owner_client: 0,
@@ -571,6 +605,7 @@ pub fn PoolState.expire_idle(mut p: PoolState, now_ms: u64) -> Vec<u64> {
         }
         match best_idx {
             .Some(idx) => {
+                p.idle_count -= 1
                 let _ = p.backends.try_remove(idx)
                 out.push(best_id)
             },
@@ -601,6 +636,7 @@ pub fn PoolState.clear_all_backends(mut p: PoolState) -> Vec<u64> {
         out.push(p.backends[i].id)
     }
     p.backends.clear()
+    p.idle_count = 0
     out
 }
 

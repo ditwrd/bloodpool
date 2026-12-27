@@ -378,6 +378,9 @@ pub fn advance_waiters(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc
     if s.pool.waiters.len() == 0 || s.lifecycle.shutting_down() || s.lifecycle.paused() {
         return
     }
+    if s.pool.idle_count == 0 && s.pool.backends.len() >= s.pool.max_server_conns {
+        return
+    }
     if s.pool.head_has_pending_backend() {
         return
     }

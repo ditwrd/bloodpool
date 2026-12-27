@@ -279,8 +279,6 @@ pub fn serve(move cfg: bloodpool.config.Config, config_path: str) -> u8 needs {
         let now = now_ms()
         let last_timers_ms = 0
         loop {
-            now = now_ms()
-            drain_worker_results(mut s, auth_results_ch, cancel_results_ch, now)
             if s.lifecycle.shutting_down() || now - last_timers_ms >= 10 {
                 run_timers(mut s, now)
                 last_timers_ms = now
