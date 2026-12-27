@@ -59,76 +59,12 @@ Bloodpool also supports prepared-statement tracking in transaction mode. A prepa
 - Daemonization, multi-process execution, and hot reload of listener, TLS, or pool size. Bloodpool itself is one multithreaded process: one epoll loop plus worker threads for blocking auth lookups and cancel forwarding.
 - Production hardening and auditing.
 
-## Feature parity matrix
-
-`scripts/parity_probe.py` measures feature parity. It tests each capability against the real binary and a pinned PostgreSQL container. The weights emphasize transaction pooling, prepared statements, authentication, TLS, and operational features that modern poolers are expected to provide. The formula is `feature_score = 100 * passed_weight / total_weight`.
-
-| Area | Probe cases | Weight | Status |
-|---|---|---:|---|
-| Session pooling | `session_basic`, `session_reset`, `upstream_scram`, `cancel_route`, `graceful_shutdown`, `copy_protocol`, `extended_protocol`, `wait_timeout`, `server_health_recovery` | 46 | Supported |
-| Transaction pooling | `txn_config`, `txn_release`, `txn_error_cleanup`, `txn_disconnect_cleanup`, `txn_extended` | 76 | Supported |
-| Statement pooling | `statement_config` | 4 | Supported |
-| Prepared statements | `prepared_txn` | 30 | Supported |
-| Client authentication | `auth_scram_client`, `auth_md5_client`, `auth_trust_client` | 54 | Supported |
-| Auth delegation | `auth_query` | 24 | Supported |
-| Client TLS | `client_tls_require` | 26 | Supported |
-| Upstream TLS | `upstream_tls_verify` | 22 | Supported |
-| Timeouts | `client_idle_timeout`, `idle_transaction_timeout` | 24 | Supported |
-| Admin console | `admin_show`, `admin_pause_resume` | 26 | Supported |
-| Live reload | `sighup_reload` | 22 | Supported |
-| Metrics | `metrics_http` | 16 | Supported |
-| Multi-upstream failover | `multi_upstream_failover` | 20 | Supported |
-| Startup parameters | `startup_params` | 16 | Supported |
-| Database mappings | `database_mapping` | 18 | Supported |
-| Total | 31 probes | 424 | 100% |
-
-The comparison with competitors is quantitative. The same weighted feature suite defines the parity target. `scripts/compare-poolers.sh` measures performance for Bloodpool, PgBouncer, PgDog, Pgpool-II, Odyssey, PgCat, and Pgagroal on the same host. This method avoids unverified feature claims about other projects.
-
-## Performance comparison
-
-These numbers use pinned images on one Linux host (Ubuntu 24.04.5, Linux 6.8.0-147-generic, x86_64, 6 CPUs: AMD EPYC, 11960 MiB RAM, Docker 29.9.3) over loopback. Every target uses `pool_size=10`, `max_client_conn=100`, `max_server_conns=50`, upstream SCRAM-SHA-256, and `pgbench -S -n` scale 1 with 20 clients and 20 jobs. Each pooler target is capped at 2 CPUs and 1024 MiB. Each value is one 90 s measured run after a 3 s warmup. Session steady uses `-M prepared` with 10 clients (the pool size); transaction/statement steady and all churn use `-M extended` with 20 clients. Pooler CPU is in microseconds per transaction from cgroup v2 `usage_usec` (Docker targets) or `/proc` process CPU ticks (host Bloodpool). Unsupported combinations are marked `—`.
-
-```bash
-AUTORESEARCH_POOLERS=direct,bloodpool,pgbouncer,pgdog,pgpool,odyssey,pgcat,pgagroal \
-  bash autoresearch.sh
-```
-
-### Steady persistent clients
-
-| Pooler | Session TPS | Session CPU µs/tx | Transaction TPS | Transaction CPU µs/tx | Statement TPS | Statement CPU µs/tx |
-|---|---:|---:|---:|---:|---:|---:|
-| direct | 3,290.0 | — | 5,446.9 | — | 5,572.8 | — |
-| bloodpool | 2,740.9 | 177.7 | 2,756.9 | 174.3 | 3,475.2 | 149.6 |
-| pgbouncer | 2,815.3 | 166.2 | 2,291.2 | 194.7 | 3,631.9 | 144.6 |
-| pgdog | 3,212.1 | 230.2 | 2,585.7 | 258.3 | 3,015.5 | 246.9 |
-| pgpool | 1,223.3 | 694.5 | — | — | — | — |
-| odyssey | 2,668.1 | 269.4 | 2,406.4 | 346.1 | 2,977.9 | 304.2 |
-| pgcat | 2,638.4 | 262.1 | 2,617.1 | 334.0 | — | — |
-| pgagroal | 3,337.2 | 242.8 | — | — | — | — |
-
-### Connection churn (`pgbench --connect`)
-
-| Pooler | Session TPS | Session CPU µs/tx | Transaction TPS | Transaction CPU µs/tx | Statement TPS | Statement CPU µs/tx |
-|---|---:|---:|---:|---:|---:|---:|
-| direct | 128.1 | — | 111.8 | — | 119.3 | — |
-| bloodpool | 1,351.6 | 492.4 | 1,360.2 | 505.3 | 1,395.6 | 500.6 |
-| pgbouncer | 873.5 | 715.9 | 1,283.8 | 518.3 | 1,362.9 | 497.9 |
-| pgdog | 705.6 | 1,426.9 | 1,333.0 | 849.9 | 1,224.3 | 953.8 |
-| pgpool | 65.8 | 27,347.9 | — | — | — | — |
-| odyssey | 1,115.7 | 993.2 | 1,049.6 | 1,074.4 | 1,300.7 | 958.1 |
-| pgcat | 967.7 | 1,259.1 | 1,144.5 | 1,146.6 | — | — |
-| pgagroal | — | — | — | — | — | — |
-
-PgBouncer is the best external pooler on CPU per transaction in all six scenarios, so `autoresearch.sh` uses its CPU as the goal in each scenario: 166.2/715.9 (session), 194.7/518.3 (transaction), and 144.6/497.9 (statement) CPU µs/tx for steady/churn. On this baseline run, Bloodpool's minimum goal ratio is `market_cpu_goal_ratio = 0.9349` (session steady, 7.0% more CPU per transaction than PgBouncer). Bloodpool is below PgBouncer's CPU per transaction in session churn, transaction steady, and transaction churn, and within 3.5% in statement steady and 0.5% in statement churn. The feature score is `feature_score = 100.0000` (31/31 probes, 424/424 weight) for the same suite.
-
-The shared host showed substantial run-to-run variance (start load average ~14), which is why the harness caps each pooler at 2 CPUs / 1024 MiB and scores CPU per transaction rather than raw TPS. The results use a single host, loopback, and one pinned PostgreSQL server; absolute throughput depends on hardware. Use `--baseline` for regression comparisons. Ratios are objective regression signals, not portable constants.
-
 ## Requirements
 
 - Linux x86_64 with glibc 2.27 or newer.
 - [mise](https://mise.jdx.dev/) with the toolchain in `mise.toml` (Blood 0.0.22 and Clang 23.1.7).
-- Docker for PostgreSQL integration tests, parity probes, and benchmarks.
-- Host `psql` and `pgbench` are not required. The scripts run them inside the PostgreSQL image.
+- Docker for the local PostgreSQL 18.7 setup in Quick start.
+- Host `psql` is not required. The quick start runs it inside the PostgreSQL image.
 
 ## Quick start
 
@@ -199,18 +135,13 @@ internal/
     server_lifecycle.blood accept, listener, signals, timers, shutdown
     server_metrics.blood Prometheus metrics endpoint
     server_workers.blood auth_query and cancel-forwarding worker threads
-scripts/
-  parity_probe.py       weighted feature-parity probe against real PostgreSQL
-  compare-poolers.sh    objective benchmark against direct, PgBouncer, PgDog, Pgpool-II, Odyssey
-  integration-test.sh   end-to-end PostgreSQL integration suite
-  bench.sh              direct/pooled pgbench smoke benchmark
 ```
 
 The client-to-upstream path:
 
 ```mermaid
 flowchart LR
-    C["psql / pgbench"] -->|"PostgreSQL wire 3.0"| S["bloodpool server"]
+    C["psql client"] -->|"PostgreSQL wire 3.0"| S["bloodpool server"]
     S --> P["pool + wait queue"]
     P --> R["bounded relay + prepared cache"]
     R --> U["upstream session"]
@@ -222,9 +153,6 @@ flowchart LR
 | Resource | Description |
 |---|---|
 | [`bloodpool.example.toml`](bloodpool.example.toml) | Annotated configuration example with every key |
-| [`scripts/parity_probe.py`](scripts/parity_probe.py) | Weighted feature-parity tests |
-| [`scripts/compare-poolers.sh`](scripts/compare-poolers.sh) | Objective multi-pooler benchmark |
-| [`scripts/integration-test.sh`](scripts/integration-test.sh) | End-to-end PostgreSQL integration suite |
 | [`package.blood`](package.blood) | Blood package manifest and dependencies |
 | [`AGENTS.md`](AGENTS.md) | Repository notes for agent-assisted development |
 | [`LICENSE`](LICENSE) | MIT license text |
@@ -276,20 +204,13 @@ See [`bloodpool.example.toml`](bloodpool.example.toml) for every key with commen
 
 `SIGHUP` reloads `users`, `auth_query` credentials, `admin_users`, and `log_level`. Authentication type, listener, TLS, pool, timeout, and `[[databases]]` mapping configuration require a restart.
 
-## Testing and benchmarks
+## Testing
 
 ```bash
 mise exec -- blood test
 mise exec -- blood check
 mise exec -- blood lint
-./scripts/integration-test.sh
-python3 scripts/parity_probe.py --help
-POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbouncer,pgdog,pgpool,odyssey
 ```
-
-- `scripts/parity_probe.py` starts isolated pooler instances and tests all 31 weighted features. It prints PASS or FAIL for each case and the `METRIC feature_score` line.
-- `scripts/compare-poolers.sh` starts pinned PostgreSQL, PgBouncer, PgDog, Pgpool-II, and Odyssey containers. It runs pgbench `steady` and `churn` workloads in rotating target order. It makes sure that each run has zero failures and valid backend counts. It emits a Markdown report and a TSV results file. Keep `JOBS == CLIENTS` for `pgbench -M prepared` when `CLIENTS` exceeds `pool_size`.
-- `scripts/integration-test.sh` covers sessions, authentication failures, reuse and reset state, pool-key isolation, load, prepared statements, wait timeout, idle expiry, and cancellation. It also covers mid-transaction disconnect, COPY, upstream failure, and graceful shutdown.
 
 ## Protocol and design notes
 
@@ -302,7 +223,7 @@ POOLER_BIN="$PWD/bloodpool" scripts/compare-poolers.sh --poolers bloodpool,pgbou
 
 ## Contributing
 
-Keep changes focused. Run `blood check`, `blood lint`, `blood test`, and the parity probe when behavior changes. Update the docs and tests with user-visible changes.
+Keep changes focused. Run `blood check`, `blood lint`, and `blood test` when behavior changes. Update the docs and tests with user-visible changes.
 
 <a href="https://github.com/ditwrd/bloodpool/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=ditwrd/bloodpool" alt="Contributors" />
