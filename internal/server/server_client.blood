@@ -3,10 +3,20 @@ namespace bloodpool.server
 fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
     let backend_id_opt = s.clients[ci].backend_id
     if backend_id_opt is .None {
-        s.read_scratch.clear()
-        match read_client_conn_some(mut s.clients[ci], mut s.read_scratch, READ_CHUNK) {
-            .Moved { n: _ } => {
+        let plain = !s.clients[ci].tls.active && !s.clients[ci].tls.pending_write
+        let read_step = if plain {
+            let fd = s.clients[ci].fd
+            read_some(fd, mut s.clients[ci].input_buf, READ_CHUNK)
+        } else {
+            s.read_scratch.clear()
+            let st = read_client_conn_some(mut s.clients[ci], mut s.read_scratch, READ_CHUNK)
+            if st is .Moved { n: _ } {
                 s.clients[ci].input_buf.push_bytes(s.read_scratch.view_of())
+            }
+            st
+        }
+        match read_step {
+            .Moved { n: _ } => {
                 if s.clients[ci].input_buf.len() == 5 {
                     let view = s.clients[ci].input_buf.view_of()
                     if view[0] == 'X' && std.bytes.load_u32_be(view, 1) == 4 {

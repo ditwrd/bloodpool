@@ -143,6 +143,7 @@ fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std
         }
     }
     let feed_event = bloodpool.relay.RelayResult.Ok
+    let fast_forwarded = false
     if (pooled || deferred_session) && s.clients[c_idx].input_buf.len() > 0 {
         let plain_backend = !s.backends[b_idx].tls.active
             && !s.backends[b_idx].tls.pending_write
@@ -164,6 +165,7 @@ fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std
                     )
                     s.clients[c_idx].input_buf.clear()
                     handled_fast = true
+                    fast_forwarded = sent
                     if !sent {
                         let _ = s.pool.discard_backend(backend_id)
                         close_backend_conn(mut s, backend_id)
@@ -211,10 +213,16 @@ fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std
         }
         return
     }
-    let _ = flush_client(mut s, c_idx)
-    let _ = flush_backend(mut s, b_idx)
-    update_client_watch(mut s, c_idx)
-    update_backend_watch(mut s, b_idx)
+    let fast_stable = feed_event == bloodpool.relay.RelayResult.Ok
+        && fast_forwarded
+        && s.clients[c_idx].input_buf.len() == 0
+        && active_pair_watches_are_readable_only(s, c_idx, b_idx)
+    if !fast_stable {
+        let _ = flush_client(mut s, c_idx)
+        let _ = flush_backend(mut s, b_idx)
+        update_client_watch(mut s, c_idx)
+        update_backend_watch(mut s, b_idx)
+    }
     if log_enabled(s, .Info) {
         log_event(s, .Info, "backend assigned backend_id=${backend_id}")
     }
@@ -724,7 +732,16 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                     s.clients[owner_idx].backend_fd = .None
                     s.clients[owner_idx].relay_state = bloodpool.pool.RelayState.new()
                     s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
-                    update_client_watch(mut s, owner_idx)
+                    let keep_watch = s.clients[owner_idx].watch_registered
+                        && s.clients[owner_idx].watch_interest.contains(.Readable)
+                        && !s.clients[owner_idx].watch_interest.contains(.Writable)
+                        && !s.clients[owner_idx].watch_interest.contains(.Edge)
+                        && s.clients[owner_idx].outbox.len() == 0
+                        && !s.clients[owner_idx].tls.pending_write
+                        && s.clients[owner_idx].input_buf.len() < HIGH_WATER
+                    if !keep_watch {
+                        update_client_watch(mut s, owner_idx)
+                    }
                     let handed = if !s.backends[bi].needs_reset {
                         s.pool.handoff_clean_head(backend_id, s.lifecycle.shutting_down(), now)
                     } else {
