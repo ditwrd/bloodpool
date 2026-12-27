@@ -112,7 +112,7 @@ fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std
     s.backends[b_idx].upstream.enter_active()
     s.backends[b_idx].relay_back = bloodpool.relay.RelayParser.new(true)
     s.backends[b_idx].owner_client = s.clients[c_idx].id
-    s.clients[c_idx].relay_front = bloodpool.relay.RelayParser.new(false)
+    bloodpool.relay.RelayParser.reset_front(mut s.clients[c_idx].relay_front)
     s.clients[c_idx].relay_state = bloodpool.pool.RelayState.new()
     if !pooled {
         let real_pid = s.backends[b_idx].upstream.backend_pid
@@ -734,7 +734,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                     s.clients[owner_idx].backend_id = .None
                     s.clients[owner_idx].backend_fd = .None
                     s.clients[owner_idx].relay_state = bloodpool.pool.RelayState.new()
-                    s.clients[owner_idx].relay_front = bloodpool.relay.RelayParser.new(false)
+                    bloodpool.relay.RelayParser.reset_front(mut s.clients[owner_idx].relay_front)
                     let keep_watch = s.clients[owner_idx].watch_registered
                         && s.clients[owner_idx].watch_interest.contains(.Readable)
                         && !s.clients[owner_idx].watch_interest.contains(.Writable)

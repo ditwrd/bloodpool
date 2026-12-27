@@ -458,17 +458,18 @@ pub fn sql_is_readonly_select(sql: [u8]) -> bool {
     if !eq_ignore_case(first, "select") {
         return false
     }
-    let i = start
-    while i < end {
-        let b = sql[i]
-        if b == '(' || b == ')' || b == ';' || b == '\'' || b == '"' || b == ':' {
-            return false
-        }
-        i += 1
-    }
+    // Single pass over the rest of the statement: reject forbidden syntax
+    // bytes and session-changing keywords together.
+    let forbidden_mask: u64 = (1u64 << 40u64) | (1u64 << 41u64) | (1u64 << 59u64)
+        | (1u64 << 39u64) | (1u64 << 34u64) | (1u64 << 58u64)
     let pos = first_end
     while pos < end {
         let b = sql[pos]
+        if b < 64 {
+            if ((forbidden_mask >> b.to_u64()) & 1u64) != 0u64 {
+                return false
+            }
+        }
         if is_word_start(b) {
             let we = word_end(sql, pos, end)
             let word = sql[pos..we]

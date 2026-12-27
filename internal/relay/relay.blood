@@ -26,6 +26,8 @@ pub struct RelayParser {
     priv drop_frame: bool,
     priv capture: std.bytes.Bytes,
     priv capture_kind: u8,
+    priv cached_sql: std.bytes.Bytes,
+    priv cached_sql_result: u8,
     pub state_dirty: bool,
 }
 
@@ -40,8 +42,23 @@ pub fn RelayParser.new(backend_side: bool) -> RelayParser {
         drop_frame: false,
         capture: std.bytes.Bytes.new(),
         capture_kind: 0,
+        cached_sql: std.bytes.Bytes.new(),
+        cached_sql_result: 0,
         state_dirty: false,
     }
+}
+
+// Reset per-assignment framing state while retaining the pure SQL-safety memo.
+pub fn RelayParser.reset_front(mut p: RelayParser) {
+    p.header = [0u8; 5]
+    p.header_len = 0
+    p.payload_rem = 0
+    p.payload_len = 0
+    p.tag = 0
+    p.drop_frame = false
+    p.capture.clear()
+    p.capture_kind = 0
+    p.state_dirty = false
 }
 
 priv fn validate_header_slice(header: [u8]) -> bool {
@@ -72,13 +89,42 @@ priv fn relay_find_nul(payload: [u8], start: u64) -> Option<u64> {
     .None
 }
 
-priv fn frontend_sql_is_safe(tag: u8, payload: [u8]) -> bool {
+priv fn classify_sql(mut p: RelayParser, sql: [u8]) -> bool {
+    let n = sql.len()
+    if p.cached_sql_result != 0 && p.cached_sql.len() == n {
+        let cached = p.cached_sql.view_of()
+        let same = true
+        let i: u64 = 0
+        while i < n {
+            if cached[i] != sql[i] {
+                same = false
+                break
+            }
+            i += 1
+        }
+        if same {
+            return p.cached_sql_result == 1
+        }
+    }
+    let safe = bloodpool.prepared.sql_is_readonly_select(sql)
+    if n <= 4096 {
+        p.cached_sql.clear()
+        p.cached_sql.push_bytes(sql)
+        p.cached_sql_result = if safe { 1 } else { 2 }
+    } else {
+        p.cached_sql.clear()
+        p.cached_sql_result = 0
+    }
+    safe
+}
+
+priv fn frontend_sql_is_safe(mut p: RelayParser, tag: u8, payload: [u8]) -> bool {
     if tag == 'Q' {
         let end = match relay_find_nul(payload, 0) {
             .Some(e) => e,
             .None => payload.len(),
         }
-        return bloodpool.prepared.sql_is_readonly_select(payload[0..end])
+        return classify_sql(mut p, payload[0..end])
     }
     if tag == 'P' {
         let name_end = match relay_find_nul(payload, 0) {
@@ -93,7 +139,7 @@ priv fn frontend_sql_is_safe(tag: u8, payload: [u8]) -> bool {
             .Some(e) => e,
             .None => return false,
         }
-        return bloodpool.prepared.sql_is_readonly_select(payload[sql_start..sql_end])
+        return classify_sql(mut p, payload[sql_start..sql_end])
     }
     true
 }
@@ -131,7 +177,7 @@ priv fn finish_frame(
         bloodpool.pool.RelayState.on_backend_ready(mut st, status)
     } else if kind == 3 {
         let payload = p.capture.view_of()
-        let safe = frontend_sql_is_safe(tag, payload)
+        let safe = frontend_sql_is_safe(mut p, tag, payload)
         bloodpool.prepared.rewrite_frame(tag, payload, mut cp, mut bp, mut out, max_prepared)
         p.capture.clear()
         if !safe {
@@ -139,7 +185,7 @@ priv fn finish_frame(
         }
     } else if kind == 4 {
         let payload = p.capture.view_of()
-        let safe = frontend_sql_is_safe(tag, payload)
+        let safe = frontend_sql_is_safe(mut p, tag, payload)
         p.capture.clear()
         if !safe {
             p.state_dirty = true
@@ -235,7 +281,7 @@ priv fn complete_frontend(
     max_prepared: u64,
 ) -> RelayResult {
     let tag = frame[0]
-    if (tag == 'Q' || tag == 'P') && !frontend_sql_is_safe(tag, frame[5..]) {
+    if (tag == 'Q' || tag == 'P') && !frontend_sql_is_safe(mut p, tag, frame[5..]) {
         p.state_dirty = true
     }
     if tag == 'X' {
@@ -409,7 +455,7 @@ pub fn RelayParser.pass_frontend(
             p.state_dirty = saved_dirty
             return .Fallback
         }
-        if (tag == 'Q' || tag == 'P') && !frontend_sql_is_safe(tag, data[pos + 5..pos + total]) {
+        if (tag == 'Q' || tag == 'P') && !frontend_sql_is_safe(mut p, tag, data[pos + 5..pos + total]) {
             p.state_dirty = true
         }
         bloodpool.pool.RelayState.on_frontend_tag(mut st, tag)
