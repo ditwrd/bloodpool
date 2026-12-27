@@ -255,6 +255,7 @@ fn release_backend_at(mut s: Server, idx: u64, clean: bool, now: u64) needs { st
     if idx >= s.backends.len() {
         return
     }
+    unbind_backend_cancel(mut s, idx)
     let backend_id = s.backends[idx].id
     s.backends[idx].owner_client = 0
     let needs_reset = s.backends[idx].needs_reset
@@ -370,7 +371,13 @@ pub fn close_client_detached(
         cancel_pending_backends(mut s, c.id)
     } else if bloodpool.lifecycle.ClientPhase.is_serving(c.phase) {
         match c.backend_id {
-            .Some(bid) => release_backend(mut s, bid, clean, now),
+            .Some(bid) => {
+                if clean {
+                    release_backend(mut s, bid, true, now)
+                } else if !begin_backend_recovery(mut s, bid, c.id, c.backend_fd, c.relay_state, c.relay_front.is_idle(), now) {
+                    release_backend(mut s, bid, false, now)
+                }
+            },
             .None => cancel_pending_backends(mut s, c.id),
         }
     }

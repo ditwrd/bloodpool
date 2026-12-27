@@ -689,6 +689,25 @@ pub fn PoolState.expire_idle(mut p: PoolState, now_ms: u64) -> Vec<u64> {
     out
 }
 
+pub fn PoolState.mark_recovering(mut p: PoolState, backend_id: u64) -> bool {
+    match p.backend_index(backend_id) {
+        .Some(idx) => {
+            let b = p.backends[idx]
+            if b.state != BackendState.Active || b.discard_on_release {
+                return false
+            }
+            let updated = BackendSlot {
+                state: BackendState.Resetting,
+                owner_client: 0,
+                ..b
+            }
+            let _ = std.mem.replace(mut p.backends[idx], move updated)
+            true
+        },
+        .None => false,
+    }
+}
+
 pub fn PoolState.mark_discard(mut p: PoolState, backend_id: u64) -> bool {
     match p.backend_index(backend_id) {
         .Some(idx) => {
@@ -719,6 +738,7 @@ pub struct RelayState {
     pub pending: u64
     pub extended_dirty: bool
     pub copy_active: bool
+    pub copy_in: bool
     pub last_ready_status: u8
     pub dirty: bool
 }
@@ -728,6 +748,7 @@ pub fn RelayState.new() -> RelayState {
         pending: 0,
         extended_dirty: false,
         copy_active: false,
+        copy_in: false,
         last_ready_status: 0,
         dirty: false,
     }
@@ -757,11 +778,16 @@ pub fn RelayState.on_frontend_tag(mut r: RelayState, tag: u8) {
 }
 
 pub fn RelayState.on_backend_tag(mut r: RelayState, tag: u8) {
-    if tag == 'G' || tag == 'H' {
+    if tag == 'G' {
         r.copy_active = true
+        r.copy_in = true
+    } else if tag == 'H' {
+        r.copy_active = true
+        r.copy_in = false
     } else if tag == 'W' {
         r.dirty = true
         r.copy_active = true
+        r.copy_in = false
     } else if tag == 'A' || tag == 'S' || tag == 'N' || tag == 'E' || tag == 'K' || tag == '1' || tag == '2' || tag == '3' || tag == 'C' || tag == 'D' || tag == 'I' || tag == 'T' || tag == 'V' || tag == 'c' || tag == 'd' || tag == 'n' || tag == 's' || tag == 't' {
         return
     } else {
@@ -779,6 +805,7 @@ pub fn RelayState.on_backend_ready(mut r: RelayState, status: u8) {
         r.dirty = true
     }
     r.copy_active = false
+    r.copy_in = false
     if status == 'I' || status == 'T' || status == 'E' {
         r.last_ready_status = status
     } else {
@@ -909,6 +936,54 @@ pub fn CancelRouter.register(mut r: CancelRouter, pid: u32, secret: u32, backend
     let idx = r.entries.len() - 1
     r.slots[target] = (idx + 1).to_u32()
     true
+}
+
+pub fn CancelRouter.reserve(mut r: CancelRouter, pid: u32, secret: u32) -> bool {
+    r.register(pid, secret, 0, 0, 0, 0)
+}
+
+pub fn CancelRouter.bind(mut r: CancelRouter, pid: u32, secret: u32, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool {
+    if pid == 0 || secret == 0 || backend_pid == 0 || backend_secret == 0 {
+        return false
+    }
+    match locate(r, pid, secret) {
+        .Some((_, idx)) => {
+            let e = r.entries[idx]
+            let updated = CancelEntry {
+                backend_pid: backend_pid,
+                backend_secret: backend_secret,
+                route_id: route_id,
+                addr_index: addr_index,
+                discard: false,
+                ..e
+            }
+            let _ = std.mem.replace(mut r.entries[idx], move updated)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn CancelRouter.unbind(mut r: CancelRouter, pid: u32, secret: u32) -> bool {
+    if pid == 0 || secret == 0 {
+        return false
+    }
+    match locate(r, pid, secret) {
+        .Some((_, idx)) => {
+            let e = r.entries[idx]
+            let updated = CancelEntry {
+                backend_pid: 0,
+                backend_secret: 0,
+                route_id: 0,
+                addr_index: 0,
+                discard: false,
+                ..e
+            }
+            let _ = std.mem.replace(mut r.entries[idx], move updated)
+            true
+        },
+        .None => false,
+    }
 }
 
 pub fn CancelRouter.remove(mut r: CancelRouter, pid: u32, secret: u32) -> bool {

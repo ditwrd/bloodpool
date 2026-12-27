@@ -19,6 +19,13 @@ pub enum Step {
     Failed
 }
 
+@derive(Copy, Eq, Show)
+pub enum RecoveryStage {
+    None
+    Drain
+    Rollback
+}
+
 @derive(Eq, Show)
 pub enum AuthFrameRead {
     NeedMore,
@@ -117,6 +124,11 @@ pub struct BackendConn {
     pub owner_client: u64,
     pub needs_reset: bool,
     pub needs_full_reset: bool,
+    pub recovering: bool,
+    pub recovery_stage: RecoveryStage,
+    pub recovery_deadline_ms: u64,
+    pub recovery_state: bloodpool.pool.RelayState,
+    pub recovery_out: std.bytes.Bytes,
     pub upstream: bloodpool.upstream.Upstream,
     pub relay_back: bloodpool.relay.RelayParser,
     pub prepared: bloodpool.prepared.BackendPrepared,
@@ -321,6 +333,11 @@ pub fn BackendConn.new(id: u64, fd: i32, move upstream: bloodpool.upstream.Upstr
         owner_client: 0,
         needs_reset: false,
         needs_full_reset: false,
+        recovering: false,
+        recovery_stage: RecoveryStage.None,
+        recovery_deadline_ms: 0,
+        recovery_state: bloodpool.pool.RelayState.new(),
+        recovery_out: std.bytes.Bytes.with_capacity(256),
         upstream: upstream,
         relay_back: bloodpool.relay.RelayParser.new(true),
         prepared: bloodpool.prepared.BackendPrepared.new(),

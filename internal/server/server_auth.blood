@@ -269,7 +269,7 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                         close_client_on_disconnect(mut s, ci, now)
                         return
                     },
-                    .Startup { user: user, database: db_opt, application_name: app_opt, client_encoding: enc_opt, extra: extra_params } => {
+                    .Startup { user: user, database: db_opt, application_name: app_opt, client_encoding: enc_opt, requested_minor, protocol_options, extra: extra_params } => {
                         if s.cfg.client_tls_mode == "require" && !s.clients[ci].tls.active {
                             drop_client(mut s, ci, true, "28000", "SSL connection is required", true, now)
                             return
@@ -284,6 +284,9 @@ fn process_client_startup(mut s: Server, ci: u64, now: u64) needs { std.sys.Net,
                         if !extra_ok {
                             drop_client(mut s, ci, true, "0A000", "unsupported startup parameter", true, now)
                             return
+                        }
+                        if requested_minor > 0 || protocol_options.len() > 0 {
+                            bloodpool.protocol.push_negotiate_protocol_version(mut s.clients[ci].outbox, 0, protocol_options)
                         }
                         let candidate_db: str = match db_opt {
                             .Some(name) => name.clone(),
@@ -407,6 +410,12 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
     }
     let key = bloodpool.pool.PoolKey { user_id: uid, database_id: did }
     s.clients[ci].key = key
+    if s.cfg.pool_mode_kind.is_pooled() {
+        if !generate_reserved_key(mut s, ci) {
+            drop_client(mut s, ci, true, "08006", "could not allocate cancel key", true, now)
+            return
+        }
+    }
     bloodpool.protocol.push_auth_ok(mut s.clients[ci].outbox)
     if s.cfg.pool_mode_kind == .Session {
         let _ = apply_client_event(mut s, ci, bloodpool.lifecycle.ClientEvent.AuthWaiting)
@@ -422,6 +431,7 @@ fn complete_client_auth(mut s: Server, ci: u64, now: u64) needs { std.sys.Net, s
         s.clients[ci].backend_id = .None
         s.clients[ci].backend_fd = .None
         s.clients[ci].deadline_ms = 0
+        bloodpool.protocol.push_backend_key_data(mut s.clients[ci].outbox, s.clients[ci].synth_pid, s.clients[ci].synth_secret)
         bloodpool.protocol.push_ready_for_query(mut s.clients[ci].outbox, 'I')
         let _ = flush_client(mut s, ci)
         update_client_watch(mut s, ci)

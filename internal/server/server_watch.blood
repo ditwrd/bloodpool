@@ -236,15 +236,19 @@ fn backend_watch_interest(s: Server, b: BackendConn) -> std.sys.Interest {
         .Connecting => Poll.interest(false, true),
         .Idle => Poll.interest(true, false),
         .Active => {
-            let read_ok = match b.upstream.pool_id {
-                0 => false,
-                _ => {
-                    let owner = frontend_for_backend(s, b)
-                    match owner {
-                        .Some(ci) => outbox_pending(s.clients[ci].outbox, s.clients[ci].outbox_head) < HIGH_WATER
-                        .None => false,
-                    }
-                },
+            let read_ok = if b.recovering {
+                true
+            } else {
+                match b.upstream.pool_id {
+                    0 => false,
+                    _ => {
+                        let owner = frontend_for_backend(s, b)
+                        match owner {
+                            .Some(ci) => outbox_pending(s.clients[ci].outbox, s.clients[ci].outbox_head) < HIGH_WATER
+                            .None => false,
+                        }
+                    },
+                }
             }
             let write_ok = b.upstream.outbox_pending() > 0 || b.tls.pending_write
             Poll.interest(read_ok, write_ok)

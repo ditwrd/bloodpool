@@ -228,10 +228,10 @@ test "startup rejects duplicate, malformed, trailing, and disallowed parameters"
     }
     let with_internal = parse_startup_packet(t_startup_frame(b"user\x00a\x00_pq_.foo\x00bar\x00\x00"))?
     match with_internal {
-        .Startup { extra, .. } => {
-            assert extra.len() == 1
-            assert extra[0].key == "_pq_.foo"
-            assert extra[0].value == "bar"
+        .Startup { extra, protocol_options, .. } => {
+            assert extra.len() == 0
+            assert protocol_options.len() == 1
+            assert protocol_options[0] == "_pq_.foo"
         },
         _ => assert false,
     }
@@ -277,8 +277,21 @@ test "startup rejects oversized packets, mismatched lengths, and unsupported pro
     assert t_startup_err(truncated) == "08P01"
 
     assert t_startup_err(t_startup_frame(b"")) == "08P01"
-    assert t_startup_err(t_special_frame(196609, b"user\x00a\x00\x00")) == "08P01"
-    assert t_startup_err(t_special_frame(196610, b"user\x00a\x00\x00")) == "08P01"
+    let v31 = parse_startup_packet(t_special_frame(196609, b"user\x00a\x00\x00"))?
+    match v31 {
+        .Startup { requested_minor, .. } => assert requested_minor == 1,
+        _ => assert false,
+    }
+    let v32 = parse_startup_packet(t_special_frame(196610, b"user\x00a\x00_pq_.protocol\x00x\x00\x00"))?
+    match v32 {
+        .Startup { requested_minor, protocol_options, .. } => {
+            assert requested_minor == 2
+            assert protocol_options.len() == 1
+            assert protocol_options[0] == "_pq_.protocol"
+        },
+        _ => assert false,
+    }
+    assert t_startup_err(t_special_frame(262144, b"user\x00a\x00\x00")) == "08P01"
 }
 
 test "startup enforces database and application_name length limits" {
@@ -428,6 +441,11 @@ test "push auth builders match returned auth frames" {
 test "session and query builders match wire bytes" {
     assert t_bytes_eq(parameter_status("client_encoding", "UTF8"), b"S\x00\x00\x00\x19client_encoding\x00UTF8\x00")
     assert t_bytes_eq(backend_key_data(0x01020304, 0x05060708), b"K\x00\x00\x00\x0c\x01\x02\x03\x04\x05\x06\x07\x08")
+    assert t_bytes_eq(negotiate_protocol_version(0, ["_pq_.a", "_pq_.b"]), b"v\x00\x00\x00\x1a\x00\x00\x00\x00\x00\x00\x00\x02_pq_.a\x00_pq_.b\x00")
+    let recovery_frames = std.bytes.Bytes.with_capacity(32)
+    push_copy_fail_message(mut recovery_frames, "client closed")
+    push_sync_message(mut recovery_frames)
+    assert t_bytes_eq(recovery_frames.into_vec(), b"f\x00\x00\x00\x12client closed\x00S\x00\x00\x00\x04")
     assert t_bytes_eq(ready_for_query('I'), b"Z\x00\x00\x00\x05I")
     assert t_bytes_eq(query_message("SELECT 1"), b"Q\x00\x00\x00\x0dSELECT 1\x00")
     assert t_bytes_eq(password_message("secret"), b"p\x00\x00\x00\x0bsecret\x00")

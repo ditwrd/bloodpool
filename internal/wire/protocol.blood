@@ -29,6 +29,8 @@ pub enum StartupPacket {
         pub database: Option<str>,
         pub application_name: Option<str>,
         pub client_encoding: Option<str>,
+        pub requested_minor: u32,
+        pub protocol_options: Vec<str>,
         pub extra: Vec<StartupParam>,
     }
 }
@@ -72,6 +74,18 @@ priv fn bytes_equal_str(bytes: [u8], text: str) -> bool {
     true
 }
 
+priv fn bytes_has_prefix(bytes: [u8], text: str) -> bool {
+    if bytes.len() < text.len() {
+        return false
+    }
+    for i in 0..text.len() {
+        if bytes[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
     let total = parse_startup_length(bytes)?
     if bytes.len() != total {
@@ -99,15 +113,17 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
             secret: std.bytes.load_u32_be(bytes, 12),
         }
     }
-    if code != PROTOCOL_V3 {
+    if code / 65536 != 3 {
         fail ProtoError { sqlstate: "08P01", msg: "unsupported protocol version" }
     }
+    let requested_minor = code % 65536
 
     let user: str = ""
     let seen_user = false
     let database: Option<str> = Option<str>.None
     let application_name: Option<str> = Option<str>.None
     let client_encoding: Option<str> = Option<str>.None
+    let protocol_options: Vec<str> = []
     let extra: Vec<StartupParam> = []
     let at: u64 = 8
     let end = bytes.len()
@@ -180,11 +196,25 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
                 client_encoding = Option<str>.Some(decode_utf8(value_bytes)?)
             } else if bytes_equal_str(key_bytes, "replication") {
                 fail ProtoError { sqlstate: "0A000", msg: "replication startup parameter is not supported" }
+            } else if bytes_has_prefix(key_bytes, "_pq_.") {
+                if key_bytes.len() > 64 || value_bytes.len() > 1024 {
+                    fail ProtoError { sqlstate: "08P01", msg: "startup parameter is too long" }
+                }
+                if protocol_options.len() + extra.len() >= 32 {
+                    fail ProtoError { sqlstate: "08P01", msg: "too many startup parameters" }
+                }
+                let key = decode_utf8(key_bytes)?
+                for j in 0..protocol_options.len() {
+                    if protocol_options[j] == key {
+                        fail ProtoError { sqlstate: "08P01", msg: "duplicate startup parameter" }
+                    }
+                }
+                protocol_options.push(key)
             } else {
                 if key_bytes.len() > 64 || value_bytes.len() > 1024 {
                     fail ProtoError { sqlstate: "08P01", msg: "startup parameter is too long" }
                 }
-                if extra.len() >= 32 {
+                if protocol_options.len() + extra.len() >= 32 {
                     fail ProtoError { sqlstate: "08P01", msg: "too many startup parameters" }
                 }
                 let key = decode_utf8(key_bytes)?
@@ -205,6 +235,8 @@ pub fn parse_startup_packet(bytes: [u8]) -> StartupPacket fails { ProtoError } {
         database: database,
         application_name: application_name,
         client_encoding: client_encoding,
+        requested_minor: requested_minor,
+        protocol_options: protocol_options,
         extra: extra,
     }
 }
@@ -504,6 +536,39 @@ pub fn push_backend_key_data(mut out: std.bytes.Bytes, pid: u32, secret: u32) {
     out.push_u32_be(12)
     out.push_u32_be(pid)
     out.push_u32_be(secret)
+}
+
+pub fn push_negotiate_protocol_version(mut out: std.bytes.Bytes, newest_minor: u32, options: Vec<str>) {
+    let payload_len: u64 = 4 + 4 + 4
+    for i in 0..options.len() {
+        payload_len += options[i].len() + 1
+    }
+    out.push_byte('v')
+    out.push_u32_be(payload_len.to_u32())
+    out.push_u32_be(newest_minor)
+    out.push_u32_be(options.len().to_u32())
+    for i in 0..options.len() {
+        out.push_str(options[i])
+        out.push_byte(0)
+    }
+}
+
+pub fn negotiate_protocol_version(newest_minor: u32, options: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    push_negotiate_protocol_version(mut out, newest_minor, options)
+    out.into_vec()
+}
+
+pub fn push_sync_message(mut out: std.bytes.Bytes) {
+    out.push_byte('S')
+    out.push_u32_be(4)
+}
+
+pub fn push_copy_fail_message(mut out: std.bytes.Bytes, reason: str) {
+    out.push_byte('f')
+    out.push_u32_be((reason.len() + 5).to_u32())
+    out.push_str(reason)
+    out.push_byte(0)
 }
 
 pub fn backend_key_data(pid: u32, secret: u32) -> Vec<u8> {

@@ -1146,3 +1146,63 @@ test "cancel router handles tombstones growth and reinsertion" {
     assert r.len() == 80
     assert r.lookup(1, 1000) is .Some(_)
 }
+
+test "cancel router reserves binds and unbinds synthetic keys" {
+    let r = bloodpool.pool.CancelRouter.new()
+    assert r.reserve(700, 701)
+    assert match r.lookup(700, 701) {
+        .Some(e) => e.backend_pid == 0 && e.backend_secret == 0 && e.route_id == 0 && e.addr_index == 0
+        .None => false
+    }
+    assert r.bind(700, 701, 42, 43, 1, 2)
+    assert match r.lookup(700, 701) {
+        .Some(e) => e.backend_pid == 42 && e.backend_secret == 43 && e.route_id == 1 && e.addr_index == 2 && !e.discard
+        .None => false
+    }
+    assert !r.bind(700, 999, 42, 43, 1, 2)
+    assert !r.bind(700, 701, 0, 43, 1, 2)
+    assert r.unbind(700, 701)
+    assert match r.lookup(700, 701) {
+        .Some(e) => e.backend_pid == 0 && e.backend_secret == 0 && !e.discard
+        .None => false
+    }
+    assert !r.unbind(700, 999)
+    assert r.remove(700, 701)
+}
+
+test "pool mark recovering removes active owner and allows reset reuse" {
+    let p = new_pool(2, 2, 100, 1000)
+    let _ = p.enqueue_waiter(1, k(1, 1), 10)
+    let o = p.try_prepare_head(10)
+    assert match o { .ConnectNew { backend_id: backend_id, .. } => backend_id == 1, _ => false }
+    let _ = p.finish_probe(1, true, 20)
+    assert p.mark_recovering(1)
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Resetting && b.owner_client == 0
+        .None => false
+    }
+    let w = p.enqueue_waiter(2, k(1, 1), 30)
+    let fr = p.finish_reset(1, true, false, 40)
+    assert match fr {
+        .Assign { backend_id: backend_id, waiter: waiter } => backend_id == 1 && waiter == w
+        _ => false
+    }
+    assert match p.backend(1) {
+        .Some(b) => b.state is .Active && b.owner_client == 2
+        .None => false
+    }
+    assert !p.mark_recovering(99)
+    let _ = p.mark_discard(1)
+    assert !p.mark_recovering(1)
+}
+
+test "relay tracks copy-in direction" {
+    let r = bloodpool.pool.RelayState.new()
+    r.on_frontend_tag('Q')
+    r.on_backend_tag('G')
+    assert r.copy_active
+    assert r.copy_in
+    r.on_backend_ready('I')
+    assert !r.copy_active
+    assert !r.copy_in
+}

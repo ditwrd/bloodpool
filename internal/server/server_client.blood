@@ -150,11 +150,7 @@ fn process_client_active_read(mut s: Server, ci: u64, now: u64) needs { std.sys.
                     }
                 },
                 .Terminate => {
-                    let clean = bloodpool.pool.RelayState.is_clean(s.clients[ci].relay_state)
-                    if !clean {
-                        let _ = s.pool.mark_discard(backend_id)
-                    }
-                    drop_client(mut s, ci, !clean, "", "", false, now)
+                    drop_client(mut s, ci, false, "", "", false, now)
                 },
                 .Fatal => {
                     drop_client(mut s, ci, true, "08P01", "frontend protocol error", true, now)

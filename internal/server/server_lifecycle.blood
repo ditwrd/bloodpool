@@ -232,9 +232,13 @@ fn next_timer_deadline_ms(s: Server) -> u64 {
         next = consider_deadline(next, s.pool.waiters[i].deadline_ms)
     }
     for i in 0..s.backends.len() {
-        let phase = s.backends[i].upstream.phase
-        if phase != bloodpool.lifecycle.BackendPhase.Idle && phase != bloodpool.lifecycle.BackendPhase.Active {
-            next = consider_deadline(next, s.backends[i].upstream.deadline_ms)
+        if s.backends[i].recovering {
+            next = consider_deadline(next, s.backends[i].recovery_deadline_ms)
+        } else {
+            let phase = s.backends[i].upstream.phase
+            if phase != bloodpool.lifecycle.BackendPhase.Idle && phase != bloodpool.lifecycle.BackendPhase.Active {
+                next = consider_deadline(next, s.backends[i].upstream.deadline_ms)
+            }
         }
     }
     if s.cfg.idle_timeout_ms > 0 {
@@ -308,7 +312,7 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
             let .Some(idx) = idx_opt else {
                 break
             }
-            drop_client(mut s, idx, true, "25P03", "terminating connection due to idle transaction timeout", true, now)
+            drop_client(mut s, idx, false, "25P03", "terminating connection due to idle transaction timeout", true, now)
         }
     }
     // Client idle deadlines.
@@ -330,6 +334,23 @@ pub fn run_timers(mut s: Server, now: u64) needs { std.sys.Net, std.os.Libc, std
             }
             close_client_on_disconnect(mut s, idx, now)
         }
+    }
+    // Abandoned-transaction recovery deadlines.
+    loop {
+        let found: Option<u64> = .None
+        for i in 0..s.backends.len() {
+            let b = s.backends[i]
+            if b.recovering && b.recovery_deadline_ms != 0 && b.recovery_deadline_ms <= now {
+                found = .Some(i)
+                break
+            }
+        }
+        let bi_opt = found
+        let .Some(bi) = bi_opt else {
+            break
+        }
+        log_event(s, .Warn, "backend recovery timed out backend_id=${s.backends[bi].id}")
+        abort_backend_recovery(mut s, bi, "deadline expired")
     }
     // Upstream control phase deadlines.
     loop {

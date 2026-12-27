@@ -71,14 +71,14 @@ Stop Bloodpool with `Ctrl-C` or `SIGTERM`. The example configuration contains th
 ### Pooling and protocol
 
 - `pool_mode = "session" | "transaction" | "statement"` selects the pool mode. Session pooling uses one backend for a full client session. Transaction pooling uses one backend for one transaction. Statement pooling uses one backend for one statement.
-- Bloodpool uses PostgreSQL wire protocol 3.0. It supports simple query, extended query, COPY, LISTEN/NOTIFY, and prepared statements.
+- Bloodpool uses PostgreSQL wire protocol 3.0. It supports simple query, extended query, COPY, LISTEN/NOTIFY, and prepared statements. If a client requests a newer minor version or sends `_pq_.` protocol options, Bloodpool sends `NegotiateProtocolVersion` with version 3.0 and the unknown options. It then continues with protocol 3.0.
 - Pool limits apply to each `(user, database)` key. Bloodpool also supports a global backend limit, a FIFO (first in, first out) waiter queue, a wait timeout, and idle backend expiry.
 - Per-database upstream mappings (`[[databases]]`) map exact or wildcard (`*`) client database names to an upstream database. Each mapping can set a fixed upstream user and password, a port, and a failover list. Unrelated client database names use the global upstream.
-- Bloodpool releases transaction-mode backends on `ReadyForQuery('I')`. The pool uses protocol-safe cleanup and a `DISCARD ALL`-equivalent reset sequence. The reset sequence also restores `application_name = 'bloodpool'`. Bloodpool discards dirty sessions.
-- You can set a client idle timeout and an idle-in-transaction timeout.
+- Bloodpool releases transaction-mode backends on `ReadyForQuery('I')`. The pool uses protocol-safe cleanup and a `DISCARD ALL`-equivalent reset sequence. The reset sequence also restores `application_name = 'bloodpool'`. Bloodpool discards dirty sessions. If a client disconnects during an open transaction or response, Bloodpool drains the backend response and sends `ROLLBACK` when possible. It discards backends that cannot become clean.
+- You can set a client idle timeout and an idle-in-transaction timeout. If the idle-in-transaction timeout expires, Bloodpool closes the client and recovers the backend in the same way.
 - A prepared statement is a named query template that PostgreSQL parses once. Prepared-statement tracking and rewriting work in transaction mode. The LRU (least recently used) cache has capacity `max_prepared_statements`. `DEALLOCATE` and `DISCARD ALL` do not leak stale statements.
 - Bloodpool forwards the startup parameters `application_name`, `client_encoding`, and `options`. You can set `ignore_startup_parameters`.
-- A cancel key is a token that lets a client cancel its query. Bloodpool maps each synthetic client cancel key to the real upstream cancel request. The pool discards routed-cancel backends after the session.
+- A cancel key is a token that lets a client cancel its query. Bloodpool maps each synthetic client cancel key to the real upstream cancel request in session, transaction, and statement modes. A pooled client gets a synthetic key during authentication. Bloodpool binds that key to the real upstream backend while the client owns it and ignores cancels when the client has no backend. The pool discards routed-cancel backends after the client releases them.
 - Bloodpool supports ordered failover and health checks across multiple loopback `host:port` upstream entries.
 
 ### Authentication and TLS
@@ -229,8 +229,9 @@ mise exec -- blood lint
 
 - Backends use `(user, database)` as the key. Session mode holds a backend for the whole client session. Transaction mode returns it at `ReadyForQuery('I')`. Statement mode returns it after the statement completes.
 - Bloodpool authenticates clients and upstream connections separately. Clients authenticate to Bloodpool. Then Bloodpool authenticates to PostgreSQL with the configured upstream credentials.
-- Bloodpool maps synthetic client `BackendKeyData` values to upstream keys. Upstream keys never leave the pooler.
-- Bloodpool reuses a backend only when the backend is safe. A safe backend has no pending query or `Sync`, no unsynchronized extended-protocol state, no active COPY, and a last `ReadyForQuery('I')`. Before reuse, Bloodpool runs a `DISCARD ALL`-equivalent statement sequence and restores `application_name = 'bloodpool'`.
+- Bloodpool maps synthetic client `BackendKeyData` values to upstream keys. Upstream keys never leave the pooler. Pooled clients keep one synthetic key for the full client session.
+- Bloodpool does not enable protocol 3.2 variable-length cancel keys. A client that asks for protocol 3.2 gets a `NegotiateProtocolVersion` message for protocol 3.0. Cancel requests must use the 16-byte protocol 3.0 form.
+- Bloodpool reuses a backend only when the backend is safe. A safe backend has no pending query or `Sync`, no unsynchronized extended-protocol state, no active COPY, and a last `ReadyForQuery('I')`. Before reuse, Bloodpool runs a `DISCARD ALL`-equivalent statement sequence and restores `application_name = 'bloodpool'`. A backend that recovers from an abandoned transaction goes through this reset sequence before reuse.
 - Bloodpool reads and writes messages incrementally. In each direction, high and low watermarks (buffer limits that stop and start reads) bound the buffer. The maximum typed frame payload is 64 MiB.
 - Bloodpool uses Blood std and the first-party `toml` package. The implementation is from scratch, and it does not copy source code from external poolers.
 

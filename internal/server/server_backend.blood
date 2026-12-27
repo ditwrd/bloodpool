@@ -47,7 +47,7 @@ fn handle_active_backend_failure(mut s: Server, backend_id: u64, now: u64) needs
     kill_active_backend(mut s, backend_id, "08006", "upstream connection lost", now)
 }
 
-pub fn generate_unique_key(mut s: Server, ci: u64, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool needs { std.sys.Random } {
+priv fn allocate_client_key(mut s: Server, ci: u64, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool needs { std.sys.Random } {
     let attempt: u64 = 0
     while attempt < 32 {
         if s.cancel_random_pos + 8 > s.cancel_random_buf.len() {
@@ -101,6 +101,41 @@ pub fn generate_unique_key(mut s: Server, ci: u64, backend_pid: u32, backend_sec
     false
 }
 
+pub fn generate_unique_key(mut s: Server, ci: u64, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool needs { std.sys.Random } {
+    allocate_client_key(mut s, ci, backend_pid, backend_secret, route_id, addr_index)
+}
+
+pub fn generate_reserved_key(mut s: Server, ci: u64) -> bool needs { std.sys.Random } {
+    allocate_client_key(mut s, ci, 0, 0, 0, 0)
+}
+
+fn bind_client_cancel_key(mut s: Server, ci: u64, backend_pid: u32, backend_secret: u32, route_id: u64, addr_index: u64) -> bool {
+    let c = s.clients[ci]
+    if !c.cancel_registered {
+        return false
+    }
+    s.cancel.bind(c.synth_pid, c.synth_secret, backend_pid, backend_secret, route_id, addr_index)
+}
+
+fn unbind_backend_cancel(mut s: Server, b_idx: u64) {
+    if b_idx >= s.backends.len() {
+        return
+    }
+    let owner = s.backends[b_idx].owner_client
+    if owner == 0 {
+        return
+    }
+    match s.client_slots.get(owner) {
+        .Some(ci) => {
+            if ci < s.clients.len() && s.clients[ci].id == owner && s.clients[ci].cancel_registered {
+                let c = s.clients[ci]
+                let _ = s.cancel.unbind(c.synth_pid, c.synth_secret)
+            }
+        },
+        .None => {},
+    }
+}
+
 fn assign_backend(mut s: Server, backend_id: u64, client_id: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
     let bi = backend_index(s, backend_id)
     let .Some(b_idx) = bi else {
@@ -120,22 +155,28 @@ fn activate_backend(mut s: Server, b_idx: u64, c_idx: u64, now: u64) needs { std
     let pooled = s.cfg.pool_mode_kind.is_pooled()
     s.backends[b_idx].upstream.enter_active()
     s.backends[b_idx].relay_back = bloodpool.relay.RelayParser.new(true)
+    s.backends[b_idx].recovering = false
+    s.backends[b_idx].recovery_stage = RecoveryStage.None
+    s.backends[b_idx].recovery_deadline_ms = 0
     s.backends[b_idx].owner_client = s.clients[c_idx].id
     bloodpool.relay.RelayParser.reset_front(mut s.clients[c_idx].relay_front)
     s.clients[c_idx].relay_state = bloodpool.pool.RelayState.new()
-    if !pooled {
-        let real_pid = s.backends[b_idx].upstream.backend_pid
-        let real_secret = s.backends[b_idx].upstream.backend_secret
-        let route_id = s.backends[b_idx].route_id
-        let addr_index = s.backends[b_idx].addr_index
-        let key_ok = generate_unique_key(mut s, c_idx, real_pid, real_secret, route_id, addr_index)
-        if !key_ok {
-            s.backends[b_idx].owner_client = 0
-            let _ = s.pool.discard_backend(backend_id)
-            close_backend_conn(mut s, backend_id)
-            drop_client(mut s, c_idx, true, "08006", "could not allocate session cancel key", true, now)
-            return
-        }
+    let real_pid = s.backends[b_idx].upstream.backend_pid
+    let real_secret = s.backends[b_idx].upstream.backend_secret
+    let route_id = s.backends[b_idx].route_id
+    let addr_index = s.backends[b_idx].addr_index
+    let key_ok = if pooled {
+        bind_client_cancel_key(mut s, c_idx, real_pid, real_secret, route_id, addr_index)
+    } else {
+        generate_unique_key(mut s, c_idx, real_pid, real_secret, route_id, addr_index)
+    }
+    if !key_ok {
+        s.backends[b_idx].owner_client = 0
+        let _ = s.pool.discard_backend(backend_id)
+        close_backend_conn(mut s, backend_id)
+        let msg = if pooled { "could not bind cancel key" } else { "could not allocate session cancel key" }
+        drop_client(mut s, c_idx, true, "08006", msg, true, now)
+        return
     }
     let backend_fd = s.backends[b_idx].fd_key
     let _ = apply_client_event(mut s, c_idx, bloodpool.lifecycle.ClientEvent.BackendAssigned)
@@ -443,6 +484,14 @@ fn propose_cancel(mut s: Server, pid: u32, secret: u32, now: u64) needs { std.sy
     }
     let real_pid = entry.backend_pid
     let real_secret = entry.backend_secret
+    if real_pid == 0 || real_secret == 0 {
+        log_event(s, .Info, "cancel ignored (backend not assigned)")
+        return
+    }
+    if entry.route_id >= s.routes.len() || entry.addr_index >= s.routes[entry.route_id].addrs.len() {
+        log_event(s, .Warn, "cancel ignored (route unavailable)")
+        return
+    }
     let target = s.routes[entry.route_id].addrs[entry.addr_index]
     let job = CancelJob {
         stop: false,
@@ -498,7 +547,11 @@ pub fn after_backend_timeout(mut s: Server, backend_id: u64, now: u64) needs { s
             fail_reset(mut s, backend_id, now)
         },
         .Active => {
-            handle_active_backend_failure(mut s, backend_id, now)
+            if bi < s.backends.len() && s.backends[bi].recovering {
+                abort_backend_recovery(mut s, bi, "recovery timeout")
+            } else {
+                handle_active_backend_failure(mut s, backend_id, now)
+            }
         },
         .Idle => {},
     }
@@ -700,7 +753,180 @@ fn drain_backend_control(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, 
     }
 }
 
+fn set_recovery_deadline(mut s: Server, bi: u64, now: u64) {
+    let timeout = s.cfg.connect_timeout_ms
+    let deadline = std.u64.saturating_add(now, timeout)
+    s.backends[bi].recovery_deadline_ms = deadline
+    note_timer_deadline(mut s, deadline)
+}
+
+fn abort_backend_recovery(mut s: Server, bi: u64, reason: str) needs { std.sys.Net, std.sys.Stdio } {
+    if bi >= s.backends.len() {
+        return
+    }
+    let backend_id = s.backends[bi].id
+    log_event(s, .Warn, "backend recovery abandoned backend_id=${backend_id} reason=${reason}")
+    let _ = s.pool.discard_backend(backend_id)
+    close_backend_conn(mut s, backend_id)
+}
+
+fn finish_backend_recovery(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if bi >= s.backends.len() {
+        return
+    }
+    let backend_id = s.backends[bi].id
+    s.backends[bi].recovering = false
+    s.backends[bi].recovery_stage = RecoveryStage.None
+    s.backends[bi].recovery_deadline_ms = 0
+    s.backends[bi].owner_client = 0
+    s.backends[bi].needs_reset = true
+    s.backends[bi].needs_full_reset = true
+    s.backends[bi].upstream.begin_reset(now)
+    let flushed = flush_backend(mut s, bi)
+    if !flushed {
+        abort_backend_recovery(mut s, bi, "reset write failed")
+        return
+    }
+    update_backend_watch(mut s, bi)
+    note_backend_control_deadline(mut s, bi)
+    if log_enabled(s, .Info) {
+        log_event(s, .Info, "backend recovered backend_id=${backend_id}")
+    }
+}
+
+fn begin_backend_recovery(
+    mut s: Server,
+    backend_id: u64,
+    client_id: u64,
+    backend_fd: Option<i32>,
+    state: bloodpool.pool.RelayState,
+    front_idle: bool,
+    now: u64,
+) -> bool needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    if !front_idle || state.dirty {
+        return false
+    }
+    let bi_opt = backend_index(s, backend_id)
+    let .Some(bi) = bi_opt else {
+        return false
+    }
+    if s.lifecycle.shutting_down() || s.backends[bi].recovering {
+        return false
+    }
+    if s.backends[bi].owner_client != client_id || s.backends[bi].upstream.phase != bloodpool.lifecycle.BackendPhase.Active {
+        return false
+    }
+    let fd_matches = match backend_fd {
+        .Some(fd) => fd == s.backends[bi].fd,
+        .None => false,
+    }
+    if !fd_matches || !s.pool.mark_recovering(backend_id) {
+        return false
+    }
+    let rs = state
+    let stage = if rs.copy_active && rs.copy_in {
+        bloodpool.protocol.push_copy_fail_message(mut s.backends[bi].upstream.outbox, "client disconnected during COPY")
+        if rs.extended_dirty || rs.pending == 0 {
+            bloodpool.protocol.push_sync_message(mut s.backends[bi].upstream.outbox)
+            rs.on_frontend_tag('S')
+        }
+        RecoveryStage.Drain
+    } else if rs.extended_dirty || (rs.copy_active && rs.pending == 0) {
+        bloodpool.protocol.push_sync_message(mut s.backends[bi].upstream.outbox)
+        rs.on_frontend_tag('S')
+        RecoveryStage.Drain
+    } else if rs.pending > 0 {
+        RecoveryStage.Drain
+    } else {
+        bloodpool.protocol.push_query_message(mut s.backends[bi].upstream.outbox, "ROLLBACK")
+        rs.on_frontend_tag('Q')
+        RecoveryStage.Rollback
+    }
+    s.backends[bi].owner_client = 0
+    s.backends[bi].recovering = true
+    s.backends[bi].recovery_stage = stage
+    s.backends[bi].recovery_state = rs
+    set_recovery_deadline(mut s, bi, now)
+    let flushed = flush_backend(mut s, bi)
+    if !flushed {
+        abort_backend_recovery(mut s, bi, "recovery write failed")
+        return true
+    }
+    update_backend_watch(mut s, bi)
+    if log_enabled(s, .Info) {
+        log_event(s, .Info, "backend recovery started backend_id=${backend_id} stage=${stage}")
+    }
+    true
+}
+
+fn handle_backend_recovery_read(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll } {
+    s.read_scratch.clear()
+    match read_backend_conn_some(mut s.backends[bi], mut s.read_scratch, READ_CHUNK) {
+        .Moved { n: _ } => {
+            s.backends[bi].recovery_out.clear()
+            let ev = bloodpool.relay.RelayParser.feed_backend(
+                mut s.backends[bi].relay_back,
+                mut s.backends[bi].recovery_state,
+                s.read_scratch.view_of(),
+                mut s.backends[bi].recovery_out,
+                mut s.backends[bi].upstream,
+                mut s.backends[bi].prepared,
+            )
+            s.backends[bi].recovery_out.clear()
+            if ev != bloodpool.relay.RelayResult.Ok {
+                abort_backend_recovery(mut s, bi, "recovery protocol error")
+                return
+            }
+            let rs = s.backends[bi].recovery_state
+            if rs.dirty {
+                abort_backend_recovery(mut s, bi, "dirty backend response")
+                return
+            }
+            match s.backends[bi].recovery_stage {
+                .Drain => {
+                    if rs.pending == 0 && !rs.copy_active {
+                        if rs.extended_dirty {
+                            abort_backend_recovery(mut s, bi, "extended state not clean")
+                        } else if rs.last_ready_status == 'I' && bloodpool.pool.RelayState.is_clean(rs) {
+                            finish_backend_recovery(mut s, bi, now)
+                        } else if rs.last_ready_status == 'T' || rs.last_ready_status == 'E' {
+                            s.backends[bi].recovery_stage = RecoveryStage.Rollback
+                            bloodpool.protocol.push_query_message(mut s.backends[bi].upstream.outbox, "ROLLBACK")
+                            bloodpool.pool.RelayState.on_frontend_tag(mut s.backends[bi].recovery_state, 'Q')
+                            set_recovery_deadline(mut s, bi, now)
+                            if !flush_backend(mut s, bi) {
+                                abort_backend_recovery(mut s, bi, "rollback write failed")
+                                return
+                            }
+                            update_backend_watch(mut s, bi)
+                        } else {
+                            abort_backend_recovery(mut s, bi, "unexpected ready status")
+                        }
+                    }
+                },
+                .Rollback => {
+                    if rs.pending == 0 && !rs.copy_active {
+                        if bloodpool.pool.RelayState.is_clean(rs) {
+                            finish_backend_recovery(mut s, bi, now)
+                        } else {
+                            abort_backend_recovery(mut s, bi, "rollback did not clear transaction")
+                        }
+                    }
+                },
+                .None => abort_backend_recovery(mut s, bi, "missing recovery stage"),
+            }
+        },
+        .Blocked => {},
+        .Ended => abort_backend_recovery(mut s, bi, "backend closed during recovery"),
+        .Failed => abort_backend_recovery(mut s, bi, "backend read failed during recovery"),
+    }
+}
+
 fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Random } {
+    if s.backends[bi].recovering {
+        handle_backend_recovery_read(mut s, bi, now)
+        return
+    }
     let backend_id = s.backends[bi].id
     let owner_opt = frontend_for_backend_index(s, bi)
     let .Some(owner_idx) = owner_opt else {
@@ -756,6 +982,7 @@ fn handle_backend_active_read(mut s: Server, bi: u64, now: u64) needs { std.sys.
                 }
                 s.clients[owner_idx].last_activity_ms = now
                 if s.cfg.pool_mode_kind.is_pooled() && bloodpool.pool.RelayState.is_clean(s.clients[owner_idx].relay_state) {
+                    unbind_backend_cancel(mut s, bi)
                     s.clients[owner_idx].backend_id = .None
                     s.clients[owner_idx].backend_fd = .None
                     s.clients[owner_idx].relay_state = bloodpool.pool.RelayState.new()
